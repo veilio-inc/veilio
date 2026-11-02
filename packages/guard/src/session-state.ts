@@ -5,9 +5,12 @@
 // so the session's state lives in .veilio/sessions/<agent>-<session>.json:
 // the credentials destroyed so far (as salted hashes, never values: one
 // redacted in a result must stay redacted when it comes back), the
-// placeholders minted, and the files already indexed. Any doubt about the file
-// (a link, loose permissions, corrupt or foreign content) is an error: the
-// caller refuses or withholds until a new session starts (fail closed).
+// placeholders minted, and the files already indexed. Only startSession
+// creates the file, at the agent's session start; any later event that finds
+// it missing, or any doubt about it (a link, loose permissions, corrupt or
+// foreign content), is an error: the caller refuses or withholds until a new
+// session starts (fail closed). A deleted file cannot reset what the session
+// has destroyed.
 import { createHash, randomBytes } from 'node:crypto'
 import {
   closeSync,
@@ -118,7 +121,7 @@ function parse(text: string, agent: Agent, session: string): Loaded {
   return { ok: true, state: s as SessionState }
 }
 
-export function loadSession(root: string, agent: Agent, session: string, now: number): Loaded {
+export function loadSession(root: string, agent: Agent, session: string): Loaded {
   const bad = idProblem(session)
   if (bad) return { ok: false, reason: bad }
   try {
@@ -129,7 +132,11 @@ export function loadSession(root: string, agent: Agent, session: string, now: nu
     try {
       st = lstatSync(path)
     } catch (e) {
-      if (code(e) === 'ENOENT') return { ok: true, state: fresh(agent, session, now) }
+      if (code(e) === 'ENOENT')
+        return {
+          ok: false,
+          reason: 'there is no state for this session: it did not start under the guard',
+        }
       throw e
     }
     if (!st.isFile()) return { ok: false, reason: 'the session file is not a regular file' }
@@ -145,17 +152,32 @@ const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(
 
 function lock(path: string): (() => void) | undefined {
   const lockPath = `${path}.lock`
+  const token = `${process.pid}.${randomBytes(8).toString('hex')}`
   const until = Date.now() + LOCK_WAIT_MS
   for (;;) {
     try {
-      closeSync(openSync(lockPath, 'wx', 0o600))
-      return () => unlinkSync(lockPath)
+      const fd = openSync(lockPath, 'wx', 0o600)
+      try {
+        writeSync(fd, token)
+      } finally {
+        closeSync(fd)
+      }
+      // Released only while it is still this holder's: a lock taken over as
+      // stale belongs to someone else by then.
+      return () => {
+        if (readFileSync(lockPath, 'utf8') === token) unlinkSync(lockPath)
+      }
     } catch (e) {
       if (code(e) !== 'EEXIST') throw e
     }
     try {
-      // A holder that died leaves its lock; one older than any real update is taken over.
-      if (Date.now() - lstatSync(lockPath).mtimeMs > STALE_LOCK_MS) unlinkSync(lockPath)
+      // A holder that died leaves its lock; one older than any real update is
+      // taken over by renaming it away, which only one waiter can win.
+      if (Date.now() - lstatSync(lockPath).mtimeMs > STALE_LOCK_MS) {
+        const aside = `${lockPath}.${token}.stale`
+        renameSync(lockPath, aside)
+        unlinkSync(aside)
+      }
     } catch (e) {
       if (code(e) !== 'ENOENT') throw e
     }
@@ -174,6 +196,37 @@ export function updateSession(
   change: (state: SessionState, mark: (value: string) => void) => void,
   now: number
 ): Loaded {
+  return write(root, agent, session, change, now, false)
+}
+
+/** At the agent's session start (Antigravity: its first model call): create
+ *  the session's file, or keep the one a resumed session already has, and
+ *  prune files untouched for 24 hours. */
+export function startSession(root: string, agent: Agent, session: string, now: number): Loaded {
+  pruneSessions(root, now)
+  return write(root, agent, session, () => {}, now, true)
+}
+
+function existingOrFresh(root: string, agent: Agent, session: string, now: number): Loaded {
+  if (!linkAt(sessionPath(root, agent, session))) {
+    try {
+      lstatSync(sessionPath(root, agent, session))
+    } catch (e) {
+      if (code(e) === 'ENOENT') return { ok: true, state: fresh(agent, session, now) }
+      throw e
+    }
+  }
+  return loadSession(root, agent, session)
+}
+
+function write(
+  root: string,
+  agent: Agent,
+  session: string,
+  change: (state: SessionState, mark: (value: string) => void) => void,
+  now: number,
+  creating: boolean
+): Loaded {
   const bad = idProblem(session)
   if (bad) return { ok: false, reason: bad }
   try {
@@ -184,7 +237,9 @@ export function updateSession(
     const release = lock(path)
     if (!release) return { ok: false, reason: 'the session file stayed locked' }
     try {
-      const loaded = loadSession(root, agent, session, now)
+      const loaded = creating
+        ? existingOrFresh(root, agent, session, now)
+        : loadSession(root, agent, session)
       if (!loaded.ok) return loaded
       const state = loaded.state
       change(state, (value) => {
@@ -208,8 +263,8 @@ export function updateSession(
   }
 }
 
-/** At a session's start: remove session files untouched for 24 hours. */
-export function pruneSessions(root: string, now: number): void {
+/** Remove session files untouched for 24 hours. */
+function pruneSessions(root: string, now: number): void {
   const dir = join(root, STORE_DIR, 'sessions')
   if (dirProblem(root)) return
   let names: string[]

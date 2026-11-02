@@ -19,8 +19,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   hasDestroyed,
   loadSession,
-  pruneSessions,
   sessionPath,
+  startSession,
   updateSession,
 } from '../src/session-state.ts'
 
@@ -39,38 +39,44 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
+const start = (session: string, now = NOW) => startSession(root, 'copilot', session, now)
 const update = (session: string, fn: Parameters<typeof updateSession>[3], now = NOW) =>
   updateSession(root, 'copilot', session, fn, now)
+const load = (session: string) => loadSession(root, 'copilot', session)
 
 describe('session state file', () => {
   it('lives in .veilio/sessions/<agent>-<session>.json with mode 0600', () => {
+    start('s1')
     const r = update('s1', (s) => s.minted.push('__CLS__1'))
     expect(r.ok).toBe(true)
     const path = sessionPath(root, 'copilot', 's1')
     expect(path).toBe(join(root, '.veilio/sessions/copilot-s1.json'))
     expect(statSync(path).mode & 0o777).toBe(0o600)
-    const loaded = loadSession(root, 'copilot', 's1', NOW)
+    const loaded = load('s1')
     expect(loaded.ok && loaded.state.minted).toEqual(['__CLS__1'])
   })
 
-  it('starts empty, with its own salt, when there is no file yet', () => {
-    const a = loadSession(root, 'copilot', 'new-1', NOW)
-    const b = loadSession(root, 'copilot', 'new-2', NOW)
+  it('starts empty, with its own salt, at the session start', () => {
+    const a = start('new-1')
+    const b = start('new-2')
     expect(a.ok && a.state.destroyed).toEqual([])
     expect(a.ok && b.ok && a.state.salt).not.toBe(b.ok && b.state.salt)
   })
 
   it('keeps a destroyed credential as a salted hash, never the value', () => {
+    start('s1')
     update('s1', (s, mark) => mark(KEY))
     const text = readFileSync(sessionPath(root, 'copilot', 's1'), 'utf8')
     expect(text).not.toContain(KEY)
     expect(text).not.toContain(KEY.slice(4, 16))
-    const loaded = loadSession(root, 'copilot', 's1', NOW)
+    const loaded = load('s1')
     expect(loaded.ok && hasDestroyed(loaded.state, KEY)).toBe(true)
     expect(loaded.ok && hasDestroyed(loaded.state, 'AKIAIOSFODNN7EXAMPLF')).toBe(false)
   })
 
   it('the same value hashes differently in two sessions (a salt per file)', () => {
+    start('s1')
+    start('s2')
     update('s1', (s, mark) => mark(KEY))
     update('s2', (s, mark) => mark(KEY))
     const one = JSON.parse(readFileSync(sessionPath(root, 'copilot', 's1'), 'utf8'))
@@ -84,8 +90,9 @@ describe('session state file', () => {
     ['', 'an empty id'],
     ['x'.repeat(201), 'an id past 200 characters'],
   ])('refuses %j (%s) instead of writing outside the sessions folder', (id) => {
+    expect(start(id).ok).toBe(false)
     expect(update(id, () => {}).ok).toBe(false)
-    expect(loadSession(root, 'copilot', id, NOW).ok).toBe(false)
+    expect(load(id).ok).toBe(false)
     expect(existsSync(join(root, '.veilio'))).toBe(false)
   })
 
@@ -93,8 +100,8 @@ describe('session state file', () => {
     mkdirSync(join(root, '.veilio/sessions'), { recursive: true })
     writeFileSync(join(root, 'elsewhere.json'), '{}')
     symlinkSync(join(root, 'elsewhere.json'), sessionPath(root, 'copilot', 's1'))
-    const r = loadSession(root, 'copilot', 's1', NOW)
-    expect(r.ok).toBe(false)
+    expect(load('s1').ok).toBe(false)
+    expect(start('s1').ok).toBe(false)
     expect(update('s1', () => {}).ok).toBe(false)
     expect(readFileSync(join(root, 'elsewhere.json'), 'utf8')).toBe('{}')
   })
@@ -103,6 +110,7 @@ describe('session state file', () => {
     mkdirSync(join(root, '.veilio'))
     mkdirSync(join(root, 'other'))
     symlinkSync(join(root, 'other'), join(root, '.veilio/sessions'))
+    expect(start('s1').ok).toBe(false)
     expect(update('s1', () => {}).ok).toBe(false)
     expect(existsSync(join(root, 'other/copilot-s1.json'))).toBe(false)
   })
@@ -139,25 +147,65 @@ describe('session state file', () => {
   ])('fails closed on %s: no state, and the file is left for the next session start', (_, text) => {
     mkdirSync(join(root, '.veilio/sessions'), { recursive: true })
     writeFileSync(sessionPath(root, 'copilot', 's1'), text, { mode: 0o600 })
-    expect(loadSession(root, 'copilot', 's1', NOW).ok).toBe(false)
+    expect(load('s1').ok).toBe(false)
+    expect(start('s1').ok).toBe(false)
     expect(update('s1', (s) => s.minted.push('__CLS__1')).ok).toBe(false)
     expect(readFileSync(sessionPath(root, 'copilot', 's1'), 'utf8')).toBe(text)
   })
 
   it('a file anyone else can read is refused, as the map is', () => {
-    update('s1', () => {})
+    start('s1')
     chmodSync(sessionPath(root, 'copilot', 's1'), 0o644)
-    expect(loadSession(root, 'copilot', 's1', NOW).ok).toBe(false)
+    expect(load('s1').ok).toBe(false)
   })
 
-  it('removes session files older than 24 hours, and keeps newer ones', () => {
-    update('old', () => {}, NOW - 25 * 3600_000)
-    update('new', () => {}, NOW - 1 * 3600_000)
+  it('a session start removes session files untouched for 24 hours, and keeps newer ones', () => {
+    start('old')
+    start('new')
     const oldPath = sessionPath(root, 'copilot', 'old')
     utimesSync(oldPath, new Date(NOW - 25 * 3600_000), new Date(NOW - 25 * 3600_000))
-    pruneSessions(root, NOW)
+    start('another')
     expect(existsSync(oldPath)).toBe(false)
     expect(existsSync(sessionPath(root, 'copilot', 'new'))).toBe(true)
+  })
+
+  it('a file deleted mid-session fails closed instead of starting over (security review)', () => {
+    start('s1')
+    update('s1', (s, mark) => mark(KEY))
+    rmSync(sessionPath(root, 'copilot', 's1'))
+    expect(load('s1').ok).toBe(false)
+    expect(update('s1', () => {}).ok).toBe(false)
+  })
+
+  it('a resumed session keeps what it had destroyed', () => {
+    start('s1')
+    update('s1', (s, mark) => mark(KEY))
+    const again = start('s1')
+    expect(again.ok && hasDestroyed(again.state, KEY)).toBe(true)
+  })
+
+  it('never removes a lock another process holds, and waits for it instead', () => {
+    start('s1')
+    const lockPath = `${sessionPath(root, 'copilot', 's1')}.lock`
+    writeFileSync(lockPath, 'someone-else')
+    expect(update('s1', () => {}).ok).toBe(false)
+    expect(readFileSync(lockPath, 'utf8')).toBe('someone-else')
+  })
+
+  it('a holder whose lock was taken over leaves the new holder’s lock alone', () => {
+    start('s1')
+    const lockPath = `${sessionPath(root, 'copilot', 's1')}.lock`
+    update('s1', () => writeFileSync(lockPath, 'the-new-holder'))
+    expect(readFileSync(lockPath, 'utf8')).toBe('the-new-holder')
+  })
+
+  it('takes over a lock left by a process that died', () => {
+    start('s1')
+    const lockPath = `${sessionPath(root, 'copilot', 's1')}.lock`
+    writeFileSync(lockPath, 'dead-holder')
+    utimesSync(lockPath, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000))
+    expect(update('s1', (s) => s.minted.push('__CLS__1')).ok).toBe(true)
+    expect(existsSync(lockPath)).toBe(false)
   })
 
   it('two processes writing at once both keep their entries', async () => {
@@ -169,10 +217,11 @@ describe('session state file', () => {
       `  const r = updateSession(${JSON.stringify(root)}, 'copilot', 'shared', (s) => s.minted.push('__P${n}__' + i), Date.now())\n` +
       `  if (!r.ok) { console.error(r.reason); process.exit(1) }\n` +
       `}\n`
+    start('shared')
     await Promise.all(
       [1, 2, 3, 4].map((n) => run('node', ['--input-type=module', '-e', writer(n)]))
     )
-    const r = loadSession(root, 'copilot', 'shared', Date.now())
+    const r = load('shared')
     expect(r.ok && r.state.minted.length).toBe(80)
   })
 })
