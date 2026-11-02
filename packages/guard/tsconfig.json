@@ -1,0 +1,16 @@
+{
+  // The guard core is TypeScript run with native type stripping, the same
+  // settings as plugins/veilio-guard/tsconfig.json, which vendors these files.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023", "dom"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["src"]
+}
