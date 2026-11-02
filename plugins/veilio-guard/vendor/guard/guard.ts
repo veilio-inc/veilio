@@ -186,10 +186,15 @@ export class Guard {
   private unsaved: SymbolMap = ownedMap()
   private batch: string[] = []
 
-  constructor(
-    private readonly io: GuardIO,
-    private readonly config: GuardConfig
-  ) {}
+  // Plain fields, not parameter properties: the hook program runs this file
+  // under Node's type stripping, which does not accept those.
+  private readonly io: GuardIO
+  private readonly config: GuardConfig
+
+  constructor(io: GuardIO, config: GuardConfig) {
+    this.io = io
+    this.config = config
+  }
 
   get reservedPath(): string {
     return join(this.root, '.veilio', 'reserved.json')

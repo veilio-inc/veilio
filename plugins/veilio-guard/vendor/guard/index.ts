@@ -75,11 +75,16 @@ export class ProjectIndex {
   private tracked: string[] = []
   private starting: Promise<void> | null = null
 
-  constructor(
-    private readonly io: IndexIO,
-    private readonly onFile: FileIndexed,
-    private readonly skip: (rel: string) => boolean = () => false
-  ) {}
+  // Plain fields, not parameter properties: see guard.ts.
+  private readonly io: IndexIO
+  private readonly onFile: FileIndexed
+  private readonly skip: (rel: string) => boolean
+
+  constructor(io: IndexIO, onFile: FileIndexed, skip: (rel: string) => boolean = () => false) {
+    this.io = io
+    this.onFile = onFile
+    this.skip = skip
+  }
 
   /** Whether any name may be exempted yet: every file indexed, none failed,
    *  and every language the project uses has a declaration parser. Until
