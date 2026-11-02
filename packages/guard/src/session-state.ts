@@ -1,0 +1,231 @@
+// What the guard learns in one agent session, kept in a file (spec 069 R2).
+//
+// Claude Code keeps the guard in its process for the whole session. Copilot,
+// Codex, Cursor and Antigravity start the hook program anew for every event,
+// so the session's state lives in .veilio/sessions/<agent>-<session>.json:
+// the credentials destroyed so far (as salted hashes, never values: one
+// redacted in a result must stay redacted when it comes back), the
+// placeholders minted, and the files already indexed. Any doubt about the file
+// (a link, loose permissions, corrupt or foreign content) is an error: the
+// caller refuses or withholds until a new session starts (fail closed).
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs'
+import { join } from 'node:path'
+import { STORE_DIR } from './engine.ts'
+
+export type Agent = 'copilot' | 'codex' | 'cursor' | 'antigravity'
+
+export type SessionState = {
+  version: 1
+  agent: Agent
+  session: string
+  /** ms since the epoch */
+  started: number
+  /** hex, per file */
+  salt: string
+  /** sha256(salt, NUL, value) of each credential destroyed this session */
+  destroyed: string[]
+  /** placeholders minted this session */
+  minted: string[]
+  /** project path -> mtimeMs when indexed */
+  indexed: Record<string, number>
+}
+
+export type Loaded = { ok: true; state: SessionState } | { ok: false; reason: string }
+
+const MAX_AGE_MS = 24 * 3600_000
+const LOCK_WAIT_MS = 3_000
+const STALE_LOCK_MS = 10_000
+const ID = /^[A-Za-z0-9._-]{1,200}$/
+
+export function sessionPath(root: string, agent: Agent, session: string): string {
+  return join(root, STORE_DIR, 'sessions', `${agent}-${session}.json`)
+}
+
+const hashOf = (salt: string, value: string) =>
+  createHash('sha256').update(salt).update('\0').update(value).digest('hex')
+
+export function hasDestroyed(state: SessionState, value: string): boolean {
+  return state.destroyed.includes(hashOf(state.salt, value))
+}
+
+const code = (e: unknown) => (e as { code?: string }).code
+
+/** A path that exists must not be a link; a missing one is fine. */
+function linkAt(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink()
+  } catch (e) {
+    if (code(e) === 'ENOENT') return false
+    throw e
+  }
+}
+
+function idProblem(session: string): string | undefined {
+  if (!ID.test(session) || session === '.' || session === '..')
+    return 'the session id is not a plain name'
+}
+
+function dirProblem(root: string): string | undefined {
+  if (linkAt(join(root, STORE_DIR)) || linkAt(join(root, STORE_DIR, 'sessions')))
+    return 'the sessions folder is a link'
+}
+
+function fresh(agent: Agent, session: string, now: number): SessionState {
+  const salt = randomBytes(16).toString('hex')
+  return { version: 1, agent, session, started: now, salt, destroyed: [], minted: [], indexed: {} }
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string')
+}
+
+function parse(text: string, agent: Agent, session: string): Loaded {
+  let s: Partial<SessionState>
+  try {
+    s = JSON.parse(text)
+  } catch {
+    return { ok: false, reason: 'the session file is not JSON' }
+  }
+  if (s === null || typeof s !== 'object')
+    return { ok: false, reason: 'the session file is not an object' }
+  if (s.version !== 1) return { ok: false, reason: 'the session file has an unknown version' }
+  if (s.agent !== agent || s.session !== session)
+    return { ok: false, reason: 'the session file belongs to another session' }
+  if (typeof s.salt !== 'string' || !/^[0-9a-f]{32}$/.test(s.salt))
+    return { ok: false, reason: 'the session file has no salt' }
+  const indexed = s.indexed
+  if (
+    typeof s.started !== 'number' ||
+    !isStringArray(s.destroyed) ||
+    !isStringArray(s.minted) ||
+    indexed === null ||
+    typeof indexed !== 'object' ||
+    Array.isArray(indexed) ||
+    !Object.values(indexed).every((v) => typeof v === 'number')
+  )
+    return { ok: false, reason: 'the session file is malformed' }
+  return { ok: true, state: s as SessionState }
+}
+
+export function loadSession(root: string, agent: Agent, session: string, now: number): Loaded {
+  const bad = idProblem(session)
+  if (bad) return { ok: false, reason: bad }
+  try {
+    const dir = dirProblem(root)
+    if (dir) return { ok: false, reason: dir }
+    const path = sessionPath(root, agent, session)
+    let st
+    try {
+      st = lstatSync(path)
+    } catch (e) {
+      if (code(e) === 'ENOENT') return { ok: true, state: fresh(agent, session, now) }
+      throw e
+    }
+    if (!st.isFile()) return { ok: false, reason: 'the session file is not a regular file' }
+    if ((st.mode & 0o077) !== 0)
+      return { ok: false, reason: 'the session file can be read by others (it must be 0600)' }
+    return parse(readFileSync(path, 'utf8'), agent, session)
+  } catch (e) {
+    return { ok: false, reason: `the session file cannot be read (${code(e) ?? 'error'})` }
+  }
+}
+
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
+function lock(path: string): (() => void) | undefined {
+  const lockPath = `${path}.lock`
+  const until = Date.now() + LOCK_WAIT_MS
+  for (;;) {
+    try {
+      closeSync(openSync(lockPath, 'wx', 0o600))
+      return () => unlinkSync(lockPath)
+    } catch (e) {
+      if (code(e) !== 'EEXIST') throw e
+    }
+    try {
+      // A holder that died leaves its lock; one older than any real update is taken over.
+      if (Date.now() - lstatSync(lockPath).mtimeMs > STALE_LOCK_MS) unlinkSync(lockPath)
+    } catch (e) {
+      if (code(e) !== 'ENOENT') throw e
+    }
+    if (Date.now() > until) return undefined
+    pause(2 + Math.floor(Math.random() * 8))
+  }
+}
+
+/** Read, change and write the session's state under a lock, so two hook
+ *  processes of one session keep both their changes. `mark` records a
+ *  destroyed credential by its salted hash. */
+export function updateSession(
+  root: string,
+  agent: Agent,
+  session: string,
+  change: (state: SessionState, mark: (value: string) => void) => void,
+  now: number
+): Loaded {
+  const bad = idProblem(session)
+  if (bad) return { ok: false, reason: bad }
+  try {
+    const dir = dirProblem(root)
+    if (dir) return { ok: false, reason: dir }
+    mkdirSync(join(root, STORE_DIR, 'sessions'), { recursive: true, mode: 0o700 })
+    const path = sessionPath(root, agent, session)
+    const release = lock(path)
+    if (!release) return { ok: false, reason: 'the session file stayed locked' }
+    try {
+      const loaded = loadSession(root, agent, session, now)
+      if (!loaded.ok) return loaded
+      const state = loaded.state
+      change(state, (value) => {
+        const h = hashOf(state.salt, value)
+        if (!state.destroyed.includes(h)) state.destroyed.push(h)
+      })
+      const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+      const fd = openSync(tmp, 'wx', 0o600)
+      try {
+        writeSync(fd, JSON.stringify(state))
+      } finally {
+        closeSync(fd)
+      }
+      renameSync(tmp, path)
+      return { ok: true, state }
+    } finally {
+      release()
+    }
+  } catch (e) {
+    return { ok: false, reason: `the session file cannot be written (${code(e) ?? 'error'})` }
+  }
+}
+
+/** At a session's start: remove session files untouched for 24 hours. */
+export function pruneSessions(root: string, now: number): void {
+  const dir = join(root, STORE_DIR, 'sessions')
+  if (dirProblem(root)) return
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const path = join(dir, name)
+    try {
+      const st = lstatSync(path)
+      if (st.isFile() && now - st.mtimeMs > MAX_AGE_MS) unlinkSync(path)
+    } catch {
+      // gone already, or unreadable: the next start tries again
+    }
+  }
+}
