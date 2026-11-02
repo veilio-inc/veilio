@@ -7,6 +7,12 @@
 // than a well-formed answer into "no": refuse before a tool, withhold after
 // it, block a prompt. The answer never carries the error's message, which
 // can quote the raw input it failed on.
+//
+// The race below can only preempt work that waits (a file read, a lock).
+// Masking itself is synchronous, and a slow mask holds the thread past any
+// timer here, so the hook program runs the guard in a worker thread and
+// terminates it at the deadline (hook/main.ts); this wrapper is the inner
+// layer of that, not the only one.
 
 /** The guard's answer, before an adapter writes it in its agent's format
  *  (data-model.md). */
@@ -36,6 +42,30 @@ const ALLOWED: Record<Moment, ReadonlySet<Answer['kind']>> = {
   prompt: new Set(['allow', 'prompt', 'block-prompt']),
 }
 
+const isText = (v: unknown) => typeof v === 'string'
+
+/** The fields each kind must carry: an answer of the right kind with a
+ *  missing or odd field is as unsafe as a wrong kind. */
+function wellFormed(a: Answer): boolean {
+  switch (a.kind) {
+    case 'allow':
+      return true
+    case 'allow-with-args':
+      return a.args !== null && typeof a.args === 'object'
+    case 'refuse':
+    case 'withhold':
+    case 'block-prompt':
+      return isText(a.reason) && a.reason.length > 0
+    case 'replace-result':
+    case 'prompt':
+      return isText(a.text)
+    case 'restore-on-disk':
+      return isText(a.text) && Array.isArray(a.paths) && a.paths.every(isText)
+    default:
+      return false
+  }
+}
+
 function safe(moment: Moment): Answer {
   if (moment === 'before-tool') return { kind: 'refuse', reason: FAILED }
   if (moment === 'after-tool') return { kind: 'withhold', reason: FAILED }
@@ -54,7 +84,12 @@ export async function failClosed(
   try {
     const answer = await Promise.race([work(), late])
     // 'late', nothing, an unknown kind, or a kind this moment cannot answer with
-    if (!answer || typeof answer !== 'object' || !ALLOWED[moment].has(answer.kind))
+    if (
+      !answer ||
+      typeof answer !== 'object' ||
+      !ALLOWED[moment].has(answer.kind) ||
+      !wellFormed(answer)
+    )
       return safe(moment)
     return answer
   } catch {

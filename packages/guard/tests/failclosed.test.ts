@@ -78,6 +78,27 @@ describe('failClosed', () => {
     ).toBe('block-prompt')
   })
 
+  it.each([
+    ['replace-result without its text', 'after-tool', { kind: 'replace-result' }],
+    [
+      'replace-result with a non-string text',
+      'after-tool',
+      { kind: 'replace-result', text: { raw: 1 } },
+    ],
+    [
+      'restore-on-disk with a non-string path',
+      'after-tool',
+      { kind: 'restore-on-disk', text: 'x', paths: [1] },
+    ],
+    ['restore-on-disk without paths', 'after-tool', { kind: 'restore-on-disk', text: 'x' }],
+    ['allow-with-args without args', 'before-tool', { kind: 'allow-with-args' }],
+    ['a refusal with an empty reason', 'before-tool', { kind: 'refuse', reason: '' }],
+    ['a prompt that is not text', 'prompt', { kind: 'prompt', text: 42 }],
+  ])('%s is a failure', async (_, moment, answer) => {
+    const a = await failClosed(moment as Moment, 1000, async () => answer as unknown as Answer)
+    expect(a.kind).toBe(SAFE[moment as Moment])
+  })
+
   it('the per-agent deadlines sit inside each agent’s own hook limit', () => {
     expect(DEADLINE_MS).toEqual({ copilot: 5_000, codex: 25_000, antigravity: 20_000 })
   })

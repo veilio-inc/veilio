@@ -14,6 +14,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
   closeSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -150,7 +151,9 @@ export function loadSession(root: string, agent: Agent, session: string): Loaded
 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
-function lock(path: string): (() => void) | undefined {
+type Held = { release: () => void; held: () => boolean }
+
+function lock(path: string): Held | undefined {
   const lockPath = `${path}.lock`
   const token = `${process.pid}.${randomBytes(8).toString('hex')}`
   const until = Date.now() + LOCK_WAIT_MS
@@ -164,9 +167,14 @@ function lock(path: string): (() => void) | undefined {
       }
       // Released only while it is still this holder's: a lock taken over as
       // stale belongs to someone else by then.
-      return () => {
-        if (readFileSync(lockPath, 'utf8') === token) unlinkSync(lockPath)
+      const held = () => {
+        try {
+          return readFileSync(lockPath, 'utf8') === token
+        } catch {
+          return false
+        }
       }
+      return { held, release: () => (held() ? unlinkSync(lockPath) : undefined) }
     } catch (e) {
       if (code(e) !== 'EEXIST') throw e
     }
@@ -176,6 +184,16 @@ function lock(path: string): (() => void) | undefined {
       if (Date.now() - lstatSync(lockPath).mtimeMs > STALE_LOCK_MS) {
         const aside = `${lockPath}.${token}.stale`
         renameSync(lockPath, aside)
+        // Between the look and the rename another waiter may have taken the
+        // stale lock over and a new holder made a fresh one: a fresh lock
+        // renamed aside goes back where it was (unless a newer one is there).
+        if (Date.now() - lstatSync(aside).mtimeMs <= STALE_LOCK_MS) {
+          try {
+            linkSync(aside, lockPath)
+          } catch (e) {
+            if (code(e) !== 'EEXIST') throw e
+          }
+        }
         unlinkSync(aside)
       }
     } catch (e) {
@@ -196,15 +214,24 @@ export function updateSession(
   change: (state: SessionState, mark: (value: string) => void) => void,
   now: number
 ): Loaded {
-  return write(root, agent, session, change, now, false)
+  return write(root, agent, session, change, now, 'update')
 }
 
 /** At the agent's session start (Antigravity: its first model call): create
  *  the session's file, or keep the one a resumed session already has, and
- *  prune files untouched for 24 hours. */
-export function startSession(root: string, agent: Agent, session: string, now: number): Loaded {
-  pruneSessions(root, now)
-  return write(root, agent, session, () => {}, now, true)
+ *  prune other sessions' files untouched for 24 hours. A resumed session
+ *  whose file is gone fails closed: what it destroyed is not known. */
+export function startSession(
+  root: string,
+  agent: Agent,
+  session: string,
+  now: number,
+  options: { resumed?: boolean } = {}
+): Loaded {
+  const bad = idProblem(session)
+  if (bad) return { ok: false, reason: bad }
+  pruneSessions(root, now, sessionPath(root, agent, session))
+  return write(root, agent, session, () => {}, now, options.resumed ? 'resume' : 'start')
 }
 
 function existingOrFresh(root: string, agent: Agent, session: string, now: number): Loaded {
@@ -225,7 +252,7 @@ function write(
   session: string,
   change: (state: SessionState, mark: (value: string) => void) => void,
   now: number,
-  creating: boolean
+  mode: 'start' | 'resume' | 'update'
 ): Loaded {
   const bad = idProblem(session)
   if (bad) return { ok: false, reason: bad }
@@ -234,12 +261,13 @@ function write(
     if (dir) return { ok: false, reason: dir }
     mkdirSync(join(root, STORE_DIR, 'sessions'), { recursive: true, mode: 0o700 })
     const path = sessionPath(root, agent, session)
-    const release = lock(path)
-    if (!release) return { ok: false, reason: 'the session file stayed locked' }
+    const lockHeld = lock(path)
+    if (!lockHeld) return { ok: false, reason: 'the session file stayed locked' }
     try {
-      const loaded = creating
-        ? existingOrFresh(root, agent, session, now)
-        : loadSession(root, agent, session)
+      const loaded =
+        mode === 'start'
+          ? existingOrFresh(root, agent, session, now)
+          : loadSession(root, agent, session)
       if (!loaded.ok) return loaded
       const state = loaded.state
       change(state, (value) => {
@@ -253,10 +281,16 @@ function write(
       } finally {
         closeSync(fd)
       }
+      // A lock lost to a takeover while this update ran: the other holder's
+      // write stands, and this event fails closed instead of overwriting it.
+      if (!lockHeld.held()) {
+        unlinkSync(tmp)
+        return { ok: false, reason: 'the session file was taken over during the update' }
+      }
       renameSync(tmp, path)
       return { ok: true, state }
     } finally {
-      release()
+      lockHeld.release()
     }
   } catch (e) {
     return { ok: false, reason: `the session file cannot be written (${code(e) ?? 'error'})` }
@@ -264,7 +298,7 @@ function write(
 }
 
 /** Remove session files untouched for 24 hours. */
-function pruneSessions(root: string, now: number): void {
+function pruneSessions(root: string, now: number, keep: string): void {
   const dir = join(root, STORE_DIR, 'sessions')
   if (dirProblem(root)) return
   let names: string[]
@@ -276,6 +310,7 @@ function pruneSessions(root: string, now: number): void {
   for (const name of names) {
     if (!name.endsWith('.json')) continue
     const path = join(dir, name)
+    if (path === keep) continue
     try {
       const st = lstatSync(path)
       if (st.isFile() && now - st.mtimeMs > MAX_AGE_MS) unlinkSync(path)

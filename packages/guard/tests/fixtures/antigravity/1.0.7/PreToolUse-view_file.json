@@ -9,7 +9,5 @@
     "name": "view_file"
   },
   "transcriptPath": "<home>/.gemini/antigravity-cli/brain/693d5a63-5588-4e00-92b6-a29ac33b39c6/.system_generated/logs/transcript_full.jsonl",
-  "workspacePaths": [
-    "<project>"
-  ]
+  "workspacePaths": ["<project>"]
 }

@@ -5,9 +5,7 @@
   "toolName": "rg",
   "toolArgs": {
     "pattern": "ZorblaxQuintLedger|settle",
-    "paths": [
-      "<project>"
-    ],
+    "paths": ["<project>"],
     "output_mode": "content",
     "glob": "*.{ts,tsx,js,jsx,json,md}",
     "-n": true,

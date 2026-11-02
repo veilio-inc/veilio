@@ -1,6 +1,7 @@
 # Recorded hook payloads (spec 069, research R6)
 
 Recorded live on 2026-11-02 in a throwaway project, one file per event kind and tool. Three things were replaced, and nothing else changed:
+
 - the project path, by `<project>`;
 - the home directory, by `<home>`;
 - the fake key, by AWS's documented example `AKIAIOSFODNN7EXAMPLE`.

@@ -208,6 +208,34 @@ describe('session state file', () => {
     expect(existsSync(lockPath)).toBe(false)
   })
 
+  it('a session start never prunes its own file, however old (security review)', () => {
+    start('long')
+    update('long', (s, mark) => mark(KEY))
+    const path = sessionPath(root, 'copilot', 'long')
+    utimesSync(path, new Date(NOW - 30 * 3600_000), new Date(NOW - 30 * 3600_000))
+    const again = start('long')
+    expect(again.ok && hasDestroyed(again.state, KEY)).toBe(true)
+  })
+
+  it('a resumed session whose file is gone fails closed instead of starting fresh', () => {
+    start('s1')
+    rmSync(sessionPath(root, 'copilot', 's1'))
+    expect(startSession(root, 'copilot', 's1', NOW, { resumed: true }).ok).toBe(false)
+    expect(existsSync(sessionPath(root, 'copilot', 's1'))).toBe(false)
+  })
+
+  it('an update whose lock was taken over meanwhile fails closed and keeps the other write', () => {
+    start('s1')
+    const lockPath = `${sessionPath(root, 'copilot', 's1')}.lock`
+    const r = update('s1', (s) => {
+      s.minted.push('__MINE__1')
+      writeFileSync(lockPath, 'the-new-holder')
+    })
+    expect(r.ok).toBe(false)
+    const loaded = load('s1')
+    expect(loaded.ok && loaded.state.minted).toEqual([])
+  })
+
   it('two processes writing at once both keep their entries', async () => {
     const run = promisify(execFile)
     const mod = pathToFileURL(resolve(import.meta.dirname, '../src/session-state.ts')).href
