@@ -106,6 +106,10 @@ jobs:
       - name: Guard engine copy matches the build
         run: node scripts/sync-guard-engine.mjs --check
 
+      # The plugin also runs a copy of the guard core (packages/guard/src).
+      - name: Guard core copy matches packages/guard
+        run: node scripts/sync-guard-core.mjs --check
+
       # The guard's hooks run inside Claude Code, so its tests run under Claude
       # Code's own test kit: no session, sign-in or network beyond the install.
       # Pinned, because the mods API is new and the kit checks hook results

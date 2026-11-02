@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { RECORDED } from '../../plugins/veilio-guard/tests/fixtures/recorded.ts'
-import { argumentPolicy, languageOf, resultPolicy } from '../../plugins/veilio-guard/lib/policy.ts'
+import { argumentPolicy, languageOf, resultPolicy } from '../../packages/guard/src/policy.ts'
 
 // Spec 033 data-model tables A and B, as data. What a tool's arguments get
 // before it runs, and which fields of its result the model reads.

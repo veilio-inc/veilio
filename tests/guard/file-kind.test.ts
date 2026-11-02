@@ -14,7 +14,7 @@ import {
 import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 ;(globalThis as { __veilioStrictMaps?: boolean }).__veilioStrictMaps = true
 
 const FILES: Record<string, string> = {

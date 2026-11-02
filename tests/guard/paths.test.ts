@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  DEFAULT_RAW_ONLY,
-  isRawOnly,
-  pathsInCommand,
-} from '../../plugins/veilio-guard/lib/paths.ts'
+import { DEFAULT_RAW_ONLY, isRawOnly, pathsInCommand } from '../../packages/guard/src/paths.ts'
 
 // FR-004: files that must never reach the model are refused before the tool
 // runs. A project can add patterns; it cannot remove the built-in ones.

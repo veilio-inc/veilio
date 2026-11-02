@@ -10,8 +10,8 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
-import { applyMap, scrubSource, survivingSecrets } from '../../plugins/veilio-guard/lib/scrub.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
+import { applyMap, scrubSource, survivingSecrets } from '../../packages/guard/src/scrub.ts'
 import type { FileKind } from '../../plugins/veilio-guard/vendor/engine/index.js'
 
 // Security audit (spec 064 regression): a dictionary-word password is an

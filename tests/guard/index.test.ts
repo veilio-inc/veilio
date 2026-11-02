@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ProjectIndex, type IndexIO } from '../../plugins/veilio-guard/lib/index.ts'
+import { ProjectIndex, type IndexIO } from '../../packages/guard/src/index.ts'
 
 // Spec 050 R1: the project's tracked source files, indexed so that a result is
 // masked by what it contains even before Claude has read anything. The guard

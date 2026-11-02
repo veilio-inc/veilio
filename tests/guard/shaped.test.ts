@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { maskShaped, NO_CONTEXT } from '../../plugins/veilio-guard/lib/scrub.ts'
+import { maskShaped, NO_CONTEXT } from '../../packages/guard/src/scrub.ts'
 import { restore } from '../../plugins/veilio-guard/vendor/engine/index.js'
 
 // Spec 050 R1: a name shaped like an identifier that is still in a result after

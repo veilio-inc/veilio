@@ -1,6 +1,6 @@
 // veilio-guard: keeps the project's real identifiers and secrets away from the
 // model in Claude Code (spec 033). Wiring only - the decisions are in
-// ../lib/guard.ts, and contracts/mod.md lists every event handled here.
+// ../vendor/guard/guard.ts (packages/guard/src), and contracts/mod.md lists every event handled here.
 //
 // Every hook that scrubs has a .catch handler that answers with a constant:
 // when scrubbing throws or overruns, the result is withheld, the prompt is not
@@ -11,9 +11,9 @@ import {
   WITHHELD_FAILED,
   type GuardIO,
   type ToolEvent,
-} from '../lib/guard.ts'
-import { bandText, MODEL_NOTE, statusText } from '../lib/ui.ts'
-import { deepRewrite } from '../lib/fields.ts'
+} from '../vendor/guard/guard.ts'
+import { bandText, MODEL_NOTE, statusText } from '../vendor/guard/ui.ts'
+import { deepRewrite } from '../vendor/guard/fields.ts'
 import {
   commandRows,
   configDirOf,
@@ -22,8 +22,8 @@ import {
   parsePublicMarketplaces,
   publicEntries,
   type PublicMarketplace,
-} from '../lib/listings.ts'
-import type { AgentOfferInput, Host, Next, On, HookEvent } from '../lib/host.ts'
+} from '../vendor/guard/listings.ts'
+import type { AgentOfferInput, Host, Next, On, HookEvent } from '../vendor/guard/host.ts'
 
 type Options = { rawOnly?: string[]; mcpRestore?: string[]; publicMarketplaces?: unknown[] }
 
@@ -47,7 +47,7 @@ let loading: Promise<Guard> | null = null
 let config: { rawOnly: string[]; mcpRestore: string[] } = { rawOnly: [], mcpRestore: [] }
 // Guard decision 1: the offers the engine made since the last agent listing,
 // each recorded once it is made: the provenance of the next listing's
-// entries (lib/listings.ts). A listing round takes them and starts afresh.
+// entries (vendor/guard/listings.ts). A listing round takes them and starts afresh.
 const offers = new Map<string, AgentOfferInput>()
 // Marketplaces the user pins as public in the plugin's own settings (never a
 // project's .veilio/guard.json), each with its source; entries without one

@@ -10,14 +10,9 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import {
-  NO_CONTEXT,
-  applyMap,
-  maskShaped,
-  scrubSource,
-} from '../../plugins/veilio-guard/lib/scrub.ts'
-import { bandText } from '../../plugins/veilio-guard/lib/ui.ts'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { NO_CONTEXT, applyMap, maskShaped, scrubSource } from '../../packages/guard/src/scrub.ts'
+import { bandText } from '../../packages/guard/src/ui.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 import { ruleBudget } from '../../plugins/veilio-guard/vendor/engine/index.js'
 import type { CustomRule, RuleBudget } from '../../plugins/veilio-guard/vendor/engine/index.js'
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import { frontmatterDescription } from '../../plugins/veilio-guard/lib/frontmatter.ts'
+import { frontmatterDescription } from '../../packages/guard/src/frontmatter.ts'
 
 // Guard decision 1 (code review of d705b14): the description a cached
 // plugin file declares, as YAML reads it. Checked against the `yaml` library

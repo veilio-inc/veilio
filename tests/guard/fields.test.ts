@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { RECORDED } from '../../plugins/veilio-guard/tests/fixtures/recorded.ts'
-import { deepRewrite, rewriteFields } from '../../plugins/veilio-guard/lib/fields.ts'
+import { deepRewrite, rewriteFields } from '../../packages/guard/src/fields.ts'
 
 // A rewritten tool result must keep the tool's schema: Claude Code validates a
 // hook's answer and refuses one whose enum fields changed ("Tool output

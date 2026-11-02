@@ -2,7 +2,7 @@
 // makes ($.fs.*, $.session.cwd, $.ui.log/toast, $.command.register) answered
 // the way Claude Code would answer them, with every write recorded.
 import { RECORDED, type Fields, type RecordedRun, type ToolRecord } from './fixtures/recorded.ts'
-import type { ToolEvent } from '../lib/guard.ts'
+import type { ToolEvent } from '../vendor/guard/guard.ts'
 import type { TestOn } from './kit.ts'
 
 // Every hook test: a map grown any way but grow() throws (review of 5347c7c).

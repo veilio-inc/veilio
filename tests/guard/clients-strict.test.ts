@@ -21,7 +21,7 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { main } from '../../packages/cli/src/index.ts'
 import type { Io } from '../../packages/cli/src/commands.ts'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 
 ;(globalThis as { __veilioStrictMaps?: boolean }).__veilioStrictMaps = true
 

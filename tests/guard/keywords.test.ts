@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyMap, NO_CONTEXT } from '../../plugins/veilio-guard/lib/scrub.ts'
+import { applyMap, NO_CONTEXT } from '../../packages/guard/src/scrub.ts'
 
 // Spec 050 US2 / R3: a map built before this fix can hold keywords - on
 // 2026-10-24 a misread file put `const`, `export` and `new` into this

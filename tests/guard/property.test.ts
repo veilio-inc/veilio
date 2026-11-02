@@ -14,7 +14,9 @@ import { join, resolve } from 'node:path'
 
 // GUARD_ROOT runs the same property against another checkout of the plugin.
 const PLUGIN = process.env.GUARD_ROOT ?? resolve(import.meta.dirname, '../../plugins/veilio-guard')
-const { applyMap, Destroyed, survivingSecrets } = await import(join(PLUGIN, 'lib/scrub.ts'))
+const { applyMap, Destroyed, survivingSecrets } = await import(
+  join(PLUGIN, 'vendor/guard/scrub.ts')
+)
 const { leaks } = await import(
   resolve(import.meta.dirname, '../../plugins/veilio-guard/tests/fixtures/oracle.ts')
 )

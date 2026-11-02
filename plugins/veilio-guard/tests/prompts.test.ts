@@ -3,7 +3,7 @@
 import { expect, test } from 'claude-code/testing'
 import { CANARY, mapFile, project, recorded, recordedPrompt, ROOT, STRIPE } from './helpers.ts'
 import type { Fields } from './fixtures/recorded.ts'
-import { MODEL_NOTE } from '../lib/ui.ts'
+import { MODEL_NOTE } from '../vendor/guard/ui.ts'
 
 const MAP = { __CLS__1: CANARY }
 
