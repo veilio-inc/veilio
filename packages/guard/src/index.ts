@@ -8,8 +8,8 @@
 // into the map through `onFile`. The guard hands every call a deadline: a file
 // it cannot read, or cannot reach in time, comes back so the result that named
 // it can be withheld rather than sent.
-import { externalNames, parseDeclarations, parseShellDeclarations } from '../vendor/engine/index.js'
-import type { Language, ProjectShape } from '../vendor/engine/index.js'
+import { externalNames, parseDeclarations, parseShellDeclarations } from './engine.ts'
+import type { Language, ProjectShape } from './engine.ts'
 import { isSourcePath, languageOf } from './policy.ts'
 
 export type IndexIO = {

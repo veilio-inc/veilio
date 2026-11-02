@@ -4,7 +4,7 @@
 // own new entries, and treats a placeholder that would mean two names as a
 // conflict to resolve by masking again - never by overwriting.
 
-import { isLocalTag, isRolePlaceholder, isSaneBlock } from '../vendor/engine/index.js'
+import { isLocalTag, isRolePlaceholder, isSaneBlock } from './engine.ts'
 
 export type SymbolMap = Record<string, string>
 export type StoredMap = {

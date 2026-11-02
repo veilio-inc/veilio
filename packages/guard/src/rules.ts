@@ -4,8 +4,8 @@
 // `~/.veilio/credential.json` is signed in as. It does not import the CLI, so
 // both files are read here with the CLI's tolerance: absent or damaged reads
 // as no rules, never as a failed load.
-import { isEngineBase, isSafeRegex, STORE_DIR } from '../vendor/engine/index.js'
-import type { CustomRule } from '../vendor/engine/index.js'
+import { isEngineBase, isSafeRegex, STORE_DIR } from './engine.ts'
+import type { CustomRule } from './engine.ts'
 
 export type RulesSkipped = {
   vaultLocked: number

@@ -28,7 +28,7 @@ import {
   SECRET_DISPOSITIONS,
   shannonEntropy,
   valueSpans,
-} from '../vendor/engine/index.js'
+} from './engine.ts'
 import type {
   CustomRule,
   FileKind,
@@ -36,7 +36,7 @@ import type {
   LanguageOption,
   RuleBudget,
   RuleMatcher,
-} from '../vendor/engine/index.js'
+} from './engine.ts'
 import type { Block } from './mapfile.ts'
 
 export type SymbolMap = Record<string, string>

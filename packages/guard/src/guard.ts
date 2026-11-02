@@ -48,8 +48,8 @@ import {
   versionOf,
 } from './scrub.ts'
 import type { MaskContext, Numbering, ScanResult } from './scrub.ts'
-import { fileKindOf, restore, ruleBudget, scanSecrets } from '../vendor/engine/index.js'
-import type { RuleBudget } from '../vendor/engine/index.js'
+import { fileKindOf, restore, ruleBudget, scanSecrets } from './engine.ts'
+import type { RuleBudget } from './engine.ts'
 import { MODEL_NOTE } from './ui.ts'
 import { NO_RULES, readGuardRules, type GuardRules } from './rules.ts'
 import { wholeEntries } from './listings.ts'

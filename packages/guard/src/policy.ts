@@ -14,8 +14,8 @@
 // every string of its result rewritten, so a tool added tomorrow is covered
 // before anyone lists it.
 
-import { languageOfPath } from '../vendor/engine/index.js'
-import type { Language, LanguageOption } from '../vendor/engine/index.js'
+import { languageOfPath } from './engine.ts'
+import type { Language, LanguageOption } from './engine.ts'
 
 export type ArgumentPolicy = {
   mode: 'strict' | 'lenient' | 'none'
