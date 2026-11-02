@@ -1,0 +1,14 @@
+{
+  "sessionId": "1a13bef6-c097-4e98-b5bc-031d419e7074",
+  "timestamp": 1793626405698,
+  "cwd": "<project>",
+  "toolName": "bash",
+  "toolArgs": {
+    "command": "git status --short",
+    "description": "Check working tree changes"
+  },
+  "toolResult": {
+    "resultType": "success",
+    "textResultForLlm": "M .github/hooks/record.json\n<shellId: 0 completed with exit code 0>"
+  }
+}

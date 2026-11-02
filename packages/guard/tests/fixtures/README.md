@@ -1,0 +1,10 @@
+# Recorded hook payloads (spec 069, research R6)
+
+Recorded live on 2026-11-02 in a throwaway project, one file per event kind and tool. Three things were replaced, and nothing else changed:
+- the project path, by `<project>`;
+- the home directory, by `<home>`;
+- the fake key, by AWS's documented example `AKIAIOSFODNN7EXAMPLE`.
+
+- `copilot/1.0.105`: the runtime version the session reported (the binary was 1.0.91). `apply_patch` arguments are a plain string.
+- `codex/0.164.0`: the Codex bundled in the ChatGPT app (0.164.0-alpha.11.1).
+- `antigravity/1.0.7`: `agy -p`. Two tool sets were seen in different sessions. `PreToolUse-run_command.json` is rebuilt (its `_rebuilt` field says how): its arguments come from a probe log, wrapped in a recorded envelope.

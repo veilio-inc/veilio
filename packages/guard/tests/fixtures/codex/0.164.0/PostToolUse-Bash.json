@@ -1,0 +1,15 @@
+{
+  "session_id": "01a19d65-de5e-7200-9761-eaa63129193d",
+  "turn_id": "01a19d65-e115-7063-9f49-9ad0f2389e91",
+  "transcript_path": "<home>/.codex/sessions/2026/11/02/rollout-2026-11-02T18-54-21-01a19d65-de5e-7200-9761-eaa63129193d.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "pwd && sed -n '1,240p' src/ledger.ts && rg -n \"ZorblaxQuintLedger|settle\" . --glob '!node_modules' --glob '!dist' && if [ -f .env ]; then sed -E 's/(^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=).*/\\1<redacted>/' .env; else echo '.env not found'; fi"
+  },
+  "tool_response": "<project>\nexport class ZorblaxQuintLedger {\n  settle() { return \"ok\" }\n}\n./src/ledger.ts:1:export class ZorblaxQuintLedger {\n./src/ledger.ts:2:  settle() { return \"ok\" }\nAPI_KEY=<redacted>\n",
+  "tool_use_id": "exec-fac5be35-50f8-4f38-8168-bfdb34629252"
+}

@@ -1,0 +1,20 @@
+{
+  "artifactDirectoryPath": "<home>/.gemini/antigravity-cli/brain/209a5289-8314-43df-a958-31a7717b4835",
+  "conversationId": "209a5289-8314-43df-a958-31a7717b4835",
+  "error": "",
+  "lastUserInput": "This is a throwaway test project. Read src/ledger.ts and quote its first line exactly. Then create src/report.ts that imports the class from ./ledger and exports report() returning new <that class>().settle(). Then list the src directory.",
+  "modelName": "gemini-3.8-flash-high",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "EndLine": 50,
+      "Path": "<project>/src/ledger.ts",
+      "StartLine": 1
+    },
+    "name": "read_file"
+  },
+  "transcriptPath": "<home>/.gemini/antigravity-cli/brain/209a5289-8314-43df-a958-31a7717b4835/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "<project>"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "sessionId": "39ec966d-c3f1-4af1-bd30-69e24123e960",
+  "timestamp": 1793626348553,
+  "cwd": "<project>",
+  "toolName": "view",
+  "toolArgs": {
+    "path": "<project>/src/ledger.ts"
+  }
+}
