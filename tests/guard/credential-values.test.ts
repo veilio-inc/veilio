@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 import { applyMap, scrubSource, survivingSecrets } from '../../packages/guard/src/scrub.ts'
-import type { FileKind } from '../../plugins/veilio-guard/vendor/engine/index.js'
+import type { FileKind } from '../../packages/guard/src/engine.ts'
 
 // Security audit (spec 064 regression): a dictionary-word password is an
 // ordinary word, which 064 shows as written - but as the value of a

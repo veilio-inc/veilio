@@ -34,7 +34,7 @@ export interface Host {
   readonly env: { get(name: string): Promise<string | undefined> }
   readonly command: {
     /** The slash commands, skills among them: read as unknown, narrowed by
-     *  lib/listings.ts. */
+     *  listings.ts. */
     list(): Promise<unknown>
     register(spec: {
       name: string

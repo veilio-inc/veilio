@@ -35,7 +35,10 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'sync-guard-core-'))
   mkdirSync(join(root, 'packages/guard/src'), { recursive: true })
   for (const f of CORE) writeFileSync(join(root, 'packages/guard/src', `${f}.ts`), `// ${f}\n`)
-  writeFileSync(join(root, 'packages/guard/src/engine.ts'), "export * from '@veilio-inc/engine'\n")
+  writeFileSync(
+    join(root, 'packages/guard/src/engine.ts'),
+    "// shim\nexport * from '@veilio-inc/engine'\n"
+  )
   writeFileSync(join(root, 'packages/guard/src/session-state.ts'), '// not core\n')
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
@@ -45,7 +48,9 @@ describe('sync-guard-core', () => {
     expect(run()).toBe(0)
     for (const f of CORE)
       expect(readFileSync(join(root, DEST, `${f}.ts`), 'utf8')).toBe(`// ${f}\n`)
-    expect(readFileSync(join(root, DEST, 'engine.ts'), 'utf8')).toContain("'../engine/index.js'")
+    expect(readFileSync(join(root, DEST, 'engine.ts'), 'utf8')).toBe(
+      "// shim\nexport * from '../engine/index.js'\n"
+    )
     expect(() => readFileSync(join(root, DEST, 'session-state.ts'))).toThrow()
     expect(run('--check')).toBe(0)
   })
@@ -72,5 +77,32 @@ describe('sync-guard-core', () => {
     rmSync(join(root, 'packages/guard/src/policy.ts'))
     expect(run()).toBe(2)
     expect(run('--check')).toBe(2)
+  })
+
+  it('--check fails when the source engine.ts changes and the copy does not', () => {
+    run()
+    writeFileSync(
+      join(root, 'packages/guard/src/engine.ts'),
+      "export { restore } from '@veilio-inc/engine'\n"
+    )
+    expect(run('--check')).toBe(1)
+  })
+
+  it('refuses an engine.ts that does not import the package exactly once', () => {
+    writeFileSync(join(root, 'packages/guard/src/engine.ts'), "export * from './local.ts'\n")
+    expect(run()).toBe(2)
+  })
+
+  it('refuses a core file importing a sibling the list leaves out', () => {
+    writeFileSync(join(root, 'packages/guard/src/scrub.ts'), "import { t } from './tokens.ts'\n")
+    writeFileSync(join(root, 'packages/guard/src/tokens.ts'), 'export const t = 1\n')
+    expect(run()).toBe(2)
+    expect(run('--check')).toBe(2)
+  })
+
+  it('ignores dotfiles such as a Finder .DS_Store in the copy', () => {
+    run()
+    writeFileSync(join(root, DEST, '.DS_Store'), '')
+    expect(run('--check')).toBe(0)
   })
 })

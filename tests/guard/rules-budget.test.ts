@@ -13,8 +13,8 @@ import { tmpdir } from 'node:os'
 import { NO_CONTEXT, applyMap, maskShaped, scrubSource } from '../../packages/guard/src/scrub.ts'
 import { bandText } from '../../packages/guard/src/ui.ts'
 import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
-import { ruleBudget } from '../../plugins/veilio-guard/vendor/engine/index.js'
-import type { CustomRule, RuleBudget } from '../../plugins/veilio-guard/vendor/engine/index.js'
+import { ruleBudget } from '../../packages/guard/src/engine.ts'
+import type { CustomRule, RuleBudget } from '../../packages/guard/src/engine.ts'
 
 // Security audit: a Read whose custom rules ran out of matching budget is
 // counted, and the band says custom rules stopped matching.

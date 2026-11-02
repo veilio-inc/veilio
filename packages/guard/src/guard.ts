@@ -788,7 +788,7 @@ export class Guard {
   }
 
   /** A skill or agent listing (guard decision 1, spec 050 R7): each public
-   *  entry (lib/listings.ts) where it stands whole is held while the listing
+   *  entry (listings.ts) where it stands whole is held while the listing
    *  is masked as a whole, then put back as written, less any credential
    *  this session destroyed. Everything else is masked as any reminder is. */
   applyListing(

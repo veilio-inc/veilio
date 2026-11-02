@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { maskShaped, NO_CONTEXT } from '../../packages/guard/src/scrub.ts'
-import { restore } from '../../plugins/veilio-guard/vendor/engine/index.js'
+import { restore } from '../../packages/guard/src/engine.ts'
 
 // Spec 050 R1: a name shaped like an identifier that is still in a result after
 // the map is applied - a file the index has not reached, a generated file - is

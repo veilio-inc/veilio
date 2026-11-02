@@ -2,12 +2,13 @@
 // Copies the guard core into the Claude Code guard plugin.
 //
 // A mod may only import files inside its own plugin directory, so
-// plugins/veilio-guard/vendor/guard holds a byte-for-byte copy of the core
-// files in packages/guard/src that the plugin loads. Only engine.ts differs:
-// the copy points at the vendored engine (../engine, see
-// sync-guard-engine.mjs) instead of the npm package. The copy is committed,
-// so installing the plugin from git needs no build. `--check` exits 1 when
-// the copy differs, so CI catches a plugin running a guard nobody tested.
+// plugins/veilio-guard/vendor/guard holds a copy of the core files in
+// packages/guard/src that the plugin loads. Each is copied byte for byte,
+// except engine.ts, whose one import of the npm package becomes the vendored
+// engine (../engine, see sync-guard-engine.mjs). The copy is committed, so
+// installing the plugin from git needs no build. `--check` exits 1 when the
+// copy differs, so CI catches a plugin running a guard nobody tested; a core
+// file importing a sibling the list leaves out stops both modes.
 //
 //   node scripts/sync-guard-core.mjs           copy the core in
 //   node scripts/sync-guard-core.mjs --check   compare only
@@ -19,6 +20,7 @@ const DEST = 'plugins/veilio-guard/vendor/guard'
 // The files the Claude Code plugin loads. Adapters, the hook program and the
 // session state serve the other agents and stay out of the plugin.
 const CORE = [
+  'engine.ts',
   'fields.ts',
   'frontmatter.ts',
   'guard.ts',
@@ -32,21 +34,37 @@ const CORE = [
   'scrub.ts',
   'ui.ts',
 ]
-const ENGINE = Buffer.from(
-  "// The vendored copy of packages/guard/src/engine.ts: the plugin can only\n// import inside its own directory, so it uses the vendored engine.\nexport * from '../engine/index.js'\n"
-)
+const PACKAGE = "'@veilio-inc/engine'"
+const VENDORED = "'../engine/index.js'"
 const check = process.argv.includes('--check')
+const fail = (code, message) => {
+  console.error(`sync-guard-core: ${message}`)
+  process.exit(code)
+}
 
 const missing = CORE.filter((name) => !existsSync(join(SRC, name)))
-if (missing.length) {
-  console.error(`sync-guard-core: ${SRC} is missing ${missing.join(', ')}`)
-  process.exit(2)
+if (missing.length) fail(2, `${SRC} is missing ${missing.join(', ')}`)
+
+const wanted = new Map()
+for (const name of CORE) {
+  let text = readFileSync(join(SRC, name), 'utf8')
+  if (name === 'engine.ts') {
+    if (text.split(PACKAGE).length !== 2)
+      fail(2, `${SRC}/engine.ts must import ${PACKAGE} exactly once`)
+    text = text.replace(PACKAGE, VENDORED)
+  }
+  wanted.set(name, Buffer.from(text))
 }
-const wanted = new Map(CORE.map((name) => [name, readFileSync(join(SRC, name))]))
-wanted.set('engine.ts', ENGINE)
+
+const dangling = []
+for (const [name, bytes] of wanted)
+  for (const [, dep] of bytes.toString('utf8').matchAll(/from '\.\/([^']+)'/g))
+    if (!wanted.has(dep)) dangling.push(`${name} -> ./${dep}`)
+if (dangling.length) fail(2, `core files import files not in the list: ${dangling.join(', ')}`)
 
 if (check) {
-  const copied = existsSync(DEST) ? readdirSync(DEST) : []
+  // Dotfiles (a Finder .DS_Store) are not part of the copy.
+  const copied = existsSync(DEST) ? readdirSync(DEST).filter((n) => !n.startsWith('.')) : []
   const differs = [...wanted]
     .filter(
       ([name, bytes]) =>
@@ -56,8 +74,7 @@ if (check) {
   for (const name of copied) if (!wanted.has(name)) differs.push(name)
   if (differs.length) {
     console.error(`sync-guard-core: ${DEST} differs from ${SRC}: ${differs.join(', ')}`)
-    console.error('Run node scripts/sync-guard-core.mjs and commit the result.')
-    process.exit(1)
+    fail(1, 'Run node scripts/sync-guard-core.mjs and commit the result.')
   }
   console.log(`sync-guard-core: ${DEST} matches ${SRC} (${wanted.size} files)`)
   process.exit(0)
