@@ -203,7 +203,7 @@ describe('session state file', () => {
     start('s1')
     const lockPath = `${sessionPath(root, 'copilot', 's1')}.lock`
     writeFileSync(lockPath, 'dead-holder')
-    utimesSync(lockPath, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000))
+    utimesSync(lockPath, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000))
     expect(update('s1', (s) => s.minted.push('__CLS__1')).ok).toBe(true)
     expect(existsSync(lockPath)).toBe(false)
   })
@@ -234,6 +234,29 @@ describe('session state file', () => {
     expect(r.ok).toBe(false)
     const loaded = load('s1')
     expect(loaded.ok && loaded.state.minted).toEqual([])
+  })
+
+  it('an update fails closed when the file changed under it, keeping the other write', () => {
+    start('s1')
+    const path = sessionPath(root, 'copilot', 's1')
+    const r = update('s1', (s) => {
+      s.minted.push('__MINE__1')
+      const other = JSON.parse(readFileSync(path, 'utf8'))
+      other.minted.push('__THEIRS__1')
+      writeFileSync(path, JSON.stringify(other), { mode: 0o600 })
+    })
+    expect(r.ok).toBe(false)
+    const loaded = load('s1')
+    expect(loaded.ok && loaded.state.minted).toEqual(['__THEIRS__1'])
+  })
+
+  it('a lock younger than any hook can live is never taken over', () => {
+    start('s1')
+    const lockPath = `${sessionPath(root, 'copilot', 's1')}.lock`
+    writeFileSync(lockPath, 'slow-but-alive')
+    utimesSync(lockPath, new Date(Date.now() - 30_000), new Date(Date.now() - 30_000))
+    expect(update('s1', () => {}).ok).toBe(false)
+    expect(readFileSync(lockPath, 'utf8')).toBe('slow-but-alive')
   })
 
   it('two processes writing at once both keep their entries', async () => {

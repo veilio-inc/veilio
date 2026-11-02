@@ -49,7 +49,9 @@ export type Loaded = { ok: true; state: SessionState } | { ok: false; reason: st
 
 const MAX_AGE_MS = 24 * 3600_000
 const LOCK_WAIT_MS = 3_000
-const STALE_LOCK_MS = 10_000
+// Longer than any hook can live (the hook program's hard deadline is at most
+// 25 s, hook/failclosed.ts DEADLINE_MS), so only a dead holder's lock is taken over.
+const STALE_LOCK_MS = 60_000
 const ID = /^[A-Za-z0-9._-]{1,200}$/
 
 export function sessionPath(root: string, agent: Agent, session: string): string {
@@ -264,6 +266,7 @@ function write(
     const lockHeld = lock(path)
     if (!lockHeld) return { ok: false, reason: 'the session file stayed locked' }
     try {
+      const before = currentText(path)
       const loaded =
         mode === 'start'
           ? existingOrFresh(root, agent, session, now)
@@ -287,6 +290,12 @@ function write(
         unlinkSync(tmp)
         return { ok: false, reason: 'the session file was taken over during the update' }
       }
+      // Compare and swap: a file changed since it was read here was written by
+      // someone else; overwriting it would drop their entries.
+      if (currentText(path) !== before) {
+        unlinkSync(tmp)
+        return { ok: false, reason: 'the session file changed during the update' }
+      }
       renameSync(tmp, path)
       return { ok: true, state }
     } finally {
@@ -294,6 +303,15 @@ function write(
     }
   } catch (e) {
     return { ok: false, reason: `the session file cannot be written (${code(e) ?? 'error'})` }
+  }
+}
+
+function currentText(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8')
+  } catch (e) {
+    if (code(e) === 'ENOENT') return null
+    throw e
   }
 }
 

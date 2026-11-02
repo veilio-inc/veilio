@@ -36,7 +36,7 @@ it('a fresh lock renamed aside by a late takeover is put back, and the waiter do
   expect(startSession(root, 'copilot', 's1', Date.now()).ok).toBe(true)
   const lockPath = `${sessionPath(root, 'copilot', 's1')}.lock`
   writeFileSync(lockPath, 'dead-holder')
-  utimesSync(lockPath, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000))
+  utimesSync(lockPath, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000))
   freshenNextLockRename = true
   const r = updateSession(root, 'copilot', 's1', (s) => s.minted.push('__MINE__1'), Date.now())
   expect(r.ok).toBe(false)
