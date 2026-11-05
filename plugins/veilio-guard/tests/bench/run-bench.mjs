@@ -2,7 +2,8 @@
 // run headless three ways: no guard, the guard on a fresh map, and the guard
 // on a map built beforehand with `veilio scrub` (what a project that already
 // uses Veilio has). score-bench.mjs then compares pass rate, turns, cost and
-// tokens.
+// tokens. The copilot-* arms run the same tasks with GitHub Copilot CLI
+// (`copilot -p`) instead, without and with the guard (spec 069 T022).
 //
 //   node plugins/veilio-guard/tests/bench/run-bench.mjs [options]
 //     --repo <path>     repository to work in (default: this one). A private
@@ -11,7 +12,18 @@
 //     --tasks <file>    task list (default: tasks/veilio-oss.json)
 //     --model <id>      (default: claude-sonnet-5-5)
 //     --reps <n>        sessions per task and arm (default: 3)
-//     --arms <list>     (default: plain,guard-cold,guard-warm)
+//     --arms <list>     (default: plain,guard-cold,guard-warm). Also:
+//                       guard-team, mcp, mcp-team, cli, cli-team, and
+//                       copilot-plain, copilot-guard: Copilot CLI with the
+//                       same tools (bench-lib COPILOT_TOOLS), its own default
+//                       model, in a HOME and COPILOT_HOME of the session's
+//                       own, signed in with GH_TOKEN from `gh auth token`.
+//                       copilot-guard first runs `veilio guard install --agent
+//                       copilot` there, in the task's copy; a failed install
+//                       stops the run. What the model was sent is read from
+//                       Copilot's debug log (its wire requests); the cost is
+//                       Copilot's AI credits. --model and --max-turns do not
+//                       apply to them.
 //     --only <ids>      these task ids only, comma-separated
 //     --max-turns <n>   (default: 40)
 //     --out <dir>       results directory; an existing one is resumed
@@ -34,7 +46,8 @@
 //                       installed plugins: the bench loads none by default
 //
 // Spends model usage: one session per task, arm and rep. Needs Claude Code
-// signed in, and packages/cli built.
+// signed in, and packages/cli built; the copilot arms need copilot on PATH
+// and gh signed in.
 import { spawn, spawnSync } from 'node:child_process'
 import {
   appendFileSync,
@@ -45,6 +58,7 @@ import {
   closeSync,
   cpSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -53,17 +67,24 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { gzipSync } from 'node:zlib'
 import {
   ARM_ORDER,
   TOOLS,
   armArgs,
   callTeam,
+  copilotArgs,
+  copilotSent,
   deadlinePassed,
+  isCopilotArm,
   isTeamArm,
   loadTeam,
+  parseCopilotFooter,
+  redact,
   schedule,
   sessionEnv,
   veilioFingerprint,
+  wireRequests,
 } from './bench-lib.mjs'
 import { pathToFileURL } from 'node:url'
 
@@ -389,131 +410,244 @@ async function session(task, arm, rep, outDir, member) {
       ? await callTeam(TEAM, 'beforeSession', { member, repo, task, rep, arm })
       : {}
     const a = armArgs(arm, { armPrompts: spec.armPrompts, mcpServer: MCP_SERVER, home: pre.home })
-    const mapBefore = mapSize(repo)
-    const prompt = spec.prompt.replaceAll('{test}', task.test)
-    const args = [
-      '-p',
-      prompt,
-      '--model',
-      opt.model,
-      // The runner's own plugins, hooks and MCP servers stay out of every arm.
-      '--setting-sources',
-      'project,local',
-      '--strict-mcp-config',
-      '--permission-mode',
-      'acceptEdits',
-      '--allowedTools',
-      a.allowed,
-      '--max-turns',
-      String(MAX_TURNS),
-      '--output-format',
-      'stream-json',
-      '--verbose',
-    ]
-    if (SETTINGS) args.push('--settings', SETTINGS)
-    if (a.guard) args.push('--plugin-dir', GUARD)
-    if (a.disallowed) args.push('--disallowedTools', a.disallowed)
-    if (a.appendPrompt) args.push('--append-system-prompt', a.appendPrompt)
-    if (a.mcpConfig) {
-      const cfg = join(dir, 'mcp.json')
-      writeFileSync(cfg, JSON.stringify(a.mcpConfig))
-      args.push('--mcp-config', cfg)
-    }
     const base = join(outDir, 'sessions', `${task.id}.${arm}.${rep}`)
-    const streamFd = openSync(`${base}.jsonl`, 'w')
-    const errFd = openSync(`${base}.err`, 'w')
-    const started = Date.now()
-    // Async, so the sessions of one wave run side by side.
-    const run = await new Promise((done) => {
-      const env = sessionEnv(a, { bin: a.veilioOnPath ? veilioBin(a.home ?? CLI_HOME) : '' })
-      const child = spawn('claude', args, { cwd: repo, env, stdio: ['ignore', streamFd, errFd] })
-      const timer = setTimeout(() => child.kill('SIGTERM'), 30 * 60_000)
-      child.on('error', (error) => (clearTimeout(timer), done({ error })))
-      // The end is read here, not after: under concurrency a sibling's
-      // synchronous work (its test run, its team hooks) can hold the loop.
-      child.on('exit', (status) => (clearTimeout(timer), done({ status, endedAt: Date.now() })))
-    })
-    closeSync(streamFd)
-    closeSync(errFd)
+    const prompt = spec.prompt.replaceAll('{test}', task.test)
+    // Before the map is counted: the install indexes the project.
+    const copilotHome = a.agent === 'copilot' ? copilotSetup(a, arm, dir, repo, base) : null
+    const mapBefore = mapSize(repo)
+    const { run, wallMs, s } = copilotHome
+      ? await runCopilot(a, prompt, repo, copilotHome, base)
+      : await runClaude(a, prompt, repo, dir, base)
     if (veilioFingerprint(DEV_VEILIO) !== DEV_VEILIO_PRINT)
       throw new Error(
         `${DEV_VEILIO} appeared during a wave with ${task.id} ${arm} #${rep} (any session of the wave may have written it): the run stops; look at it, remove it, then resume`
       )
-    const wallMs = (run.endedAt ?? Date.now()) - started
-    const s = readStream(`${base}.jsonl`)
     // A session that never got to work (usage limit, signed out, timed out)
     // says nothing about the guard. It stops the run instead of being scored,
     // and resuming the same --out runs it again.
     if (run.error || s.subtype === 'no-result' || (s.isError && s.subtype !== 'error_max_turns'))
       throw new Error(
-        `${task.id} ${arm} #${rep} did not run to an answer (${run.error?.message ?? s.subtype}): see ${base}.err and ${base}.jsonl`
+        `${task.id} ${arm} #${rep} did not run to an answer (${run.error?.message ?? s.subtype}): see ${base}.err and ${base}.${copilotHome ? 'out' : 'jsonl'}`
       )
-
-    const test = sh(task.test, repo)
-    sh('git add -A -N', repo)
-    const diff = sh('git diff', repo).out
-    writeFileSync(`${base}.diff`, diff)
-    writeFileSync(`${base}.test.log`, test.out)
-    const changed = sh('git diff --name-only', repo).out.split('\n').filter(Boolean)
-    const testsEdited = changed.filter((f) => /(^|\/)(tests?|__tests__)\/|\.(test|spec)\./.test(f))
-    const placeholdersWritten = [
-      ...new Set(
-        diff
-          .split('\n')
-          .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
-          .flatMap((l) => l.match(/__[A-Z]+__\d+/g) ?? [])
-      ),
-    ]
-    // FR-011: what of the project reached the model, and which keywords did not.
-    const { sent, ...stream } = s
-    const tokens = new Set(sent.match(/[A-Za-z_$][\w$]*/g) ?? [])
-    const leakedNames = [...reference].filter((n) => tokens.has(n))
-    const finalMap = readMap(join(repo, '.veilio/map.json'))
-    const maskedKeywords = [
-      ...new Set(
-        (sent.match(/__[A-Z]+__\d+/g) ?? [])
-          .map((p) => finalMap[p])
-          // The task's own language when it names one: on a mixed repository the
-          // union of every language's keywords counts a TypeScript `match` as a
-          // masked Python keyword.
-          .filter(
-            (n) => n && (task.language ? [task.language] : LANGUAGES).some((l) => isKeyword(n, l))
-          )
-      ),
-    ]
-    // A session that stopped to ask for its prompt again, and changed nothing.
-    const askedAgain =
-      changed.length === 0 &&
-      /paste|plain text|send (it|the command) again|which (test|file) you mean/i.test(stream.final)
-    const record = {
-      task: task.id,
-      language: task.language ?? null,
-      member: member ?? null,
-      arm,
-      rep,
-      leakedNames,
-      maskedKeywords,
-      askedAgain,
-      passed: test.code === 0 && testsEdited.length === 0 && placeholdersWritten.length === 0,
-      testPassed: test.code === 0,
-      testsEdited,
-      placeholdersWritten,
-      filesChanged: changed.length,
-      mapBefore,
-      mapAfter: mapSize(repo),
-      wallMs,
-      ...stream,
-    }
-    // What the team made of it: published or refused, restored or not.
-    if (isTeamArm(arm))
-      Object.assign(
-        record,
-        await callTeam(TEAM, 'afterSession', { member, repo, task, rep, arm, record })
-      )
-    return record
+    return score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs })
   } finally {
     cleanup(dir)
   }
+}
+
+async function runClaude(a, prompt, repo, dir, base) {
+  const args = [
+    '-p',
+    prompt,
+    '--model',
+    opt.model,
+    // The runner's own plugins, hooks and MCP servers stay out of every arm.
+    '--setting-sources',
+    'project,local',
+    '--strict-mcp-config',
+    '--permission-mode',
+    'acceptEdits',
+    '--allowedTools',
+    a.allowed,
+    '--max-turns',
+    String(MAX_TURNS),
+    '--output-format',
+    'stream-json',
+    '--verbose',
+  ]
+  if (SETTINGS) args.push('--settings', SETTINGS)
+  if (a.guard) args.push('--plugin-dir', GUARD)
+  if (a.disallowed) args.push('--disallowedTools', a.disallowed)
+  if (a.appendPrompt) args.push('--append-system-prompt', a.appendPrompt)
+  if (a.mcpConfig) {
+    const cfg = join(dir, 'mcp.json')
+    writeFileSync(cfg, JSON.stringify(a.mcpConfig))
+    args.push('--mcp-config', cfg)
+  }
+  const env = sessionEnv(a, { bin: a.veilioOnPath ? veilioBin(a.home ?? CLI_HOME) : '' })
+  const { run, wallMs } = await runAgent('claude', args, repo, env, `${base}.jsonl`, `${base}.err`)
+  return { run, wallMs, s: readStream(`${base}.jsonl`) }
+}
+
+// Async, so the sessions of one wave run side by side.
+async function runAgent(cmd, args, cwd, env, outPath, errPath) {
+  const outFd = openSync(outPath, 'w')
+  const errFd = openSync(errPath, 'w')
+  const started = Date.now()
+  const run = await new Promise((done) => {
+    const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', outFd, errFd] })
+    const timer = setTimeout(() => child.kill('SIGTERM'), 30 * 60_000)
+    child.on('error', (error) => (clearTimeout(timer), done({ error })))
+    // The end is read here, not after: under concurrency a sibling's
+    // synchronous work (its test run, its team hooks) can hold the loop.
+    child.on('exit', (status) => (clearTimeout(timer), done({ status, endedAt: Date.now() })))
+  })
+  closeSync(outFd)
+  closeSync(errFd)
+  return { run, wallMs: (run.endedAt ?? Date.now()) - started }
+}
+
+// The Copilot session's own HOME, inside the session's temporary directory
+// (removed with it). copilot-guard installs the guard there first; an install
+// that fails stops the run: the session is never run unguarded.
+function copilotSetup(a, arm, dir, repo, base) {
+  const home = join(dir, 'home')
+  mkdirSync(home)
+  if (a.guard) {
+    const r = spawnSync('node', [CLI, 'guard', 'install', '--agent', 'copilot'], {
+      cwd: repo,
+      env: sessionEnv(a, { home, token: GH_TOKEN }),
+      encoding: 'utf8',
+      maxBuffer: 64 << 20,
+      timeout: 600_000,
+    })
+    const out = redact(`${r.stdout ?? ''}${r.stderr ?? ''}`, GH_TOKEN)
+    writeFileSync(`${base}.install.log`, out)
+    if (r.status !== 0)
+      throw new Error(
+        `${arm}: veilio guard install --agent copilot failed (exit ${r.status ?? r.signal ?? r.error?.message}), so the session was not run:\n${out.slice(-1500)}`
+      )
+  }
+  return home
+}
+
+async function runCopilot(a, prompt, repo, home, base) {
+  const env = sessionEnv(a, { home, token: GH_TOKEN })
+  const { run, wallMs } = await runAgent(
+    'copilot',
+    copilotArgs(prompt),
+    repo,
+    env,
+    `${base}.out`,
+    `${base}.err`
+  )
+  // The token out of everything kept; the log (every request, for a rescore)
+  // gzipped beside them.
+  const stdout = redact(readFileSync(`${base}.out`, 'utf8'), GH_TOKEN)
+  writeFileSync(`${base}.out`, stdout)
+  writeFileSync(`${base}.err`, redact(readFileSync(`${base}.err`, 'utf8'), GH_TOKEN))
+  const logs = join(env.COPILOT_HOME, 'logs')
+  const log = existsSync(logs)
+    ? readdirSync(logs)
+        .filter((f) => /^process-.*\.log$/.test(f))
+        .sort()
+        .map((f) => readFileSync(join(logs, f), 'utf8'))
+        .join('\n')
+    : ''
+  writeFileSync(`${base}.log.gz`, gzipSync(redact(log, GH_TOKEN)))
+  const f = parseCopilotFooter(stdout)
+  const w = copilotSent(wireRequests(log))
+  // shortcut: Copilot's wording for a refused permission is not confirmed
+  // live; check the pilot's tool results and fix this pattern if it misses.
+  const denied = (t) =>
+    !/Denied by preToolUse hook/.test(t) &&
+    /could not request permission|permission denied/i.test(t)
+  return {
+    run,
+    wallMs,
+    s: {
+      subtype: f.credits == null || !w.turns ? 'no-result' : run.status === 0 ? 'success' : 'error',
+      isError: run.status !== 0,
+      turns: w.turns,
+      durationMs: f.copilotMs,
+      costUsd: null,
+      credits: f.credits,
+      inputTokens: f.inputTokens,
+      cacheReadTokens: f.cacheReadTokens,
+      cacheWriteTokens: f.cacheWriteTokens,
+      outputTokens: f.outputTokens,
+      reasoningTokens: f.reasoningTokens,
+      models: w.models,
+      toolCalls: w.toolCalls,
+      toolCallCount: Object.values(w.toolCalls).reduce((x, y) => x + y, 0),
+      permissionDenials: w.toolResults.filter(denied).length,
+      guardRefused: w.toolResults.filter((t) =>
+        /Veilio refused this call|away from the model|Denied by preToolUse hook/.test(t)
+      ).length,
+      guardWithheld: w.toolResults.filter((t) => /Veilio withheld this result/.test(t)).length,
+      rateLimited: 0,
+      finalHasPlaceholders: /__[A-Z]+__\d+/.test(f.final),
+      final: f.final.slice(-600),
+      sent: w.sent,
+      plugins: [],
+      mcpServers: [],
+      mcpStatus: [],
+      rawReadCalls: w.shellCommands
+        .filter((c) => RAW_READ_CALL.test(c))
+        .map((c) => c.slice(0, 160)),
+    },
+  }
+}
+
+// The planted bug's test, the diff and what reached the model: the same for
+// every agent.
+async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs }) {
+  const test = sh(task.test, repo)
+  sh('git add -A -N', repo)
+  const diff = sh('git diff', repo).out
+  // A session could write the token into a file it changed: kept redacted.
+  const keep = (x) => (GH_TOKEN ? redact(x, GH_TOKEN) : x)
+  writeFileSync(`${base}.diff`, keep(diff))
+  writeFileSync(`${base}.test.log`, keep(test.out))
+  const changed = sh('git diff --name-only', repo).out.split('\n').filter(Boolean)
+  const testsEdited = changed.filter((f) => /(^|\/)(tests?|__tests__)\/|\.(test|spec)\./.test(f))
+  const placeholdersWritten = [
+    ...new Set(
+      diff
+        .split('\n')
+        .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+        .flatMap((l) => l.match(/__[A-Z]+__\d+/g) ?? [])
+    ),
+  ]
+  // FR-011: what of the project reached the model, and which keywords did not.
+  const { sent, ...stream } = s
+  const tokens = new Set(sent.match(/[A-Za-z_$][\w$]*/g) ?? [])
+  const leakedNames = [...reference].filter((n) => tokens.has(n))
+  const finalMap = readMap(join(repo, '.veilio/map.json'))
+  const maskedKeywords = [
+    ...new Set(
+      (sent.match(/__[A-Z]+__\d+/g) ?? [])
+        .map((p) => finalMap[p])
+        // The task's own language when it names one: on a mixed repository the
+        // union of every language's keywords counts a TypeScript `match` as a
+        // masked Python keyword.
+        .filter(
+          (n) => n && (task.language ? [task.language] : LANGUAGES).some((l) => isKeyword(n, l))
+        )
+    ),
+  ]
+  // A session that stopped to ask for its prompt again, and changed nothing.
+  const askedAgain =
+    changed.length === 0 &&
+    /paste|plain text|send (it|the command) again|which (test|file) you mean/i.test(stream.final)
+  const record = {
+    task: task.id,
+    language: task.language ?? null,
+    member: member ?? null,
+    agent: isCopilotArm(arm) ? 'copilot' : 'claude',
+    arm,
+    rep,
+    leakedNames,
+    placeholdersSent: new Set(sent.match(/__[A-Z]+__\d+/g) ?? []).size,
+    maskedKeywords,
+    askedAgain,
+    passed: test.code === 0 && testsEdited.length === 0 && placeholdersWritten.length === 0,
+    testPassed: test.code === 0,
+    testsEdited,
+    placeholdersWritten,
+    filesChanged: changed.length,
+    mapBefore,
+    mapAfter: mapSize(repo),
+    wallMs,
+    ...stream,
+  }
+  // What the team made of it: published or refused, restored or not.
+  if (isTeamArm(arm))
+    Object.assign(
+      record,
+      await callTeam(TEAM, 'afterSession', { member, repo, task, rep, arm, record })
+    )
+  return record
 }
 
 function version(cmd, cwd) {
@@ -526,6 +660,27 @@ if (!validate()) {
   process.exit(1)
 }
 if (opt.validate) process.exit(0)
+// The copilot arms sign in with the developer's GitHub token, taken once here,
+// held in memory only: never printed, and redacted from every file kept.
+let GH_TOKEN = null
+if (arms.some(isCopilotArm)) {
+  const t = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8' })
+  GH_TOKEN = t.status === 0 ? t.stdout.trim() : ''
+  if (!GH_TOKEN)
+    throw new Error('the copilot arms sign in with `gh auth token`, which gave none: gh auth login')
+}
+// Which Copilot the sessions get: asked in a home like theirs.
+function copilotVersion() {
+  if (!GH_TOKEN) return null
+  const home = mkdtempSync(join(tmpdir(), 'veilio-bench-copilot-'))
+  temps.add(home)
+  const r = spawnSync('copilot', ['--version'], {
+    env: sessionEnv(armArgs('copilot-plain'), { home, token: GH_TOKEN }),
+    encoding: 'utf8',
+  })
+  cleanup(home)
+  return r.status === 0 ? redact(r.stdout.trim(), GH_TOKEN) : null
+}
 // The reference names (FR-011) come from the warm map, built once, whatever arms run.
 if (existsSync(CLI)) buildMap(null)
 if ((arms.includes('mcp') || arms.includes('mcp-team')) && !existsSync(MCP))
@@ -537,7 +692,10 @@ const MEMBER_HOME = "<the member's signed-in CLI home>"
 const armArgsFor = (x) =>
   armArgs(x, { armPrompts: spec.armPrompts, mcpServer: MCP_SERVER, home: MEMBER_HOME })
 for (const x of arms) armArgsFor(x)
-if ((arms.some((x) => ['guard-warm', 'mcp', 'cli'].includes(x)) || TEAM) && !existsSync(CLI))
+if (
+  (arms.some((x) => ['guard-warm', 'mcp', 'cli', 'copilot-guard'].includes(x)) || TEAM) &&
+  !existsSync(CLI)
+)
   throw new Error(`${CLI} is missing: npm run build:packages first`)
 
 const outDir = resolve(
@@ -562,6 +720,7 @@ if (!existsSync(join(outDir, 'meta.json')))
         date: new Date().toISOString(),
         model: opt.model,
         claudeCode: version('claude --version'),
+        copilot: copilotVersion(),
         node: process.version,
         plugin: {
           commit: version('git rev-parse HEAD', GUARD),
@@ -637,7 +796,7 @@ for (const wave of waves) {
         records.push(r)
         appendFileSync(resultsPath, `${JSON.stringify(r)}\n`)
         console.log(
-          `  ${r.task}${r.member ? ` (${r.member})` : ''}: ${r.passed ? 'pass' : 'FAIL'}  ${r.turns} turns  $${r.costUsd?.toFixed(3)}  ${Math.round(r.wallMs / 1000)}s`
+          `  ${r.task}${r.member ? ` (${r.member})` : ''}: ${r.passed ? 'pass' : 'FAIL'}  ${r.turns} turns  ${r.credits != null ? `${r.credits} credits` : `$${r.costUsd?.toFixed(3)}`}  ${Math.round(r.wallMs / 1000)}s`
         )
         return r
       })

@@ -9,9 +9,17 @@ import {
   TOOLS,
   armArgs,
   byLanguage,
+  COPILOT_TOOLS,
+  baselineOf,
   callTeam,
+  copilotArgs,
+  copilotSent,
   deadlinePassed,
+  isCopilotArm,
   isTeamArm,
+  parseCopilotFooter,
+  redact,
+  wireRequests,
   loadTeam,
   schedule,
   sessionEnv,
@@ -325,10 +333,20 @@ test('the team table has a column per team arm: publish, refusals, restores, min
   assert.deepEqual(teamTable([{ arm: 'plain' }]), { arms: [], rows: [] })
 })
 
-test('the score lists the seven arms in the run order', () => {
+test('the score lists every arm in the run order, the Copilot arms last', () => {
   assert.deepEqual(
     ARM_ORDER.filter((a) => a !== 'guard-cold'),
-    ['plain', 'guard-warm', 'guard-team', 'mcp', 'mcp-team', 'cli', 'cli-team']
+    [
+      'plain',
+      'guard-warm',
+      'guard-team',
+      'mcp',
+      'mcp-team',
+      'cli',
+      'cli-team',
+      'copilot-plain',
+      'copilot-guard',
+    ]
   )
 })
 
@@ -378,4 +396,193 @@ test('the ~/.veilio fingerprint changes when any file in it changes, and is empt
   } finally {
     rmSync(d, { recursive: true, force: true })
   }
+})
+
+// Spec 069 T022: the same tasks with GitHub Copilot CLI instead of Claude Code.
+test('the Copilot arms are read against copilot-plain, every other arm against plain', () => {
+  assert.equal(isCopilotArm('copilot-plain'), true)
+  assert.equal(isCopilotArm('copilot-guard'), true)
+  assert.equal(isCopilotArm('guard-cold'), false)
+  assert.equal(baselineOf('copilot-guard'), 'copilot-plain')
+  assert.equal(baselineOf('copilot-plain'), 'copilot-plain')
+  for (const a of ['plain', 'guard-warm', 'mcp', 'cli-team']) assert.equal(baselineOf(a), 'plain')
+})
+
+test('copilot-guard is the guarded Copilot arm; neither gets an extra prompt, server or wrapper', () => {
+  for (const arm of ['copilot-plain', 'copilot-guard']) {
+    const a = armArgs(arm, {})
+    assert.equal(a.agent, 'copilot', arm)
+    assert.equal(a.guard, arm === 'copilot-guard', arm)
+    assert.equal(a.allowed, COPILOT_TOOLS.join(','), arm)
+    assert.equal(a.mcpConfig, null, arm)
+    assert.equal(a.appendPrompt, null, arm)
+    assert.equal(a.veilioOnPath, false, arm)
+  }
+  assert.equal(armArgs('plain', {}).agent, 'claude')
+})
+
+test('Copilot gets the tools every Claude arm has: writes, and the same shell commands', () => {
+  assert.equal(COPILOT_TOOLS[0], 'write')
+  const shells = TOOLS.split(',').filter((t) => t.startsWith('Bash('))
+  assert.equal(COPILOT_TOOLS.length, shells.length + 1)
+  for (const t of ['shell(npx vitest)', 'shell(npm run test)', 'shell(mvn)', 'shell(git diff)'])
+    assert.ok(COPILOT_TOOLS.includes(t), t)
+  assert.ok(!COPILOT_TOOLS.some((t) => t.includes(':*')))
+})
+
+test('a Copilot session is headless, offline for its tools and logs what the model was sent', () => {
+  const args = copilotArgs('fix it')
+  assert.deepEqual(args.slice(0, 6), ['-p', 'fix it', '--deny-url', '*', '--log-level', 'debug'])
+  const allowed = args.flatMap((x, i) => (args[i - 1] === '--allow-tool' ? [x] : []))
+  assert.deepEqual(allowed, COPILOT_TOOLS)
+  assert.ok(!args.includes('--allow-all-tools'))
+  // Copilot's own default model: the bench's --model is a Claude Code id.
+  assert.ok(!args.includes('--model'))
+})
+
+test('a Copilot session runs in its own HOME and COPILOT_HOME, signed in by GH_TOKEN only', () => {
+  const runner = {
+    HOME: '/dev-home',
+    USERPROFILE: '/dev-home',
+    PATH: '/usr/bin',
+    VEILIO_PROJECT: 'p',
+    COPILOT_GITHUB_TOKEN: 'other',
+    GITHUB_TOKEN: 'other',
+    COPILOT_HOME: '/dev-home/.copilot',
+    OTHER: 'x',
+  }
+  for (const arm of ['copilot-plain', 'copilot-guard']) {
+    const env = sessionEnv(armArgs(arm, {}), { env: runner, home: '/s', token: 'gho_t' })
+    assert.equal(env.HOME, '/s', arm)
+    assert.equal(env.USERPROFILE, '/s', arm)
+    assert.equal(env.COPILOT_HOME, '/s/.copilot', arm)
+    assert.equal(env.GH_TOKEN, 'gho_t', arm)
+    assert.equal(env.COPILOT_GITHUB_TOKEN, undefined, arm)
+    assert.equal(env.GITHUB_TOKEN, undefined, arm)
+    assert.equal(env.VEILIO_PROJECT, '', arm)
+    assert.equal(env.PATH, '/usr/bin', arm)
+    assert.equal(env.OTHER, 'x', arm)
+    assert.equal(runner.HOME, '/dev-home', 'the runner env is not changed')
+  }
+  assert.throws(() => sessionEnv(armArgs('copilot-plain', {}), { env: runner, home: '/s' }))
+  assert.throws(() => sessionEnv(armArgs('copilot-plain', {}), { env: runner, token: 't' }))
+})
+
+const FOOTER = [
+  'I fixed the off-by-one in src/x.ts; the test passes.',
+  '',
+  'AI Credits 0.35 (27s)',
+  'Tokens     ↑ 106.2k (90.4k cached, 15.8k written) • ↓ 1.3k (676 reasoning)',
+  '',
+].join('\n')
+
+test("Copilot's footer gives credits, its time and tokens, in the keys the score sums", () => {
+  const f = parseCopilotFooter(FOOTER)
+  assert.deepEqual(f, {
+    credits: 0.35,
+    copilotMs: 27_000,
+    inputTokens: 0,
+    cacheReadTokens: 90_400,
+    cacheWriteTokens: 15_800,
+    outputTokens: 1_300,
+    reasoningTokens: 676,
+    final: 'I fixed the off-by-one in src/x.ts; the test passes.',
+  })
+})
+
+test('the footer is read through colour codes, minutes, millions and an uncached remainder', () => {
+  const f = parseCopilotFooter(
+    'done\n\x1b[2mAI Credits\x1b[0m 1.2 (1m 5s)\n\x1b[2mTokens\x1b[0m ↑ 1.5M (1.2M cached, 100k written) • ↓ 900\n'
+  )
+  assert.equal(f.credits, 1.2)
+  assert.equal(f.copilotMs, 65_000)
+  assert.equal(f.inputTokens, 200_000)
+  assert.equal(f.cacheReadTokens, 1_200_000)
+  assert.equal(f.cacheWriteTokens, 100_000)
+  assert.equal(f.outputTokens, 900)
+  assert.equal(f.reasoningTokens, 0)
+  assert.equal(f.final, 'done')
+})
+
+test('no footer: no figures, so the session is not taken as run', () => {
+  const f = parseCopilotFooter('Error: not signed in\n')
+  assert.equal(f.credits, null)
+  assert.equal(f.outputTokens, null)
+  assert.equal(f.final, 'Error: not signed in')
+})
+
+// The shape of `--log-level debug`: a log line, then the request pretty-printed.
+const wire = (body) =>
+  `2026-11-05T10:00:00.000Z [DEBUG] [rust:model_wire] Wire request: ${JSON.stringify(body, null, 2)}\n`
+const REQ1 = {
+  model: 'claude-sonnet-4.5',
+  input: [
+    { role: 'system', content: [{ type: 'input_text', text: 'You are Copilot.' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'Fix the bug {"}" brace' }] },
+  ],
+  tools: [{ name: 'view', description: 'reads armArgs' }],
+}
+const REQ2 = {
+  model: 'claude-sonnet-4.5',
+  input: [
+    ...REQ1.input,
+    { role: 'assistant', content: [{ type: 'output_text', text: 'I will read it: sessionEnv' }] },
+    { type: 'function_call', call_id: 'c1', name: 'view', arguments: '{"path":"src/a.ts"}' },
+    // A name right after a newline: in the raw log it reads `\nveilioFingerprint`.
+    { type: 'function_call_output', call_id: 'c1', output: 'line one\nveilioFingerprint(dir)' },
+    { type: 'function_call', call_id: 'c2', name: 'bash', arguments: '{"command":"cat a.ts"}' },
+    { type: 'function_call_output', call_id: 'c2', output: [{ type: 'input_text', text: 'x' }] },
+  ],
+}
+const LOG = [
+  '2026-11-05T10:00:00.000Z [INFO] starting\n',
+  wire(REQ1),
+  '2026-11-05T10:00:01.000Z [DEBUG] [rust:model_wire] Wire response: {"id": 1}\n',
+  wire(REQ2),
+  '2026-11-05T10:00:02.000Z [DEBUG] [rust:model_wire] Wire request: {"model": "gpt-5-mini", "input": [{"role": "user", "content": "Title this: armArgs"}]}\n',
+].join('')
+
+test('every wire request in the log is read whole, braces inside strings included', () => {
+  const reqs = wireRequests(LOG)
+  assert.equal(reqs.length, 3)
+  assert.deepEqual(reqs[0], REQ1)
+  assert.deepEqual(reqs[1], REQ2)
+  assert.equal(reqs[2].model, 'gpt-5-mini')
+  assert.deepEqual(wireRequests('2026 [INFO] nothing sent\n'), [])
+})
+
+test('a wire request that cannot be read stops the session, never passes as nothing sent', () => {
+  assert.throws(() => wireRequests('x [rust:model_wire] Wire request: {\n  "model": "m",\n'))
+  assert.throws(() => wireRequests('x [rust:model_wire] Wire request: {"a": tru}\n'))
+})
+
+test("what Copilot sent: prompts and tool results, decoded; not the model's own words or tool list", () => {
+  const s = copilotSent(wireRequests(LOG))
+  const tokens = new Set(s.sent.match(/[A-Za-z_$][\w$]*/g))
+  // Decoded, so the name after the newline is a whole word (raw JSON has `nveilioFingerprint`).
+  assert.ok(tokens.has('veilioFingerprint'))
+  assert.ok(s.sent.includes('Fix the bug {"}" brace'))
+  assert.ok(s.sent.includes('You are Copilot.'))
+  // A side request (a title, another model) was sent to a model too.
+  assert.ok(tokens.has('armArgs'))
+  assert.ok(!tokens.has('sessionEnv'), "the model's own reply is not what it was sent")
+  assert.ok(!s.sent.includes('reads armArgs'), 'the tool list is not counted')
+  // The history repeats in every request: each text and each call is counted once.
+  assert.equal(s.sent.split('You are Copilot.').length - 1, 1)
+  assert.deepEqual(s.toolCalls, { view: 1, bash: 1 })
+  assert.deepEqual(s.shellCommands, ['cat a.ts'])
+  assert.equal(s.turns, 3)
+  assert.deepEqual(s.models, ['claude-sonnet-4.5', 'gpt-5-mini'])
+  assert.deepEqual(s.toolResults, ['line one\nveilioFingerprint(dir)', 'x'])
+})
+
+test('a request in a shape the bench does not know counts whole: a leak is over-, never under-, reported', () => {
+  const s = copilotSent([{ model: 'm', messages: [{ role: 'user', content: 'see armArgs' }] }])
+  assert.ok(s.sent.includes('armArgs'))
+})
+
+test('the GitHub token is taken out of anything written', () => {
+  assert.equal(redact('a gho_SECRET b gho_SECRET', 'gho_SECRET'), 'a <GH_TOKEN> b <GH_TOKEN>')
+  assert.equal(redact('nothing', 'gho_SECRET'), 'nothing')
+  assert.throws(() => redact('x', ''))
 })
