@@ -4,11 +4,25 @@
   "private": true,
   "description": "The veilio-guard core: masks what a coding agent's tools return and restores what it writes, shared by the Claude Code plugin and the hooks for other agents.",
   "type": "module",
+  "main": "./dist/package.js",
+  "exports": {
+    ".": {
+      "types": "./dist/package.d.ts",
+      "import": "./dist/package.js",
+      "default": "./dist/package.js"
+    }
+  },
+  "bin": {
+    "veilio-guard": "./dist/hook/main.js"
+  },
   "files": [
+    "dist",
     "src",
     "LICENSE"
   ],
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "clean": "rm -rf dist",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run"
   },

@@ -40,7 +40,7 @@ export async function runHook(opts: {
   // The worker gets most of the time; the rest is for terminating it and printing.
   const inner = Math.max(50, Math.floor(opts.deadlineMs * 0.8))
   const answer = await new Promise<Answer>((resolve) => {
-    const worker = new Worker(new URL('./worker.ts', import.meta.url), {
+    const worker = new Worker(new URL(sibling('./worker')), {
       workerData: { adapterUrl: opts.adapterUrl, payload, moment, deadlineMs: inner },
     })
     const settle = (a: Answer) => {
@@ -67,8 +67,15 @@ export async function runHook(opts: {
   return { code: 0, stdout: printed, stderr: '' }
 }
 
+// A sibling module, with this file's own extension: .ts run from the source
+// tree, .js once built (spec 069 T019).
+const EXT = import.meta.url.endsWith('.ts') ? '.ts' : '.js'
+const sibling = (path: string) => new URL(`${path}${EXT}`, import.meta.url).href
+
 /** The adapters this program ships, by agent name; one is added with each agent. */
-const ADAPTERS: Record<string, string> = {}
+const ADAPTERS: Record<string, string> = {
+  copilot: sibling('../adapters/copilot'),
+}
 
 if (import.meta.main) {
   const agent = process.argv[2] ?? ''

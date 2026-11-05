@@ -267,6 +267,16 @@ describe('Copilot: search results (code review of T018)', () => {
     expect(out).toContain('ledger.ts')
   })
 
+  it('a line inside a raw-only file that looks like a path does not end it', async () => {
+    const payload = recorded('postToolUse-rg', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `${root}/.env\n1:LOG=app.log:3\nLOG=app.log:3\n2:NOTE=still-the-raw-only-file\nnot-a-file.txt\nAFTER=also-raw-only-text\n`
+    })
+    const { out } = await answer(payload)
+    expect(out).not.toContain('still-the-raw-only-file')
+    expect(out).not.toContain('also-raw-only-text')
+  })
+
   it('rg lines from a raw-only file are dropped from the result, and the result says so', async () => {
     const payload = recorded('postToolUse-rg', (p) => {
       ;(p.toolResult as Record<string, unknown>).textResultForLlm =

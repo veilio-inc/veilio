@@ -9,13 +9,12 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
 import type { Answer, Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
+import { STAMP, hash } from '../hook/stamp.ts'
 import { restoreOnDisk, stashBefore, takeStash, writtenPaths } from '../restore-on-disk.ts'
 import { hasDestroyed, loadSession, startSession, updateSession } from '../session-state.ts'
 
@@ -75,28 +74,6 @@ export function format(answer: Answer, payload: unknown): unknown {
       throw new Error(`Copilot cannot be given ${answer.kind}`)
   }
 }
-
-const hash = (text: string) => createHash('sha256').update(text).digest('base64')
-
-/** The engine and guard builds: an index saved by another is not used. */
-const STAMP = (() => {
-  const version = (path: string) => {
-    try {
-      return String((JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown }).version)
-    } catch {
-      return 'unknown'
-    }
-  }
-  const guard = version(new URL('../../package.json', import.meta.url).pathname)
-  let engine = 'unknown'
-  try {
-    const main = createRequire(import.meta.url).resolve('@veilio-inc/engine')
-    engine = version(join(dirname(main), '..', 'package.json'))
-  } catch {
-    // unknown: an index is still tied to it
-  }
-  return `engine ${engine} / guard ${guard}`
-})()
 
 const PLACEHOLDER = /__[A-Z][A-Z0-9_]*__\d+/
 // The tools mapped below; any other one's result is withheld.
@@ -385,13 +362,27 @@ export async function run(payload: unknown): Promise<Answer> {
       let dropped = 0
       // Each line names its file (path:N:text, path-N-text, path:N, a bare
       // path), or follows the last one that did (rg's heading mode): a line is
-      // dropped when its file is raw-only, never judged on its own.
+      // dropped when its file is raw-only. Failing closed (security review):
+      // a numbered content line never changes the file, another line does
+      // only when the file it names exists, and any line naming a raw-only
+      // path is dropped whatever file it is in.
+      const abs = (path: string) => (isAbsolute(path) ? path : resolve(cwd, path))
       let inRawOnly = false
       for (const line of text.split('\n')) {
-        const path = fileOfLine(line)
-        if (path !== null)
-          inRawOnly = await g.isRawOnlyPath(isAbsolute(path) ? path : resolve(cwd, path))
-        if (inRawOnly && line.trim() !== '' && line !== '--') dropped++
+        if (line.trim() === '' || line === '--') {
+          kept.push(line)
+          continue
+        }
+        const path = /^\d+[:-]/.test(line) ? null : fileOfLine(line)
+        if (path !== null && (await nodeIO.exists(abs(path))))
+          inRawOnly = await g.isRawOnlyPath(abs(path))
+        let named = false
+        for (const word of line.split(/[\s:'"=]+/))
+          if (/[/.]/.test(word) && (await g.isRawOnlyPath(abs(word)))) {
+            named = true
+            break
+          }
+        if (inRawOnly || named) dropped++
         else kept.push(line)
       }
       shown = kept.join('\n')
