@@ -242,6 +242,17 @@ describe('Copilot: session start and resume (code review of T018)', () => {
     expect((await answer(after)).answer.kind).toBe('replace-result')
   })
 
+  it('a session that starts at startup is a new one, not a resume', async () => {
+    await copilot.run(
+      recorded('sessionStart', (p) => {
+        p.source = 'startup'
+        p.sessionId = 'at-startup'
+      })
+    )
+    const after = recorded('postToolUse-view', (p) => (p.sessionId = 'at-startup'))
+    expect((await answer(after)).answer.kind).toBe('replace-result')
+  })
+
   it('a resumed session whose state file is gone fails closed', async () => {
     await copilot.run(
       recorded('sessionStart', (p) => {
@@ -275,6 +286,18 @@ describe('Copilot: search results (code review of T018)', () => {
     const { out } = await answer(payload)
     expect(out).not.toContain('still-the-raw-only-file')
     expect(out).not.toContain('also-raw-only-text')
+  })
+
+  it('a raw-only heading whose path starts with digits is still a heading', async () => {
+    mkdirSync(join(root, '2024-q1'))
+    writeFileSync(join(root, '2024-q1', '.env'), 'NOTE=x\n')
+    const payload = recorded('postToolUse-rg', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `src/ledger.ts\n1:export class ${CANARY} {\n\n2024-q1/.env\n1:NOTE=digit-named-raw-only-text\n`
+    })
+    const { out } = await answer(payload)
+    expect(out).not.toContain('digit-named-raw-only-text')
+    expect(out).toContain('ledger.ts')
   })
 
   it('rg lines from a raw-only file are dropped from the result, and the result says so', async () => {

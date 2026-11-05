@@ -51,7 +51,7 @@ const CONTRACT: Record<string, Partial<Record<Moment, Row>>> = {
       allow: {},
       // modifiedArgs is written back into the history (live/copilot.md row 6, R11).
       'allow-with-args': 'cannot',
-      refuse: { permissionDecision: 'deny', reason: 'REFUSE-REASON' },
+      refuse: { permissionDecision: 'deny', permissionDecisionReason: 'REFUSE-REASON' },
     },
     'after-tool': {
       allow: {},

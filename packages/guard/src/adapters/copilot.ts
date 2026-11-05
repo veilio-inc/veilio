@@ -59,7 +59,8 @@ export function format(answer: Answer, payload: unknown): unknown {
     case 'allow':
       return {}
     case 'refuse':
-      return { permissionDecision: 'deny', reason: answer.reason }
+      // The hooks reference: the reason of a deny is permissionDecisionReason.
+      return { permissionDecision: 'deny', permissionDecisionReason: answer.reason }
     case 'replace-result':
     case 'restore-on-disk':
       return { modifiedResult: answer.text, resultType: 'success' }
@@ -181,7 +182,10 @@ export async function run(payload: unknown): Promise<Answer> {
   if (at === 'session-start') {
     // Only a new session starts a fresh state file; a resumed one whose file is
     // gone fails closed (what it destroyed is not known).
-    startSession(g.root, 'copilot', session, Date.now(), { resumed: p.source !== 'new' })
+    // `startup` and `new` begin a session; `resume` (or anything else) continues one.
+    startSession(g.root, 'copilot', session, Date.now(), {
+      resumed: p.source !== 'new' && p.source !== 'startup',
+    })
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -373,9 +377,17 @@ export async function run(payload: unknown): Promise<Answer> {
           kept.push(line)
           continue
         }
-        const path = /^\d+[:-]/.test(line) ? null : fileOfLine(line)
-        if (path !== null && (await nodeIO.exists(abs(path))))
-          inRawOnly = await g.isRawOnlyPath(abs(path))
+        // A line that is itself an existing file's path is a heading, whatever
+        // it starts with; a numbered line belongs to the last heading; a line
+        // naming its own existing file is judged on that file.
+        const bare = line.trim()
+        if (fileOfLine(bare) === bare && (await nodeIO.exists(abs(bare))))
+          inRawOnly = await g.isRawOnlyPath(abs(bare))
+        else if (!/^\d+[:-]/.test(line)) {
+          const path = fileOfLine(line)
+          if (path !== null && (await nodeIO.exists(abs(path))))
+            inRawOnly = await g.isRawOnlyPath(abs(path))
+        }
         let named = false
         for (const word of line.split(/[\s:'"=]+/))
           if (/[/.]/.test(word) && (await g.isRawOnlyPath(abs(word)))) {
