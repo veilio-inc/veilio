@@ -36,7 +36,8 @@ export const DEADLINE_MS = { copilot: 5_000, codex: 25_000, antigravity: 20_000 
 export const FAILED =
   'Veilio could not check this safely, so it was not passed on. Nothing raw reached the model.'
 
-const ALLOWED: Record<Moment, ReadonlySet<Answer['kind']>> = {
+/** The answers each moment may get (data-model.md). */
+export const ALLOWED: Record<Moment, ReadonlySet<Answer['kind']>> = {
   'before-tool': new Set(['allow', 'allow-with-args', 'refuse']),
   'after-tool': new Set(['allow', 'replace-result', 'restore-on-disk', 'withhold']),
   prompt: new Set(['allow', 'prompt', 'block-prompt']),
@@ -66,7 +67,8 @@ function wellFormed(a: Answer): boolean {
   }
 }
 
-function safe(moment: Moment): Answer {
+/** The answer when anything goes wrong: never the original. */
+export function safe(moment: Moment): Answer {
   if (moment === 'before-tool') return { kind: 'refuse', reason: FAILED }
   if (moment === 'after-tool') return { kind: 'withhold', reason: FAILED }
   return { kind: 'block-prompt', reason: FAILED }

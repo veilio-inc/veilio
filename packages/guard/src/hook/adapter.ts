@@ -6,9 +6,14 @@
 import type { Answer, Moment } from './failclosed.ts'
 
 export interface Adapter {
+  /** The answers this agent can be given, per moment it is asked at. A moment
+   *  missing here is never handled; every one present expresses its
+   *  fail-closed answer (contracts/adapters.md, T015). */
+  expresses: Partial<Record<Moment, readonly Answer['kind'][]>>
   /** When the agent asked, read from its payload. Throws on a payload it does not know. */
   moment(payload: unknown): Moment
-  /** The answer in the agent's own output format (printed as JSON). */
+  /** The answer in the agent's own output format (printed as JSON). Throws on
+   *  an answer it cannot express, rather than writing something else. */
   format(answer: Answer, payload: unknown): unknown
   /** The guard's answer for this payload. */
   run(payload: unknown): Promise<Answer>
