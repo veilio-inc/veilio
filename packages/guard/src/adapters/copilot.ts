@@ -365,32 +365,52 @@ export async function run(payload: unknown): Promise<Answer> {
       const kept: string[] = []
       let dropped = 0
       // Each line names its file (path:N:text, path-N-text, path:N, a bare
-      // path), or follows the last one that did (rg's heading mode): a line is
-      // dropped when its file is raw-only. Failing closed (security review):
-      // a numbered content line never changes the file, another line does
-      // only when the file it names exists, and any line naming a raw-only
-      // path is dropped whatever file it is in.
+      // path), or follows the last heading (rg's heading mode). Failing closed
+      // (security reviews): a raw-only path starts a dropped block whether or
+      // not it is on disk; in heading mode a block ends only at a blank line,
+      // so a content line that looks like a path cannot end it; a numbered
+      // line never changes the file; any line naming a raw-only path is
+      // dropped whatever block it is in.
       const abs = (path: string) => (isAbsolute(path) ? path : resolve(cwd, path))
+      const rawOnly = new Map<string, Promise<boolean>>()
+      const onDisk = new Map<string, Promise<boolean>>()
+      const isRaw = (p: string) => {
+        const a = abs(p)
+        if (!rawOnly.has(a)) rawOnly.set(a, g.isRawOnlyPath(a))
+        return rawOnly.get(a)!
+      }
+      const exists = (p: string) => {
+        const a = abs(p)
+        if (!onDisk.has(a)) onDisk.set(a, nodeIO.exists(a))
+        return onDisk.get(a)!
+      }
       let inRawOnly = false
+      let headings = false
+      let boundary = true
       for (const line of text.split('\n')) {
+        if (Date.now() > deadline)
+          return {
+            kind: 'withhold',
+            reason: 'Veilio withheld a search result it could not check in time.',
+          }
         if (line.trim() === '' || line === '--') {
+          if (line.trim() === '') boundary = true
           kept.push(line)
           continue
         }
-        // A line that is itself an existing file's path is a heading, whatever
-        // it starts with; a numbered line belongs to the last heading; a line
-        // naming its own existing file is judged on that file.
         const bare = line.trim()
-        if (fileOfLine(bare) === bare && (await nodeIO.exists(abs(bare))))
-          inRawOnly = await g.isRawOnlyPath(abs(bare))
-        else if (!/^\d+[:-]/.test(line)) {
-          const path = fileOfLine(line)
-          if (path !== null && (await nodeIO.exists(abs(path))))
-            inRawOnly = await g.isRawOnlyPath(abs(path))
+        const isHeading = tool === 'rg' && fileOfLine(bare) === bare
+        if (isHeading) headings = true
+        const path = isHeading ? bare : /^\d+[:-]/.test(line) ? null : fileOfLine(line)
+        if (tool === 'glob') inRawOnly = false
+        if (path !== null) {
+          if (await isRaw(path)) inRawOnly = true
+          else if ((!inRawOnly || boundary || !headings) && (await exists(path))) inRawOnly = false
         }
+        boundary = false
         let named = false
         for (const word of line.split(/[\s:'"=]+/))
-          if (/[/.]/.test(word) && (await g.isRawOnlyPath(abs(word)))) {
+          if (/[/.]/.test(word) && (await isRaw(word))) {
             named = true
             break
           }

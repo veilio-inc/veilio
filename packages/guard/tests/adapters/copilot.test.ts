@@ -300,6 +300,40 @@ describe('Copilot: search results (code review of T018)', () => {
     expect(out).toContain('ledger.ts')
   })
 
+  it('inside a raw-only block, a content line naming another existing file does not end the block', async () => {
+    mkdirSync(join(root, 'secrets'))
+    writeFileSync(join(root, 'secrets', '.env'), 'x\n')
+    const payload = recorded('postToolUse-rg', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `secrets/.env\nsrc/ledger.ts\nDB_PASS_HINT=after-a-path-line\nsrc/ledger.ts:1:also-inside\n\nsrc/ledger.ts\n1:export class ${CANARY} {\n`
+    })
+    const { out } = await answer(payload)
+    expect(out).not.toContain('after-a-path-line')
+    expect(out).not.toContain('also-inside')
+    expect(out).toContain('ledger.ts')
+  })
+
+  it('a raw-only heading for a path that is not on disk still starts a dropped block', async () => {
+    const payload = recorded('postToolUse-rg', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `elsewhere/config/.env\n1:API_URL=not-on-disk-raw-only-text\n`
+    })
+    const { out } = await answer(payload)
+    expect(out).not.toContain('not-on-disk-raw-only-text')
+  })
+
+  it('rg without headings: each line is judged on its own file', async () => {
+    mkdirSync(join(root, 'secrets'))
+    writeFileSync(join(root, 'secrets', '.env'), 'x\n')
+    const payload = recorded('postToolUse-rg', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `secrets/.env:1:DB=flat-raw-only-text\nsrc/ledger.ts:1:export class ${CANARY} {\n`
+    })
+    const { out } = await answer(payload)
+    expect(out).not.toContain('flat-raw-only-text')
+    expect(out).toContain('src/ledger.ts:1:')
+  })
+
   it('rg lines from a raw-only file are dropped from the result, and the result says so', async () => {
     const payload = recorded('postToolUse-rg', (p) => {
       ;(p.toolResult as Record<string, unknown>).textResultForLlm =

@@ -57,12 +57,19 @@ function deps(
     missing: boolean
     stopped: string
     program: string
+    node: string
+    killed: boolean
+    saved: boolean
   }> = {}
 ): GuardDeps {
   return {
     run: async (cmd, args) => {
       calls.push([cmd, ...args])
       if (over.missing) throw Object.assign(new Error('spawn copilot ENOENT'), { code: 'ENOENT' })
+      if (cmd === '/usr/bin/env')
+        return { code: 0, stdout: `${over.node ?? 'v24.11.0'}\n`, stderr: '' }
+      if (over.killed && args[0] === 'plugin')
+        return { code: 1, stdout: '', stderr: 'killed by SIGTERM' }
       if (args[0] === '--version')
         return { code: 0, stdout: `GitHub Copilot CLI ${over.version ?? '1.0.105'}.\n`, stderr: '' }
       if (args[0] === 'plugin' && args[1] === 'install')
@@ -74,8 +81,8 @@ function deps(
     buildIndex: async (dir) => {
       built.push(dir)
       return over.stopped
-        ? { root: dir, state: 'stopped', files: 0, stopped: over.stopped }
-        : { root: dir, state: 'complete', files: 12, stopped: null }
+        ? { root: dir, state: 'stopped', files: 0, stopped: over.stopped, saved: false }
+        : { root: dir, state: 'complete', files: 12, stopped: null, saved: over.saved ?? true }
     },
     hookProgram: () => '/opt/veilio/guard/dist/hook/main.js',
     node: { exec: '/usr/bin/env', args: ['node'] },
@@ -113,6 +120,7 @@ describe('veilio guard install --agent copilot', () => {
       ])
     expect(calls).toEqual([
       ['copilot', '--version'],
+      ['/usr/bin/env', 'node', '--version'],
       ['copilot', 'plugin', 'install', pluginDir()],
     ])
     // The coverage statement: what holds, and what does not.
@@ -193,6 +201,41 @@ describe('veilio guard install --agent copilot', () => {
     expect(calls.some((c) => c[1] === 'plugin')).toBe(false)
   })
 
+  it('the Node the hooks will start is older than 24: refused, nothing written', async () => {
+    expect(
+      await runGuardInstall(
+        { agent: 'copilot', acceptUnverified: false },
+        io(),
+        deps({ node: 'v20.19.0' })
+      )
+    ).toBe(1)
+    expect(all()).toMatch(/v20\.19\.0.*24|24.*v20\.19\.0/)
+    expect(existsSync(pluginDir())).toBe(false)
+  })
+
+  it('installing again replaces the earlier install: uninstall first, then install', async () => {
+    await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
+    calls = []
+    expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
+      0
+    )
+    expect(calls.filter((c) => c[1] === 'plugin')).toEqual([
+      ['copilot', 'plugin', 'uninstall', 'veilio-guard'],
+      ['copilot', 'plugin', 'install', pluginDir()],
+    ])
+  })
+
+  it('an index that was not saved: installed, and the reader is told the hooks will be slower', async () => {
+    expect(
+      await runGuardInstall(
+        { agent: 'copilot', acceptUnverified: false },
+        io(),
+        deps({ saved: false })
+      )
+    ).toBe(0)
+    expect(all()).toMatch(/not saved|slower/i)
+  })
+
   it('an agent the guard has no adapter for is refused', async () => {
     expect(await runGuardInstall({ agent: 'notepad', acceptUnverified: false }, io(), deps())).toBe(
       2
@@ -215,6 +258,14 @@ describe('veilio guard uninstall --agent copilot', () => {
     expect(existsSync(pluginDir())).toBe(false)
     expect(readdirSync(join(home, '.veilio')).sort()).toEqual(['credential.json'])
     expect(existsSync(join(cwd, '.veilio', 'map.json'))).toBe(true)
+  })
+
+  it('a plugin.json that is not JSON is left alone, and nothing is run', async () => {
+    mkdirSync(pluginDir(), { recursive: true })
+    writeFileSync(join(pluginDir(), 'plugin.json'), '{ not json')
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(1)
+    expect(calls).toEqual([])
+    expect(existsSync(join(pluginDir(), 'plugin.json'))).toBe(true)
   })
 
   it('nothing installed: says so, and runs nothing', async () => {

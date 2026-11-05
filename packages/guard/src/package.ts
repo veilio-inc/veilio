@@ -22,16 +22,32 @@ export function hookProgram(): string {
 export async function buildProjectIndex(
   cwd: string,
   home?: string
-): Promise<{ root: string; state: string; files: number; stopped: string | null }> {
+): Promise<{
+  root: string
+  state: string
+  files: number
+  stopped: string | null
+  /** The index was saved for the hooks (a failed save only makes them slower). */
+  saved: boolean
+}> {
   const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
   await g.load(cwd, home)
   if (g.state === 'stopped')
-    return { root: g.root, state: 'stopped', files: 0, stopped: g.stoppedReason }
+    return { root: g.root, state: 'stopped', files: 0, stopped: g.stoppedReason, saved: false }
+  if (g.state === 'off')
+    return {
+      root: g.root,
+      state: 'off',
+      files: 0,
+      stopped: "the guard is turned off in this project's Veilio settings",
+      saved: false,
+    }
   await g.indexProject(Number.POSITIVE_INFINITY)
   return {
     root: g.root,
     state: g.index?.state ?? 'unavailable',
     files: g.index?.indexed.size ?? 0,
-    stopped: null,
+    stopped: g.index?.state === 'complete' ? null : 'the project could not be indexed',
+    saved: g.index !== null && g.index !== undefined && !g.index.dirty,
   }
 }

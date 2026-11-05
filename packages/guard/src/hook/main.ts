@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // The `veilio-guard <agent>` hook program (spec 069 T013, research R5).
 //
 // Each agent starts it once per hook event, with the event's payload on
@@ -7,6 +8,8 @@
 // dies, the main thread writes the safe answer itself (refuse before a tool,
 // withhold after it, block a prompt). Only a payload or adapter it cannot
 // read at all ends with exit 2 and no answer: then no moment is known.
+import { realpathSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type { Adapter } from './adapter.ts'
 import { DEADLINE_MS, safe, type Answer, type Moment } from './failclosed.ts'
@@ -77,7 +80,14 @@ const ADAPTERS: Record<string, string> = {
   copilot: sibling('../adapters/copilot'),
 }
 
-if (import.meta.main) {
+// import.meta.main is Node 24; without it (an older node first on PATH) the
+// program would do nothing and exit 0, which Copilot reads as allow.
+const isMain =
+  import.meta.main ??
+  (process.argv[1] !== undefined &&
+    realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)))
+
+if (isMain) {
   const agent = process.argv[2] ?? ''
   const url = ADAPTERS[agent]
   if (!url) {
