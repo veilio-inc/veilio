@@ -93,17 +93,25 @@ export function shellWords(command: string): string[] | null {
   return words
 }
 
-/** Whether the command holds a glob character the shell would expand: one
- *  outside quotes and not escaped. Such a word could expand to a flag (a file
- *  named -exec in the folder; security review). */
-export function unquotedGlob(command: string): boolean {
+/** Whether the shell would expand anything in the command: a glob character
+ *  outside quotes, or a $ (a variable, ${...}, $'...') or a backtick outside
+ *  single quotes. The word split above does not model these, so a flag or a
+ *  raw-only path could appear only after expansion (security reviews). */
+export function shellExpands(command: string): boolean {
   let quote: string | null = null
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!
-    if (quote) {
-      if (c === quote) quote = null
-      else if (c === '\\' && quote === '"') i++
-    } else if (c === "'" || c === '"') quote = c
+    if (quote === "'") {
+      if (c === "'") quote = null
+      continue
+    }
+    if (c === '$' || c === '`') return true
+    if (quote === '"') {
+      if (c === '"') quote = null
+      else if (c === '\\') i++
+      continue
+    }
+    if (c === "'" || c === '"') quote = c
     else if (c === '\\') i++
     else if (c === '*' || c === '?' || c === '[') return true
   }
@@ -123,6 +131,8 @@ function unsafeWord(program: string, word: string): boolean {
  *  when it only reads or tests. `2>&1` is not a write. */
 export function shellRefusal(command: string): string | null {
   const c = command.replace(/\d?>&\d/g, ' ')
+  if (shellExpands(c))
+    return 'a command that names a file by its placeholder may only read or test it: no variables, globs or other expansions'
   if (CONTROL.test(c))
     return 'a command that names a file by its placeholder may only read or test it: no subshell, background job, heredoc or second line'
   if (WRITES_OR_RUNS.test(c) || c.split(/&&|\|\||;|\|/).some((x) => UNSAFE_FLAGS.test(x.trim())))
@@ -132,10 +142,7 @@ export function shellRefusal(command: string): string | null {
     if (words === null)
       return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
     const program = words[0] ?? ''
-    if (
-      words.slice(1).some((w) => unsafeWord(program, w)) ||
-      (['find', 'rg', 'git', 'node'].includes(program) && unquotedGlob(part))
-    )
+    if (words.slice(1).some((w) => unsafeWord(program, w)))
       return `a command that names a file by its placeholder may only read or test it, and ${program} is given an option that writes or runs`
     // node --test takes paths only: its options load or run code.
     if (

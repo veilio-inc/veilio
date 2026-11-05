@@ -196,6 +196,12 @@ describe('placeholder-named links (R13)', () => {
       'find src/__PKG__16.ts ?delete',
       'rg --pr[e] ./run x src/__PKG__16.ts',
       'git diff --ext-dif* src/__PKG__16.ts',
+      // Shell expansions the word split does not model (security review).
+      "find src/__PKG__16.ts $'-delete'",
+      'find src/__PKG__16.ts $X',
+      'rg ${PRE} x src/__PKG__16.ts',
+      'cat "$HOME/.ssh/id_rsa" src/__PKG__16.ts',
+      'cat src/__PKG__16.ts keys/*',
     ]
     for (const command of refused) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')
@@ -207,6 +213,7 @@ describe('placeholder-named links (R13)', () => {
       'head -5 src/__PKG__16.ts; ls src',
       'node --test src/__PKG__16.ts',
       'rg -n "settle.*ok" src/__PKG__16.ts',
+      "grep -n 'cost $5' src/__PKG__16.ts",
       'npx vitest run src/__PKG__16.ts 2>&1 | tail -20',
     ])
       expect((await pre('bash', { command })).kind, command).toBe('allow')
