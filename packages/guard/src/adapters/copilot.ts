@@ -9,7 +9,7 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { readdir, rmdir, stat } from 'node:fs/promises'
+import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
@@ -17,11 +17,12 @@ import type { Answer, Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
 import { STAMP, hash } from '../hook/stamp.ts'
 import {
+  alive,
   dropStash,
   readStash,
   restoreOnDisk,
   stashBefore,
-  stashKeys,
+  sweepStashes,
   writtenPaths,
   type Check,
   type Stash,
@@ -228,20 +229,23 @@ export async function run(payload: unknown): Promise<Answer> {
   // Without a readable session, nothing written is trusted: each file goes
   // back to its bytes from before the tool.
   const putBack: Check = async () => ({ deny: 'Veilio could not check it' })
-  const sweep = async (dir: string, check: Check) => {
-    for (const key of await stashKeys(dir)) {
-      const where = { dir, key }
-      const before = await readStash(where)
-      if (!before) continue
-      if (inProject(before)) await restoreOnDisk(before, check)
-      await dropStash(where)
-    }
-    await rmdir(dir).catch(() => undefined) // only when empty
-  }
+  // A stash belongs to the Copilot process that made it (the hooks' parent).
+  // At a turn's end none of that process's tools is running; a stash of a
+  // process that has exited is no one's (code review: not by age).
+  const dead = (owner: number | null) => owner !== null && !alive(owner)
+  const mine = (owner: number | null) => owner === process.ppid || dead(owner)
 
   if (at === 'turn-end') {
     const loaded = g.state === 'stopped' ? null : loadSession(g.root, 'copilot', session)
-    await sweep(stashDir, loaded?.ok ? restoreCheck(loaded.state) : putBack)
+    await sweepStashes(
+      stashDir,
+      loaded?.ok ? restoreCheck(loaded.state) : putBack,
+      mine,
+      inProject,
+      {
+        temps: true,
+      }
+    )
     return { kind: 'allow' }
   }
 
@@ -252,21 +256,15 @@ export async function run(payload: unknown): Promise<Answer> {
     startSession(g.root, 'copilot', session, Date.now(), {
       resumed: p.source !== 'new' && p.source !== 'startup',
     })
-    // A session that ended without a turn end (Copilot killed) left its
-    // masked files: this session's own now, any other's once a day old.
-    // shortcut: a day is the line for "no longer running"; a session idle at a
-    // permission prompt longer than that gets its files put back under it.
+    // A Copilot killed mid-turn left its stashes: restored here once the
+    // process that made them has exited, this session's or another's.
     const own = loadSession(g.root, 'copilot', session)
-    await sweep(stashDir, own.ok ? restoreCheck(own.state) : putBack)
-    const old = Date.now() - 24 * 3600 * 1000
     const stashes = dirname(stashDir)
     for (const name of await readdir(stashes).catch(() => [] as string[])) {
       const dir = join(stashes, name)
-      if (!name.endsWith('.stash') || dir === stashDir) continue
-      const mtime = await stat(dir)
-        .then((st) => st.mtimeMs)
-        .catch(() => Date.now())
-      if (mtime < old) await sweep(dir, putBack)
+      if (!name.endsWith('.stash')) continue
+      const check = dir === stashDir && own.ok ? restoreCheck(own.state) : putBack
+      await sweepStashes(dir, check, dead, inProject)
     }
     return { kind: 'allow' }
   }
@@ -361,6 +359,13 @@ export async function run(payload: unknown): Promise<Answer> {
           reason:
             'Veilio refused this: a path it writes holds a placeholder, which would become a file under that name. Use the path as it is shown in the project.',
         }
+      // Only a file in the project is masked and restored (code review).
+      if (!inProject(new Map(writes.map((w) => [w, { original: null, baseline: null }]))))
+        return {
+          kind: 'refuse',
+          reason:
+            'Veilio refused this edit: it writes a file outside the project, which Veilio cannot restore.',
+        }
       // The edit's text matches the file as the model saw it: masked (R11).
       let stashed: Awaited<ReturnType<typeof stashBefore>>
       try {
@@ -368,6 +373,12 @@ export async function run(payload: unknown): Promise<Answer> {
           g.maskForEdit(path, text, deadline, budget)
         )
       } catch (err) {
+        // Cut short after some files were masked: they go back now.
+        const kept = await readStash(stash).catch(() => null)
+        if (kept) {
+          await restoreOnDisk(kept, putBack)
+          await dropStash(stash)
+        }
         return {
           kind: 'refuse',
           reason: `Veilio refused this edit: ${err instanceof Error ? err.message : 'its files could not be prepared'}.`,

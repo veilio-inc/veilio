@@ -9,8 +9,18 @@
 // Between the write and the restore the file holds placeholders on disk for
 // one hook call; the coverage statement says so.
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, resolve } from 'node:path'
+import {
+  chmod,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 const HEADER = /^\s*\*\*\* (?:Add File|Update File|Delete File|Move to): *(\S.*?)\s*$/
 // A line that mentions a header keyword at all: each one must parse as a header.
@@ -48,12 +58,26 @@ export function writtenPaths(tool: string, args: unknown, cwd: string): string[]
 /** Per file: its bytes before the tool (base64; null when it did not exist),
  *  and the text on disk when the tool ran - the masked text, when it was masked. */
 export type Stash = Map<string, { original: string | null; baseline: string | null }>
-type Where = { dir: string; key: string }
+/** Where a stash is kept, and the process that owns it: the agent's own
+ *  process, the parent of each hook program (process.ppid by default). */
+type Where = { dir: string; key: string; owner?: number }
 /** Masks a file's text for the tool, or says why it may not be edited. */
 export type Mask = (path: string, text: string) => Promise<{ text: string } | { deny: string }>
 
 const stashFile = (where: Where) => join(where.dir, `${where.key}.json`)
 const utf8 = new TextDecoder('utf-8', { fatal: true })
+
+/** Writes whole or not at all: a hook killed mid-write leaves the old file,
+ *  never a truncated one (code review). The file keeps its mode. */
+async function writeWhole(path: string, data: string | Buffer): Promise<void> {
+  const mode = await stat(path)
+    .then((st) => st.mode & 0o7777)
+    .catch(() => null)
+  const temp = join(dirname(path), `.${randomBytes(6).toString('hex')}.veilio-tmp`)
+  await writeFile(temp, data, { flag: 'wx', mode: mode ?? 0o644 })
+  if (mode !== null) await chmod(temp, mode)
+  await rename(temp, path)
+}
 
 /** Keeps what each file holds before the tool. A file that is not valid UTF-8
  *  is refused (its bytes would not survive a restore). With `mask`, each
@@ -91,14 +115,21 @@ export async function stashBefore(
   if (where) {
     await mkdir(where.dir, { recursive: true, mode: 0o700 })
     const temp = join(where.dir, `.${where.key}.${randomBytes(6).toString('hex')}.tmp`)
-    await writeFile(temp, JSON.stringify([...stash]), { mode: 0o600, flag: 'wx' })
+    await writeFile(
+      temp,
+      JSON.stringify({ owner: where.owner ?? process.ppid, entries: [...stash] }),
+      {
+        mode: 0o600,
+        flag: 'wx',
+      }
+    )
     await rename(temp, stashFile(where))
   }
   // Only once the originals are kept: the files the tool will edit, masked.
   if (mask)
     for (const [path, text] of texts) {
       const baseline = stash.get(path)!.baseline!
-      if (baseline !== text) await writeFile(path, baseline)
+      if (baseline !== text) await writeWhole(path, baseline)
     }
   return stash
 }
@@ -113,7 +144,7 @@ export async function readStash(where: Where): Promise<Stash | null> {
     return null
   }
   try {
-    const entries = JSON.parse(text) as unknown
+    const entries = (JSON.parse(text) as { entries?: unknown } | null)?.entries
     const ok = (v: unknown) => typeof v === 'string' || v === null
     if (
       !Array.isArray(entries) ||
@@ -131,6 +162,27 @@ export async function readStash(where: Where): Promise<Stash | null> {
     return new Map(entries as [string, { original: string | null; baseline: string | null }][])
   } catch {
     return null
+  }
+}
+
+/** The process that made a stash; null when it cannot be read. */
+export async function stashOwner(where: Where): Promise<number | null> {
+  try {
+    const owner = (JSON.parse(await readFile(stashFile(where), 'utf8')) as { owner?: unknown })
+      .owner
+    return typeof owner === 'number' && Number.isInteger(owner) && owner > 0 ? owner : null
+  } catch {
+    return null
+  }
+}
+
+/** Whether a process is still running. */
+export function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as { code?: string }).code === 'EPERM'
   }
 }
 
@@ -161,7 +213,11 @@ export type Check = (
  *  file it created is removed. */
 export async function restoreOnDisk(
   before: Stash,
-  check: Check
+  check: Check,
+  // false, for a sweep after the fact: a file that changed and cannot be
+  // restored is left as it is - it may hold the user's own edits since - and
+  // nothing is reverted or removed (code review).
+  { revert = true }: { revert?: boolean } = {}
 ): Promise<{ restored: string[]; putBack: { path: string; reason: string }[] }> {
   const writes: [string, string][] = []
   const refused: { path: string; reason: string }[] = []
@@ -178,13 +234,50 @@ export async function restoreOnDisk(
     if ('deny' in r) refused.push({ path, reason: r.deny })
     else if (r.text !== now) writes.push([path, r.text])
   }
-  if (refused.length) {
+  if (refused.length && revert) {
     for (const [path, { original }] of before) {
       if (original === null) await rm(path, { force: true })
-      else await writeFile(path, Buffer.from(original, 'base64'))
+      else {
+        const bytes = Buffer.from(original, 'base64')
+        const now = await readFile(path).catch(() => null)
+        if (now === null || !now.equals(bytes)) await writeWhole(path, bytes)
+      }
     }
     return { restored: [], putBack: refused }
   }
-  for (const [path, text] of writes) await writeFile(path, text)
-  return { restored: writes.map(([path]) => path), putBack: [] }
+  for (const [path, text] of writes) await writeWhole(path, text)
+  return { restored: writes.map(([path]) => path), putBack: refused }
+}
+
+/** Restores the stashes in `dir` whose owner `owns` accepts, never reverting
+ *  (see restoreOnDisk). A stash is dropped once all its files are done, or
+ *  when it names a file outside the project; one with files left is kept, so
+ *  their originals stay. `temps`: leftovers of a stash write that was cut
+ *  short, removed when no tool of the owner can be running. */
+export async function sweepStashes(
+  dir: string,
+  check: Check,
+  owns: (owner: number | null) => boolean,
+  inProject: (before: Stash) => boolean,
+  { temps = false }: { temps?: boolean } = {}
+): Promise<{ left: string[] }> {
+  const left: string[] = []
+  for (const key of await stashKeys(dir)) {
+    const where = { dir, key }
+    if (!owns(await stashOwner(where))) continue
+    const before = await readStash(where)
+    if (!before) continue
+    if (!inProject(before)) {
+      await dropStash(where)
+      continue
+    }
+    const r = await restoreOnDisk(before, check, { revert: false })
+    if (r.putBack.length === 0) await dropStash(where)
+    else left.push(...r.putBack.map((x) => x.path))
+  }
+  if (temps)
+    for (const name of await readdir(dir).catch(() => [] as string[]))
+      if (name.startsWith('.') && name.endsWith('.tmp')) await rm(join(dir, name), { force: true })
+  await rmdir(dir).catch(() => undefined) // only when empty
+  return { left }
 }

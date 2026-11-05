@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -372,21 +372,23 @@ describe('Copilot: writes', () => {
 
   it('an after-tool restore that fails partway keeps its stash, and the turn end finishes it', async () => {
     const a = join(root, 'src', 'ledger.ts')
-    const b = join(root, 'src', 'use.ts')
-    const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Add File: ${b}\n+import { __CLS__1 } from './ledger'\n*** End Patch\n`
+    const sub = join(root, 'src', 'sub')
+    mkdirSync(sub)
+    const b = join(sub, 'use.ts')
+    const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Add File: ${b}\n+import { __CLS__1 } from '../ledger'\n*** End Patch\n`
     await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
     writeFileSync(a, readFileSync(a, 'utf8').replace('"ok"', '"done"'))
-    writeFileSync(b, "import { __CLS__1 } from './ledger'\n")
-    chmodSync(b, 0o444) // its restore cannot be written
+    writeFileSync(b, "import { __CLS__1 } from '../ledger'\n")
+    chmodSync(sub, 0o555) // its restore cannot be written
     const post = {
       ...recorded('postToolUse-apply_patch'),
       toolArgs: patch,
       toolResult: { resultType: 'success', textResultForLlm: 'Done' },
     }
     await expect(copilot.run(post)).rejects.toThrow()
-    chmodSync(b, 0o644)
+    chmodSync(sub, 0o755)
     await copilot.run(recorded('agentStop'))
-    expect(readFileSync(b, 'utf8')).toBe(`import { ${CANARY} } from './ledger'\n`)
+    expect(readFileSync(b, 'utf8')).toBe(`import { ${CANARY} } from '../ledger'\n`)
     expect(readFileSync(a, 'utf8')).toBe(
       `export class ${CANARY} {\n  settle() { return "done" }\n}\n`
     )
@@ -421,10 +423,90 @@ describe('Copilot: writes', () => {
       [inside, { original: Buffer.from('changed\n').toString('base64'), baseline: before }],
       [target, { original: Buffer.from('planted\n').toString('base64'), baseline: 'mine\n' }],
     ]
-    writeFileSync(join(dir, 'k.json'), JSON.stringify(entry))
+    writeFileSync(join(dir, 'k.json'), JSON.stringify({ owner: process.ppid, entries: entry }))
     await copilot.run(recorded('agentStop'))
     expect(readFileSync(target, 'utf8')).toBe('mine\n')
     expect(readFileSync(inside, 'utf8')).toBe(before)
+  })
+
+  // Code review of the turn-end restore: a stash is its process's own.
+  const plant = (owner: number, path: string, original: string, baseline: string) => {
+    const dir = stashDirFor(root, 's1')
+    mkdirSync(dir, { recursive: true })
+    const entries = [[path, { original: Buffer.from(original).toString('base64'), baseline }]]
+    writeFileSync(join(dir, 'k.json'), JSON.stringify({ owner, entries }))
+  }
+  const deadPid = () => spawnSync('true').pid!
+
+  it('a turn end leaves the stash of another Copilot process that is still running', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    writeFileSync(path, 'masked for a tool still running\n')
+    plant(process.pid, path, 'original\n', 'masked for a tool still running\n')
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(path, 'utf8')).toBe('masked for a tool still running\n')
+  })
+
+  it('a session start restores the stash of a process that has exited, and leaves a live one', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    writeFileSync(path, 'masked\n')
+    plant(process.pid, path, 'original\n', 'masked\n')
+    await copilot.run({ ...recorded('sessionStart'), source: 'resume' })
+    expect(readFileSync(path, 'utf8')).toBe('masked\n')
+    plant(deadPid(), path, 'original\n', 'masked\n')
+    await copilot.run({ ...recorded('sessionStart'), source: 'resume' })
+    expect(readFileSync(path, 'utf8')).toBe('original\n')
+  })
+
+  it('a sweep never reverts a file that changed since: it is left as it is, and its stash kept', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    // The user edited the masked file, with text the map cannot restore.
+    writeFileSync(path, 'my own edit __FN__99\n')
+    plant(deadPid(), path, 'original\n', 'masked\n')
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(path, 'utf8')).toBe('my own edit __FN__99\n')
+    expect(readdirSync(stashDirFor(root, 's1'))).toEqual(['k.json'])
+  })
+
+  it('a restored file keeps its mode', async () => {
+    const path = join(root, 'src', 'run.sh')
+    writeFileSync(path, `echo ${CANARY}\n`)
+    chmodSync(path, 0o775)
+    const args = { path, old_str: 'echo', new_str: 'printf' }
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(path, 'utf8')).toBe(`echo ${CANARY}\n`)
+    expect(statSync(path).mode & 0o777).toBe(0o775)
+  })
+
+  it('an edit that writes outside the project is refused before anything is masked', async () => {
+    const outside = join(home, 'elsewhere.ts')
+    writeFileSync(outside, `export class ${CANARY} {}\n`)
+    const args = { path: outside, old_str: 'export', new_str: 'x' }
+    const a = await copilot.run({
+      ...recorded('preToolUse-apply_patch'),
+      toolName: 'edit',
+      toolArgs: args,
+    })
+    expect(a.kind).toBe('refuse')
+    expect(readFileSync(outside, 'utf8')).toBe(`export class ${CANARY} {}\n`)
+  })
+
+  it('an edit whose files cannot all be prepared puts the masked ones back at once', async () => {
+    const a = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(a, 'utf8')
+    const sub = join(root, 'src', 'ro')
+    mkdirSync(sub)
+    const b = join(sub, 'b.ts')
+    writeFileSync(b, `export const x = new ${CANARY}()\n`)
+    chmodSync(sub, 0o555) // b cannot be written masked
+    try {
+      const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Update File: ${b}\n@@\n-x\n+y\n*** End Patch\n`
+      const r = await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+      expect(r.kind).toBe('refuse')
+      expect(readFileSync(a, 'utf8')).toBe(original)
+    } finally {
+      chmodSync(sub, 0o755)
+    }
   })
 
   it('a turn end with nothing left over changes nothing', async () => {
