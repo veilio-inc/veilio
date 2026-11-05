@@ -19,7 +19,13 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Adapter } from '../src/hook/adapter.ts'
 import { linksDirFor } from '../src/adapters/copilot.ts'
-import { makeLinks, relinkReplaced, resolvePlaceholders } from '../src/placeholder-links.ts'
+import {
+  makeLinks,
+  relinkReplaced,
+  resolvePlaceholders,
+  shellRefusal,
+  splitChain,
+} from '../src/placeholder-links.ts'
 
 // Spec 069 research R13: on Copilot the guard cannot put a real name into a
 // tool's arguments (R11), so a file whose name is masked could not be opened,
@@ -323,6 +329,42 @@ describe('placeholder-named links (R13)', () => {
     } finally {
       chmodSync(sessions, 0o755)
     }
+  })
+
+  it('2>&1 is allowed only as itself; rg options that run a program are refused; quoted operators are not split', () => {
+    expect(shellRefusal('npx vitest run src/__PKG__16.ts 2>&1')).toBeNull()
+    expect(shellRefusal('npx vitest run src/__PKG__16.ts 2>&1 | tail -5')).toBeNull()
+    expect(shellRefusal('cat src/__PKG__16.ts >&1out')).not.toBeNull()
+    expect(shellRefusal('cat src/__PKG__16.ts 2>&1out')).not.toBeNull()
+    expect(shellRefusal('rg x --hostname-bin=./run src/__PKG__16.ts')).not.toBeNull()
+    expect(shellRefusal('rg x --hostname-bin ./run src/__PKG__16.ts')).not.toBeNull()
+    expect(shellRefusal('rg x --hyperlink-format=file://{path} src/__PKG__16.ts')).not.toBeNull()
+    expect(shellRefusal('grep "a|b" src/__PKG__16.ts')).toBeNull()
+    expect(shellRefusal("grep 'a && b; c' src/__PKG__16.ts")).toBeNull()
+    expect(shellRefusal('grep "a|b src/__PKG__16.ts')).not.toBeNull()
+    // An escaped quote does not close the quote, so the | inside stays in it.
+    expect(splitChain('grep "a\\"|b" src/__PKG__16.ts')).toEqual(['grep "a\\"|b" src/__PKG__16.ts'])
+    expect(splitChain('cat a | wc -l && ls; rg x')).toEqual(['cat a ', ' wc -l ', ' ls', ' rg x'])
+  })
+
+  it('a placeholder-named file holding a credential, replaced by rename: restored line by line', async () => {
+    const real = join(root, 'src', 'vellumExpiry.ts')
+    const original = `export class ${CANARY} {}\nconst k = 'AKIAIOSFODNN7EXAMPLE'\n`
+    writeFileSync(real, original)
+    const path = join(root, 'src', '__PKG__16.ts')
+    const args = {
+      path,
+      old_str: 'export class __CLS__1 {}',
+      new_str: 'export class __CLS__1 { z = 3 }',
+    }
+    expect((await pre('edit', args)).kind).toBe('allow')
+    const masked = readFileSync(path, 'utf8')
+    expect(masked).not.toContain('AKIA')
+    writeFileSync(join(root, 'src', '.tmp-edit'), masked.replace(args.old_str, args.new_str))
+    renameSync(join(root, 'src', '.tmp-edit'), path)
+    await post('edit', args, `Edited ${path}`)
+    expect(readFileSync(real, 'utf8')).toBe(original.replace('{}', '{ z = 3 }'))
+    expect(isLink(path)).toBe(true)
   })
 
   it('a patch that deletes or renames a file by its placeholder name is refused', async () => {

@@ -28,7 +28,8 @@ import {
 } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
-export const PLACEHOLDER = /__[A-Z][A-Z0-9_]*__\d+/
+import { PLACEHOLDER } from './scrub.ts'
+export { PLACEHOLDER }
 
 // The commands that may name a file by its placeholder (code review): test
 // runners and read-only commands, as the start of every command in a chain.
@@ -118,11 +119,52 @@ export function shellExpands(command: string): boolean {
   return false
 }
 
+/** The commands of a chain (&&, ||, ;, |), split outside quotes only, so
+ *  `grep "a|b" f` is one command; null when a quote does not close. */
+export function splitChain(command: string): string[] | null {
+  const parts: string[] = []
+  let part = ''
+  let quote: string | null = null
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!
+    if (quote) {
+      if (c === quote) quote = null
+      else if (c === '\\' && quote === '"') {
+        part += c + (command[++i] ?? '')
+        continue
+      }
+      part += c
+      continue
+    }
+    if (c === "'" || c === '"') quote = c
+    else if (c === '\\') {
+      part += c + (command[++i] ?? '')
+      continue
+    } else if ((c === '&' || c === '|') && command[i + 1] === c) {
+      parts.push(part)
+      part = ''
+      i++
+      continue
+    } else if (c === ';' || c === '|') {
+      parts.push(part)
+      part = ''
+      continue
+    }
+    part += c
+  }
+  if (quote) return null
+  parts.push(part)
+  return parts
+}
+
 /** A flag of an allowed command that writes a file or runs a program. */
 function unsafeWord(program: string, word: string): boolean {
   if (program === 'find') return /^-(fprint\w*|fls|exec|execdir|ok|okdir|delete)$/.test(word)
   if (program === 'rg')
-    return /^--(pre|pre-glob|search-zip)(=|$)/.test(word) || /^-[A-Za-z]*z/.test(word)
+    return (
+      /^--(pre|pre-glob|search-zip|hostname-bin|hyperlink-format)(=|$)/.test(word) ||
+      /^-[A-Za-z]*z/.test(word)
+    )
   if (program === 'git') return /^--(output|ext-diff|textconv)(=|$)/.test(word) || word === '-c'
   return false
 }
@@ -130,14 +172,18 @@ function unsafeWord(program: string, word: string): boolean {
 /** Why a shell command naming a file by its placeholder may not run, or null
  *  when it only reads or tests. `2>&1` is not a write. */
 export function shellRefusal(command: string): string | null {
-  const c = command.replace(/\d?>&\d/g, ' ')
+  // `2>&1` only as itself: `>&1out` writes a file.
+  const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
   if (shellExpands(c))
     return 'a command that names a file by its placeholder may only read or test it: no variables, globs or other expansions'
   if (CONTROL.test(c))
     return 'a command that names a file by its placeholder may only read or test it: no subshell, background job, heredoc or second line'
-  if (WRITES_OR_RUNS.test(c) || c.split(/&&|\|\||;|\|/).some((x) => UNSAFE_FLAGS.test(x.trim())))
+  const chain = splitChain(c)
+  if (chain === null)
+    return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
+  if (WRITES_OR_RUNS.test(c) || chain.some((x) => UNSAFE_FLAGS.test(x.trim())))
     return 'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code'
-  for (const part of c.split(/&&|\|\||;|\|/)) {
+  for (const part of chain) {
     const words = shellWords(part)
     if (words === null)
       return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
@@ -350,13 +396,13 @@ function syncExclude(root: string, dir: string, links: readonly Link[]): void {
  *  after the tool puts it back. */
 export async function relinkReplaced(
   links: readonly Link[],
-  check: (text: string) => Promise<{ text: string } | { deny: string }>
+  check: (link: string, text: string) => Promise<{ text: string } | { deny: string }>
 ): Promise<{ path: string; reason: string }[]> {
   const refused: { path: string; reason: string }[] = []
   for (const e of links) {
     const st = await lstat(e.link).catch(() => null)
     if (!st || st.isSymbolicLink() || !st.isFile()) continue
-    const r = await check(await readFile(e.link, 'utf8'))
+    const r = await check(e.link, await readFile(e.link, 'utf8'))
     if ('deny' in r) refused.push({ path: e.link, reason: r.deny })
     else await writeFile(join(dirname(e.link), e.target), r.text)
     await rm(e.link)

@@ -43,13 +43,14 @@ import {
   restoresNeverRestored,
   maskShaped,
   NO_CONTEXT,
+  PLACEHOLDER,
   restoreArgs,
   scrubSource,
   survivingSecrets,
   versionOf,
 } from './scrub.ts'
 import type { MaskContext, Numbering, ScanResult } from './scrub.ts'
-import { fileKindOf, restore, ruleBudget, scanSecrets } from './engine.ts'
+import { REDACTION_TOKENS, fileKindOf, restore, ruleBudget, scanSecrets } from './engine.ts'
 import type { RuleBudget } from './engine.ts'
 import { MODEL_NOTE } from './ui.ts'
 import { NO_RULES, readGuardRules, type GuardRules } from './rules.ts'
@@ -1014,20 +1015,21 @@ export class Guard {
     return typeof masked === 'string' ? { text: masked } : { deny: 'the file could not be masked' }
   }
 
-  /** A file the tool wrote, with the placeholders in it restored. Placeholder-
-   *  like text that was already in `baseline` (what was on disk before the
-   *  tool) is left as written; a new one the map does not know, a credential
-   *  this session destroyed, or a value that is never written back refuses. */
-  restoreWritten(now: string, baseline: string): { text: string } | { deny: string } {
+  /** A file the tool wrote, with the placeholders in it restored. Placeholder
+   *  and redaction text that was already in `original` (the file's text from
+   *  before it was masked for the tool; '' for a new file) is the file's own
+   *  and left as written; a new one the map does not know, a redaction token
+   *  of any form, a credential this session destroyed, or a value that is
+   *  never written back refuses. */
+  restoreWritten(now: string, original: string): { text: string } | { deny: string } {
     const r = restoreArgs(now, this.restoreMap)
-    const already = new Set(
-      baseline.match(/__REDACTED_[A-Z_]+?_\d+__|__[A-Z][A-Z0-9_]*?__\d+/g) ?? []
-    )
+    const already = new Set([
+      ...(original.match(new RegExp(PLACEHOLDER.source, 'g')) ?? []),
+      ...(original.match(REDACTION_TOKENS) ?? []),
+    ])
     // A redaction token not already in the file stands for a credential that
     // is never written back (T022b: such tokens were let through).
-    const redactions = (now.match(/__REDACTED_[A-Z_]+?_\d+__/g) ?? []).filter(
-      (t) => !already.has(t)
-    )
+    const redactions = (now.match(REDACTION_TOKENS) ?? []).filter((t) => !already.has(t))
     const unknown = [
       ...new Set([...r.unresolved.filter((p) => /\d$/.test(p) && !already.has(p)), ...redactions]),
     ]
@@ -1161,7 +1163,7 @@ export class Guard {
       const redacted = new Set<string>()
       for (const field of policy.restore) {
         rewriteFields(args, [field], (s) => {
-          for (const m of s.matchAll(/__REDACTED_[A-Z0-9_]+__/g)) redacted.add(m[0])
+          for (const m of s.matchAll(REDACTION_TOKENS)) redacted.add(m[0])
           return s
         })
       }

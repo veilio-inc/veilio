@@ -24,6 +24,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { REDACTION_TOKENS } from './engine.ts'
 
 const HEADER = /^\s*\*\*\* (?:Add File|Update File|Delete File|Move to): *(\S.*?)\s*$/
 // A line that mentions a header keyword at all: each one must parse as a header.
@@ -250,40 +251,74 @@ export async function stashKeys(dir: string): Promise<string[]> {
 }
 
 /** The strict restore of a written file's text: the restored text, or why
- *  not. `baseline` is what was on disk when the tool ran. */
+ *  not. `original` is the file's text from before the guard masked it for
+ *  the tool ('' for a file the tool created): placeholder-like or redaction
+ *  text already in it is the file's own. */
 export type Check = (
   path: string,
   text: string,
-  baseline: string
+  original: string
 ) => Promise<{ text: string } | { deny: string }>
 
-const TOKEN = /__REDACTED_[A-Z_]+?_\d+__|__[A-Z][A-Z0-9]*__\d+/g
-const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+// Whether a line holds a redaction token, of every form the engine and the
+// guard write (__REDACTED_CREDENTIAL_1__, __REDACTED_IBAN__): one source.
+const HOLDS_TOKEN = new RegExp(REDACTION_TOKENS.source)
 
-/** What each redaction token in a file's masked text stood for in that same
- *  file: the masked and original texts read line by line, each masked line
- *  matched against its original with every token as a gap. A token whose
- *  value cannot be told (lines that do not line up) is left out. */
-export function ownRedactions(original: string, masked: string): Map<string, string> {
-  const map = new Map<string, string>()
+/**
+ * A file's own redactions put back, line by line, never by guessing what a
+ * token stood for (phase-end review). Masking for the edit changes only what
+ * is inside lines, so `original` and `baseline` (the masked text the tool
+ * started from) line up; each line of `now` that holds a redaction token must
+ * equal masked lines that all came from one original line, which it becomes.
+ * A line the model edited, one that cannot be told apart from another, or a
+ * file whose masking changed its line count refuses. Lines with no token are
+ * left for the placeholder restore.
+ */
+export function restoreRedactionLines(
+  now: string,
+  original: string,
+  baseline: string
+): { text: string } | { deny: string } {
+  const lines = now.split('\n')
+  if (!lines.some((l) => HOLDS_TOKEN.test(l))) return { text: now }
   const o = original.split('\n')
-  const m = masked.split('\n')
-  if (o.length !== m.length) return map
-  for (let i = 0; i < m.length; i++) {
-    const line = m[i]!
-    if (line === o[i] || !/__REDACTED_/.test(line)) continue
-    const tokens = line.match(TOKEN) ?? []
-    const pattern = line.split(TOKEN).map(escape).join('([\\s\\S]+?)')
-    const hit = new RegExp(`^${pattern}$`).exec(o[i]!)
-    if (!hit) continue
-    tokens.forEach((t, k) => {
-      if (!t.startsWith('__REDACTED_')) return
-      const value = hit[k + 1]!
-      if (map.has(t) && map.get(t) !== value) map.delete(t)
-      else map.set(t, value)
-    })
+  const b = baseline.split('\n')
+  if (o.length !== b.length)
+    return {
+      deny: 'masking it changed its line count, so a line holding a credential cannot be restored; ask the user',
+    }
+  const from = new Map<string, Set<string>>()
+  b.forEach((line, i) => {
+    if (!from.has(line)) from.set(line, new Set())
+    from.get(line)!.add(o[i]!)
+  })
+  for (let i = 0; i < lines.length; i++) {
+    if (!HOLDS_TOKEN.test(lines[i]!)) continue
+    const originals = from.get(lines[i]!)
+    if (!originals)
+      return { deny: 'an edit to a line holding a credential cannot be restored; ask the user' }
+    if (originals.size > 1)
+      return {
+        deny: 'a line holding a credential cannot be told apart from another; ask the user',
+      }
+    lines[i] = [...originals][0]!
   }
-  return map
+  return { text: lines.join('\n') }
+}
+
+/** What a file the tool wrote holds, restored: its own redactions line by
+ *  line, then the placeholders through `check`. */
+export async function restoreText(
+  path: string,
+  now: string,
+  entry: { original: string | null; baseline: string | null },
+  check: Check
+): Promise<{ text: string } | { deny: string }> {
+  const originalText =
+    entry.original === null ? '' : Buffer.from(entry.original, 'base64').toString('utf8')
+  const lines = restoreRedactionLines(now, originalText, entry.baseline ?? '')
+  if ('deny' in lines) return lines
+  return check(path, lines.text, originalText)
 }
 
 /** Restores the files of one tool call, all or nothing. A file the tool wrote
@@ -310,17 +345,7 @@ export async function restoreOnDisk(
       if (baseline !== originalText && original !== null) writes.push([path, originalText!])
       continue
     }
-    // Redactions the masking put into this file come back from its own
-    // original (T022b: they were left on disk). Placeholder-like text counts
-    // as already there only if the original held it: a token the masking
-    // introduced and that cannot be mapped back refuses the restore.
-    const own =
-      originalText === null
-        ? new Map<string, string>()
-        : ownRedactions(originalText, baseline ?? '')
-    let fixed = now
-    for (const [token, value] of own) fixed = fixed.split(token).join(value)
-    const r = await check(path, fixed, originalText ?? '')
+    const r = await restoreText(path, now, { original, baseline }, check)
     if ('deny' in r) refused.push({ path, reason: r.deny })
     else if (r.text !== now) writes.push([path, r.text])
   }

@@ -25,6 +25,9 @@ import {
   writtenPaths,
 } from '../src/restore-on-disk.ts'
 import type { Adapter } from '../src/hook/adapter.ts'
+import { restoreRedactionLines } from '../src/restore-on-disk.ts'
+import { Guard } from '../src/guard.ts'
+import { nodeIO } from '../src/hook/node-io.ts'
 import { stashDirFor } from '../src/adapters/copilot.ts'
 
 // Spec 069 T017 (research R11): Copilot writes rewritten arguments back into
@@ -174,6 +177,120 @@ describe('restoreOnDisk', () => {
     await dropStash({ dir: stashDir, key: 'k1' })
     expect(await readStash({ dir: stashDir, key: 'k1' })).toBeNull()
     expect(await stashKeys(stashDir)).toEqual([])
+  })
+})
+
+// Phase-end review: a file's own redactions come back line by line, never by
+// guessing a token's value. A line holding a redaction token is restored only
+// from the one original line its masked line came from.
+describe('redaction tokens restored line by line', () => {
+  const IBAN = 'DE89370400440532013000'
+  const GB = 'GB29NWBK60161331926819'
+  it('a line holding a token, untouched, comes back from its original line; the edited line stays', () => {
+    const original = `a\niban = "${IBAN}"\n`
+    const baseline = 'a\niban = "__REDACTED_IBAN__"\n'
+    expect(restoreRedactionLines('A2\niban = "__REDACTED_IBAN__"\n', original, baseline)).toEqual({
+      text: `A2\niban = "${IBAN}"\n`,
+    })
+  })
+
+  it('two lines masked alike from different originals cannot be told apart: refused', () => {
+    const original = 'x = A\nx = B\n'
+    const baseline = 'x = __REDACTED_CREDENTIAL_1__\nx = __REDACTED_CREDENTIAL_1__\n'
+    expect(restoreRedactionLines(baseline, original, baseline)).toEqual({
+      deny: expect.stringMatching(/cannot be told apart/),
+    })
+  })
+
+  it('a, a with more, and a again: each line maps to its own original', () => {
+    const original = 'a = A, X\nb = A, X, B\nc = A, X\n'
+    const baseline =
+      'a = __REDACTED_CREDENTIAL_1__, X\nb = __REDACTED_CREDENTIAL_1__, X, __REDACTED_CREDENTIAL_2__\nc = __REDACTED_CREDENTIAL_1__, X\n'
+    expect(restoreRedactionLines(`${baseline}// more\n`, original, baseline)).toEqual({
+      text: `${original}// more\n`,
+    })
+  })
+
+  it('token text already in the original stays as it is; a real one comes back', () => {
+    const original = 'doc: __REDACTED_CREDENTIAL_1001__\nk = SECRET\n'
+    const baseline = 'doc: __REDACTED_CREDENTIAL_1001__\nk = __REDACTED_CREDENTIAL_1__\n'
+    expect(restoreRedactionLines(`${baseline}x\n`, original, baseline)).toEqual({
+      text: `${original}x\n`,
+    })
+  })
+
+  it('two IBAN lines with different values come back each to its own, an edit elsewhere kept', () => {
+    const original = `p = ${IBAN}\nq = ${GB}\nz\n`
+    const baseline = 'p = __REDACTED_IBAN__\nq = __REDACTED_IBAN__\nz\n'
+    expect(
+      restoreRedactionLines(
+        'p = __REDACTED_IBAN__\nq = __REDACTED_IBAN__\nzz\n',
+        original,
+        baseline
+      )
+    ).toEqual({
+      text: `p = ${IBAN}\nq = ${GB}\nzz\n`,
+    })
+  })
+
+  it('an edit to a line holding a credential is refused: the model is told to ask the user', () => {
+    const r = restoreRedactionLines(
+      'k = __REDACTED_CREDENTIAL_1__ // edited\n',
+      'k = SECRET\n',
+      'k = __REDACTED_CREDENTIAL_1__\n'
+    )
+    expect(r).toEqual({
+      deny: expect.stringMatching(
+        /an edit to a line holding a credential cannot be restored; ask the user/
+      ),
+    })
+  })
+
+  it('a file whose masking changed its line count, holding a token: refused', () => {
+    const r = restoreRedactionLines(
+      'key = __REDACTED_PRIVATE_KEY_1__\n',
+      'key = -----BEGIN\nabc\n-----END\n',
+      'key = __REDACTED_PRIVATE_KEY_1__\n'
+    )
+    expect(r).toEqual({ deny: expect.stringMatching(/line/) })
+  })
+
+  it('a file with no token in what was written is left as it is', () => {
+    expect(restoreRedactionLines('x\n', 'a\nb\n', 'a\n')).toEqual({ text: 'x\n' })
+  })
+
+  it('a long CSV line returns fast', () => {
+    const row = Array.from({ length: 20000 }, (_, i) =>
+      i % 2 ? '__REDACTED_CREDENTIAL_1__' : 'v'
+    ).join(',')
+    const orig = row.replaceAll('__REDACTED_CREDENTIAL_1__', 'S3cr3tValue')
+    const started = Date.now()
+    expect(restoreRedactionLines(`${row}\nedited\n`, `${orig}\nx\n`, `${row}\nx\n`)).toEqual({
+      text: `${orig}\nedited\n`,
+    })
+    expect(Date.now() - started).toBeLessThan(500)
+  })
+})
+
+describe('restoreWritten: redaction tokens of every form', () => {
+  it('an unnumbered token the original does not hold is refused; one it holds is kept', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-rw-')))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: dir })
+      const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [] })
+      await g.load(dir, dir)
+      expect(g.restoreWritten('iban = __REDACTED_IBAN__\n', 'iban = x\n')).toEqual({
+        deny: expect.stringMatching(/__REDACTED_IBAN__/),
+      })
+      expect(g.restoreWritten('card = __REDACTED_PAYMENT_CARD__\n', '')).toEqual({
+        deny: expect.stringMatching(/PAYMENT_CARD/),
+      })
+      expect(g.restoreWritten('doc: __REDACTED_IBAN__\n', 'doc: __REDACTED_IBAN__\n')).toEqual({
+        text: 'doc: __REDACTED_IBAN__\n',
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -627,22 +744,32 @@ describe('Copilot: writes', () => {
     await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
     const masked = readFileSync(path, 'utf8')
     expect(masked).not.toContain('AKIAIOSFODNN7EXAMPLE')
-    // The tool edits the masked file, and also a line holding a redaction.
-    writeFileSync(
-      path,
-      masked.replace('return "ok"', 'return "done"').replace(/^(const j = .*)$/m, '$1 // tagged')
-    )
+    writeFileSync(path, masked.replace('return "ok"', 'return "done"'))
     await copilot.run({
       ...recorded('postToolUse-apply_patch'),
       toolName: 'edit',
       toolArgs: args,
       toolResult: { resultType: 'success', textResultForLlm: `Edited ${path}` },
     })
-    expect(readFileSync(path, 'utf8')).toBe(
-      original
-        .replace('return "ok"', 'return "done"')
-        .replace('+ settleTag', '+ settleTag // tagged')
-    )
+    expect(readFileSync(path, 'utf8')).toBe(original.replace('return "ok"', 'return "done"'))
+  })
+
+  it('an edit to a line holding a credential is refused, and the file put back', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = `export class ${CANARY} {}\nconst j = 'AKIAIOSFODNN7EXAMPLE' + settleTag\n`
+    writeFileSync(path, original)
+    const args = { path, old_str: 'settleTag', new_str: 'settleTag // tagged' }
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    const masked = readFileSync(path, 'utf8')
+    writeFileSync(path, masked.replace(/^(const j = .*)$/m, '$1 // tagged'))
+    const after = await copilot.run({
+      ...recorded('postToolUse-apply_patch'),
+      toolName: 'edit',
+      toolArgs: args,
+      toolResult: { resultType: 'success', textResultForLlm: `Edited ${path}` },
+    })
+    expect(readFileSync(path, 'utf8')).toBe(original)
+    expect(JSON.stringify(after)).toMatch(/ask the user/)
   })
 
   it('a redaction written into a file it did not come from is refused, and the files are put back', async () => {

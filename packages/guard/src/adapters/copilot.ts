@@ -21,6 +21,7 @@ import {
   dropStash,
   readStash,
   restoreOnDisk,
+  restoreText,
   stashBefore,
   sweepStashes,
   writtenPaths,
@@ -267,8 +268,8 @@ export async function run(payload: unknown): Promise<Answer> {
   // strict restore, and never a credential this session destroyed.
   const restoreCheck =
     (state: Parameters<typeof hasDestroyed>[0]): Check =>
-    async (_path, now, baseline) => {
-      const restoredText = g.restoreWritten(now, baseline)
+    async (_path, now, original) => {
+      const restoredText = g.restoreWritten(now, original)
       if ('deny' in restoredText) return restoredText
       const back = candidatesIn([restoredText.text]).filter(
         (w) => !now.includes(w) && hasDestroyed(state, w)
@@ -490,15 +491,24 @@ export async function run(payload: unknown): Promise<Answer> {
   // that replaced one with its own file: back onto the real file, only
   // through the strict restore.
   const links = await readLinks(linksDir)
+  // The stash of this call's files, read once: the relink and the restore
+  // below both judge a file against its own original.
+  const before = writes && writes.length > 0 ? await readStash(stash) : null
   const relinked = links.length
-    ? await relinkReplaced(links, (t) => restoreCheck(loaded.state)('', t, ''))
+    ? await relinkReplaced(links, (link, t) =>
+        restoreText(
+          link,
+          t,
+          before?.get(link) ?? { original: null, baseline: null },
+          restoreCheck(loaded.state)
+        )
+      )
     : []
   let notes: string[] = relinked.map(
     (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
   )
   let restored = false
   if (writes && writes.length > 0) {
-    const before = await readStash(stash)
     if (!before || !(await inProject(before)))
       return no(
         at,

@@ -1210,6 +1210,9 @@ const KEPT_MASKED = NEVER_RESTORED
 
 // Every placeholder form the engine writes, legacy ones included (`__P1__`):
 // the same shape as its PLACEHOLDER_TOKEN, read whole.
+/** A numbered placeholder (`__CLS__1`): the one pattern the guard and the
+ *  Copilot adapter judge placeholders by. */
+export const PLACEHOLDER = /__[A-Z][A-Z0-9_]*__\d+/
 const PLACEHOLDER_IN_TEXT = /__[A-Z][A-Z0-9_]*?__\d*/g
 
 /** The text with the map's placeholders put back, in memory only, for the
