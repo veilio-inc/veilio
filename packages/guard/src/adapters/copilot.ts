@@ -9,6 +9,7 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -28,6 +29,7 @@ import {
   type Stash,
 } from '../restore-on-disk.ts'
 import { hasDestroyed, loadSession, startSession, updateSession } from '../session-state.ts'
+import { linkMap, linkPlaceholders, relinkReplaced, removeLinks } from '../placeholder-links.ts'
 
 export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
   'session-start': ['allow'],
@@ -49,6 +51,31 @@ const short = (text: string) => createHash('sha256').update(text).digest('hex').
  *  (security review). The session id is hashed: it comes from the payload. */
 export function stashDirFor(root: string, session: string): string {
   return join(homedir(), '.veilio', 'stash', short(root), `copilot-${short(session)}.stash`)
+}
+
+/** Where a session's placeholder-named links are recorded (R13), beside its stashes. */
+export const linksDirFor = (root: string, session: string): string =>
+  stashDirFor(root, session).replace(/\.stash$/, '.links')
+
+/** The words of a tool call that are paths holding a placeholder (R13):
+ *  each is linked before the tool runs. */
+function placeholderPaths(tool: string, args: unknown, cwd: string): string[] {
+  const a = (args ?? {}) as Payload
+  const strings = (v: unknown): string[] =>
+    typeof v === 'string' ? [v] : Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []
+  const words =
+    tool === 'bash'
+      ? strings(a.command).flatMap((c) => c.split(/[\s'"`=:,;|&<>()]+/))
+      : tool === 'apply_patch'
+        ? (writtenPaths(tool, args, cwd) ?? [])
+        : tool === 'rg'
+          ? [...strings(a.paths), ...strings(a.glob)]
+          : tool === 'glob'
+            ? [...strings(a.pattern), ...strings(a.path)]
+            : KNOWN.has(tool)
+              ? strings(a.path)
+              : []
+  return words.filter((w) => PLACEHOLDER.test(w))
 }
 
 function payloadOf(payload: unknown): Payload {
@@ -215,6 +242,7 @@ export async function run(payload: unknown): Promise<Answer> {
   await g.load(cwd, homedir())
 
   const stashDir = stashDirFor(g.root, session)
+  const linksDir = linksDirFor(g.root, session)
   // Every file a stash names lies inside the project, or nothing of it is
   // written: judged on real paths, so a symlinked folder that leads out of the
   // project is outside it (code review).
@@ -266,6 +294,8 @@ export async function run(payload: unknown): Promise<Answer> {
 
   if (at === 'turn-end') {
     await sweepStashes(stashDir, checkFor, mine, inProject, { temps: true })
+    // The model uses the links across turns: they go when the session ends.
+    if ('reason' in p) await removeLinks(linksDir, (owner) => mine(owner))
     return { kind: 'allow' }
   }
 
@@ -282,6 +312,7 @@ export async function run(payload: unknown): Promise<Answer> {
     for (const name of await readdir(stashes).catch(() => [] as string[]))
       if (name.endsWith('.stash'))
         await sweepStashes(join(stashes, name), checkFor, dead, inProject)
+      else if (name.endsWith('.links')) await removeLinks(join(stashes, name), dead)
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -341,6 +372,29 @@ export async function run(payload: unknown): Promise<Answer> {
     // What this session destroyed counts in the checks below (a placeholder
     // standing for it is never put back).
     recall([typeof args === 'string' ? args : JSON.stringify(args ?? null)])
+    // A path holding placeholders gets its links first (R13), so every check
+    // below judges the real file the links lead to.
+    const named = placeholderPaths(tool, args, cwd)
+    if (named.length) {
+      const files = await nodeIO.list?.(g.root)
+      if (!files)
+        return {
+          kind: 'refuse',
+          reason:
+            "Veilio refused this: it names a masked file, and the project's files cannot be listed.",
+        }
+      const linked = await linkPlaceholders(named, {
+        root: g.root,
+        files,
+        dir: linksDir,
+        restore: (seg) => {
+          const r = g.restoreWritten(seg, '')
+          return 'deny' in r ? null : r.text
+        },
+      })
+      if ('deny' in linked)
+        return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
+    }
     const events = eventsOf(tool, args, cwd)
     if (events === null)
       return {
@@ -361,7 +415,11 @@ export async function run(payload: unknown): Promise<Answer> {
     if (writes === null) {
       // The files it writes cannot be named, so they could not be restored:
       // with a placeholder in it, it would write the placeholder (R11).
-      if (PLACEHOLDER.test(typeof args === 'string' ? args : JSON.stringify(args ?? null)))
+      // A shell command's placeholders were all linked above (R13), or it was refused.
+      if (
+        tool !== 'bash' &&
+        PLACEHOLDER.test(typeof args === 'string' ? args : JSON.stringify(args ?? null))
+      )
         return {
           kind: 'refuse',
           reason:
@@ -370,7 +428,8 @@ export async function run(payload: unknown): Promise<Answer> {
       return { kind: 'allow' }
     }
     if (writes.length > 0) {
-      if (writes.some((path) => PLACEHOLDER.test(path)))
+      // A placeholder path that leads to no file (R13 links only what exists).
+      if (writes.some((path) => PLACEHOLDER.test(path) && !existsSync(path)))
         return {
           kind: 'refuse',
           reason:
@@ -416,6 +475,8 @@ export async function run(payload: unknown): Promise<Answer> {
   const text = result.textResultForLlm
   if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
   const writes = writtenPaths(tool, args, cwd)
+  // A tool that replaced a link with its own file: back onto the real file.
+  await relinkReplaced(linksDir)
   let notes: string[] = []
   let restored = false
   if (writes && writes.length > 0) {
@@ -490,7 +551,18 @@ export async function run(payload: unknown): Promise<Answer> {
       let inRawOnly = false
       let headings = false
       let boundary = true
+      // A line listing a link (R13) beside the same line for its real file is
+      // the same match twice: the link's is dropped.
+      const links = await linkMap(linksDir)
+      const lines = new Set(text.split('\n'))
+      const twin = (line: string) => {
+        const path = fileOfLine(line.trim())
+        const real = path === null ? undefined : links.get(abs(path))
+        if (real === undefined) return false
+        return lines.has(line.replace(path!, isAbsolute(path!) ? real : relative(cwd, real)))
+      }
       for (const line of text.split('\n')) {
+        if (twin(line)) continue
         if (Date.now() > deadline)
           return {
             kind: 'withhold',
