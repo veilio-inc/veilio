@@ -47,7 +47,8 @@ export function moment(payload: unknown): Moment {
   if (typeof p.toolName === 'string' && 'toolArgs' in p)
     return 'toolResult' in p ? 'after-tool' : 'before-tool'
   if (typeof p.transformedPrompt === 'string') return 'prompt'
-  if ('source' in p && 'initialPrompt' in p) return 'session-start'
+  // An interactive start has no initial prompt: `source` alone marks it.
+  if ('source' in p && !('reason' in p) && !('stopReason' in p)) return 'session-start'
   throw new Error('a Copilot event this adapter does not handle')
 }
 
@@ -192,7 +193,9 @@ export async function run(payload: unknown): Promise<Answer> {
   await g.load(cwd, homedir())
 
   if (at === 'session-start') {
-    startSession(g.root, 'copilot', session, Date.now())
+    // Only a new session starts a fresh state file; a resumed one whose file is
+    // gone fails closed (what it destroyed is not known).
+    startSession(g.root, 'copilot', session, Date.now(), { resumed: p.source !== 'new' })
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -248,6 +251,9 @@ export async function run(payload: unknown): Promise<Answer> {
   }
 
   if (at === 'before-tool') {
+    // What this session destroyed counts in the checks below (a placeholder
+    // standing for it is never put back).
+    recall([typeof args === 'string' ? args : JSON.stringify(args ?? null)])
     const events = eventsOf(tool, args, cwd)
     if (events === null)
       return {
@@ -276,7 +282,25 @@ export async function run(payload: unknown): Promise<Answer> {
         }
       return { kind: 'allow' }
     }
-    if (writes.length > 0) await stashBefore(writes, stash)
+    if (writes.length > 0) {
+      if (writes.some((path) => PLACEHOLDER.test(path)))
+        return {
+          kind: 'refuse',
+          reason:
+            'Veilio refused this: a path it writes holds a placeholder, which would become a file under that name. Use the path as it is shown in the project.',
+        }
+      // The edit's text matches the file as the model saw it: masked (R11).
+      try {
+        await stashBefore(writes, stash, (path, text) =>
+          g.maskForEdit(path, text, deadline, budget)
+        )
+      } catch (err) {
+        return {
+          kind: 'refuse',
+          reason: `Veilio refused this edit: ${err instanceof Error ? err.message : 'its files could not be prepared'}.`,
+        }
+      }
+    }
     return { kind: 'allow' }
   }
 
@@ -294,9 +318,20 @@ export async function run(payload: unknown): Promise<Answer> {
         at,
         'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'
       )
-    const r = await restoreOnDisk(before, async (path, now) => {
-      const checked = await g.beforeTool({ tool: 'Write', file_path: path, content: now }, budget)
-      return 'deny' in checked ? { deny: checked.deny } : { text: String(checked.args.content) }
+    recall([text])
+    const r = await restoreOnDisk(before, async (_path, now, baseline) => {
+      const restoredText = g.restoreWritten(now, baseline)
+      if ('deny' in restoredText) return restoredText
+      // A credential this session destroyed in an earlier event, which the
+      // restore would put into the file.
+      const back = candidatesIn([restoredText.text]).filter(
+        (w) => !now.includes(w) && hasDestroyed(loaded.state, w)
+      )
+      if (back.length)
+        return {
+          deny: 'a placeholder in it stands for a credential Veilio removed, which is never written back',
+        }
+      return restoredText
     })
     restored = true
     notes = r.putBack.map(
@@ -326,7 +361,30 @@ export async function run(payload: unknown): Promise<Answer> {
     masked = String((out.result as { file?: { content?: unknown } })?.file?.content ?? '')
   } else if (known) {
     const event = events[0] ?? { tool: 'Bash', command: '' }
-    const out = await g.afterTool(event.tool, event, { result: text }, deadline, budget)
+    let shown = text
+    if (tool === 'rg' || tool === 'glob') {
+      // Copilot returns matches as one text, so a line naming a raw-only file
+      // is dropped here, as the guard drops it from Claude Code's (code review).
+      const kept: string[] = []
+      let dropped = 0
+      for (const line of text.split('\n')) {
+        let hit = false
+        for (const word of line.split(/[\s:'"]+/))
+          if (
+            /[/.]/.test(word) &&
+            (await g.isRawOnlyPath(isAbsolute(word) ? word : resolve(cwd, word)))
+          ) {
+            hit = true
+            break
+          }
+        if (hit) dropped++
+        else kept.push(line)
+      }
+      shown = kept.join('\n')
+      if (dropped)
+        notes.push(`Veilio removed ${dropped} line(s) from files it keeps from the model.`)
+    }
+    const out = await g.afterTool(event.tool, event, { result: shown }, deadline, budget)
     if ('deny' in out) return { kind: 'withhold', reason: out.deny }
     masked = String(out.result)
   } else {

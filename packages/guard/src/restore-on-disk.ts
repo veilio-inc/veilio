@@ -45,24 +45,62 @@ export function writtenPaths(tool: string, args: unknown, cwd: string): string[]
   return null
 }
 
-/** What each file held before the tool: its text, or null when it did not exist. */
-export type Stash = Map<string, string | null>
+/** Per file: its bytes before the tool (base64; null when it did not exist),
+ *  and the text on disk when the tool ran - the masked text, when it was masked. */
+export type Stash = Map<string, { original: string | null; baseline: string | null }>
 type Where = { dir: string; key: string }
+/** Masks a file's text for the tool, or says why it may not be edited. */
+export type Mask = (path: string, text: string) => Promise<{ text: string } | { deny: string }>
 
 const stashFile = (where: Where) => join(where.dir, `${where.key}.json`)
+const utf8 = new TextDecoder('utf-8', { fatal: true })
 
-/** Reads what the files hold now. With `where`, keeps it for the event after
- *  the tool (a separate process): written whole, mode 0600. */
-export async function stashBefore(paths: readonly string[], where?: Where): Promise<Stash> {
-  const before: Stash = new Map()
-  for (const path of paths) before.set(path, await readFile(path, 'utf8').catch(() => null))
+/** Keeps what each file holds before the tool. A file that is not valid UTF-8
+ *  is refused (its bytes would not survive a restore). With `mask`, each
+ *  existing file is written masked for the tool, and that is its baseline.
+ *  With `where`, the stash is kept for the event after the tool (a separate
+ *  process): written whole, mode 0600, before any file is masked. */
+export async function stashBefore(
+  paths: readonly string[],
+  where?: Where,
+  mask?: Mask
+): Promise<Stash> {
+  const stash: Stash = new Map()
+  const texts = new Map<string, string>()
+  for (const path of paths) {
+    const bytes = await readFile(path).catch(() => null)
+    if (bytes === null) {
+      stash.set(path, { original: null, baseline: null })
+      continue
+    }
+    let text: string
+    try {
+      text = utf8.decode(bytes)
+    } catch {
+      throw new Error(`${path} is not UTF-8 text, so an edit to it cannot be restored safely`)
+    }
+    texts.set(path, text)
+    stash.set(path, { original: bytes.toString('base64'), baseline: text })
+  }
+  if (mask)
+    for (const [path, text] of texts) {
+      const masked = await mask(path, text)
+      if ('deny' in masked) throw new Error(masked.deny)
+      stash.get(path)!.baseline = masked.text
+    }
   if (where) {
     await mkdir(where.dir, { recursive: true, mode: 0o700 })
     const temp = join(where.dir, `.${where.key}.${randomBytes(6).toString('hex')}.tmp`)
-    await writeFile(temp, JSON.stringify([...before]), { mode: 0o600, flag: 'wx' })
+    await writeFile(temp, JSON.stringify([...stash]), { mode: 0o600, flag: 'wx' })
     await rename(temp, stashFile(where))
   }
-  return before
+  // Only once the originals are kept: the files the tool will edit, masked.
+  if (mask)
+    for (const [path, text] of texts) {
+      const baseline = stash.get(path)!.baseline!
+      if (baseline !== text) await writeFile(path, baseline)
+    }
+  return stash
 }
 
 /** The stash kept before the tool, once: it is removed as it is read. */
@@ -76,46 +114,65 @@ export async function takeStash(where: Where): Promise<Stash | null> {
   await rm(stashFile(where), { force: true })
   try {
     const entries = JSON.parse(text) as unknown
+    const ok = (v: unknown) => typeof v === 'string' || v === null
     if (
       !Array.isArray(entries) ||
       !entries.every(
         (e) =>
           Array.isArray(e) &&
           typeof e[0] === 'string' &&
-          (typeof e[1] === 'string' || e[1] === null)
+          e[1] !== null &&
+          typeof e[1] === 'object' &&
+          ok((e[1] as Record<string, unknown>).original) &&
+          ok((e[1] as Record<string, unknown>).baseline)
       )
     )
       return null
-    return new Map(entries as [string, string | null][])
+    return new Map(entries as [string, { original: string | null; baseline: string | null }][])
   } catch {
     return null
   }
 }
 
-/** The strict restore of a written file's text: the restored text, or why not. */
-export type Check = (path: string, text: string) => Promise<{ text: string } | { deny: string }>
+/** The strict restore of a written file's text: the restored text, or why
+ *  not. `baseline` is what was on disk when the tool ran. */
+export type Check = (
+  path: string,
+  text: string,
+  baseline: string
+) => Promise<{ text: string } | { deny: string }>
 
-/** Restores each file the tool changed. A file whose restore refuses is put
- *  back as it was (removed, if the tool created it). A file the tool did not
- *  change, or removed, is left as it is. */
+/** Restores the files of one tool call, all or nothing. A file the tool wrote
+ *  is restored; a masked file it left alone gets its original bytes back; a
+ *  file it removed stays removed. If any restore refuses, every file is put
+ *  back to its bytes from before the tool - a rename's source too - and a
+ *  file it created is removed. */
 export async function restoreOnDisk(
   before: Stash,
   check: Check
 ): Promise<{ restored: string[]; putBack: { path: string; reason: string }[] }> {
-  const restored: string[] = []
-  const putBack: { path: string; reason: string }[] = []
-  for (const [path, was] of before) {
+  const writes: [string, string][] = []
+  const refused: { path: string; reason: string }[] = []
+  for (const [path, { original, baseline }] of before) {
     const now = await readFile(path, 'utf8').catch(() => null)
-    if (now === null || now === was) continue
-    const r = await check(path, now)
-    if ('deny' in r) {
-      if (was === null) await rm(path, { force: true })
-      else await writeFile(path, was)
-      putBack.push({ path, reason: r.deny })
-    } else if (r.text !== now) {
-      await writeFile(path, r.text)
-      restored.push(path)
+    if (now === null) continue
+    const originalText = original === null ? null : Buffer.from(original, 'base64').toString('utf8')
+    if (now === baseline) {
+      // Untouched by the tool: what it held before, unmasked.
+      if (baseline !== originalText && original !== null) writes.push([path, originalText!])
+      continue
     }
+    const r = await check(path, now, baseline ?? '')
+    if ('deny' in r) refused.push({ path, reason: r.deny })
+    else if (r.text !== now) writes.push([path, r.text])
   }
-  return { restored, putBack }
+  if (refused.length) {
+    for (const [path, { original }] of before) {
+      if (original === null) await rm(path, { force: true })
+      else await writeFile(path, Buffer.from(original, 'base64'))
+    }
+    return { restored: [], putBack: refused }
+  }
+  for (const [path, text] of writes) await writeFile(path, text)
+  return { restored: writes.map(([path]) => path), putBack: [] }
 }

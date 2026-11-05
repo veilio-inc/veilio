@@ -975,6 +975,67 @@ export class Guard {
     return real !== undefined && isRawOnly(real, this.extraRawOnly)
   }
 
+  // ── writes restored on disk (spec 069 research R11, Copilot) ────────────
+
+  /** Whether `path` is one the guard keeps from the model (raw-only). */
+  isRawOnlyPath(path: string): Promise<boolean> {
+    return this.rawOnlyHit(path)
+  }
+
+  /** A file about to be edited, masked as the model saw it on a Read, so the
+   *  edit's text (old_str, patch context) matches it. Refused when the file
+   *  already holds text the map would read as its own placeholders: it could
+   *  not be told apart from them afterwards. */
+  async maskForEdit(
+    path: string,
+    text: string,
+    deadline: number,
+    budget: RuleBudget = ruleBudget()
+  ): Promise<{ text: string } | { deny: string }> {
+    if (restoreArgs(text, this.restoreMap).resolved.length > 0)
+      return {
+        deny: 'the file already holds text Veilio uses as its own placeholders, so an edit to it cannot be restored safely. Ask the user to make it',
+      }
+    const lines = text.split('\n').length
+    const out = await this.afterTool(
+      'Read',
+      { tool: 'Read', file_path: path },
+      {
+        result: {
+          type: 'text',
+          file: { filePath: path, content: text, numLines: lines, startLine: 1, totalLines: lines },
+        },
+      },
+      deadline,
+      budget
+    )
+    if ('deny' in out) return { deny: out.deny }
+    const masked = (out.result as { file?: { content?: unknown } })?.file?.content
+    return typeof masked === 'string' ? { text: masked } : { deny: 'the file could not be masked' }
+  }
+
+  /** A file the tool wrote, with the placeholders in it restored. Placeholder-
+   *  like text that was already in `baseline` (what was on disk before the
+   *  tool) is left as written; a new one the map does not know, a credential
+   *  this session destroyed, or a value that is never written back refuses. */
+  restoreWritten(now: string, baseline: string): { text: string } | { deny: string } {
+    const r = restoreArgs(now, this.restoreMap)
+    const already = new Set(baseline.match(/__[A-Z][A-Z0-9_]*?__\d+/g) ?? [])
+    const unknown = [...new Set(r.unresolved.filter((p) => /\d$/.test(p) && !already.has(p)))]
+    if (unknown.length)
+      return { deny: `${unknown.join(', ')} ${unknown.length > 1 ? 'are' : 'is'} not in the map` }
+    if (this.destroyed.values.some((v) => r.text.includes(v) && !now.includes(v)))
+      return {
+        deny: 'a placeholder in it stands for a credential Veilio removed, which is never written back',
+      }
+    const never = restoresNeverRestored(now, r.resolved, this.restoreMap)
+    if (never)
+      return {
+        deny: `a placeholder in it stands for ${withheldText(never)}, which is never written back`,
+      }
+    return { text: r.text }
+  }
+
   /** Before the tool runs: the raw-only check, then the arguments restored. */
   async beforeTool(
     e: ToolEvent,

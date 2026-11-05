@@ -230,6 +230,44 @@ describe('Copilot: the session', () => {
   })
 })
 
+describe('Copilot: session start and resume (code review of T018)', () => {
+  it('an interactive start without an initial prompt is a session start', async () => {
+    const payload = recorded('sessionStart', (p) => {
+      delete p.initialPrompt
+      p.sessionId = 'interactive'
+    })
+    expect(copilot.moment(payload)).toBe('session-start')
+    await copilot.run(payload)
+    const after = recorded('postToolUse-view', (p) => (p.sessionId = 'interactive'))
+    expect((await answer(after)).answer.kind).toBe('replace-result')
+  })
+
+  it('a resumed session whose state file is gone fails closed', async () => {
+    await copilot.run(
+      recorded('sessionStart', (p) => {
+        p.source = 'resume'
+        p.sessionId = 'gone'
+      })
+    )
+    const after = recorded('postToolUse-view', (p) => (p.sessionId = 'gone'))
+    expect((await answer(after)).answer.kind).toBe('withhold')
+  })
+})
+
+describe('Copilot: search results (code review of T018)', () => {
+  it('rg lines from a raw-only file are dropped from the result, and the result says so', async () => {
+    const payload = recorded('postToolUse-rg', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `${root}/.env:1:AWS_ACCESS_KEY_ID=${KEY}\n${root}/src/ledger.ts:1:export class ${CANARY} {\n`
+    })
+    const { out } = await answer(payload)
+    expect(out).not.toContain('.env:1')
+    expect(out).not.toContain(KEY)
+    expect(out).toContain('ledger.ts:1')
+    expect(out).toMatch(/kept from the model|removed/i)
+  })
+})
+
 describe('Copilot: parallel events in one batch', () => {
   it('two results at once are both masked, with one placeholder for the same name', async () => {
     // Copilot runs one turn's tools at once, so their hooks run in parallel.

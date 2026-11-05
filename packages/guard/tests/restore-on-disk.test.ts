@@ -157,7 +157,7 @@ describe('restoreOnDisk', () => {
     expect(files()).toHaveLength(1)
     expect(statSync(join(stashDir, files()[0]!)).mode & 0o777).toBe(0o600)
     const taken = await takeStash({ dir: stashDir, key: 'k1' })
-    expect(taken!.get(a)).toBe('before\n')
+    expect(taken!.get(a)!.baseline).toBe('before\n')
     expect(await takeStash({ dir: stashDir, key: 'k1' })).toBeNull()
   })
 })
@@ -230,6 +230,175 @@ describe('Copilot: writes', () => {
     const patch = `*** Begin Patch\n*** Update File: ${root}/src/ledger.ts\n@@\n-  settle() { return "ok" }\n+  __FN__99() { return "ok" }\n*** End Patch\n`
     const a = await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
     expect(a.kind).toBe('refuse')
+  })
+
+  // Code review of T018: an edit must match the file, which holds real names,
+  // while the model writes placeholders - so the file is masked on disk first.
+  it('edit on an existing file: old_str with a placeholder matches, and the real name comes back', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const args = {
+      path,
+      old_str: 'export class __CLS__1 {',
+      new_str: 'export class __CLS__1 extends Base {',
+    }
+    const pre = { ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args }
+    expect((await copilot.run(pre)).kind).toBe('allow')
+    // The tool edits what is on disk now: the masked file.
+    const onDisk = readFileSync(path, 'utf8')
+    expect(onDisk).toContain(args.old_str)
+    writeFileSync(path, onDisk.replace(args.old_str, args.new_str))
+    const post = {
+      ...recorded('postToolUse-apply_patch'),
+      toolName: 'edit',
+      toolArgs: args,
+      toolResult: { resultType: 'success', textResultForLlm: `Edited ${path}` },
+    }
+    await copilot.run(post)
+    expect(readFileSync(path, 'utf8')).toBe(
+      `export class ${CANARY} extends Base {\n  settle() { return "ok" }\n}\n`
+    )
+  })
+
+  it('apply_patch on an existing file: context lines with a placeholder match, and the file is restored', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const patch = `*** Begin Patch\n*** Update File: ${path}\n@@ export class __CLS__1 {\n-  settle() { return "ok" }\n+  close() { return "ok" }\n*** End Patch\n`
+    expect(
+      (await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })).kind
+    ).toBe('allow')
+    expect(readFileSync(path, 'utf8')).toContain('export class __CLS__1 {')
+    writeFileSync(path, readFileSync(path, 'utf8').replace('settle()', 'close()'))
+    const post = {
+      ...recorded('postToolUse-apply_patch'),
+      toolArgs: patch,
+      toolResult: { resultType: 'success', textResultForLlm: `Modified 1 file(s): ${path}` },
+    }
+    await copilot.run(post)
+    expect(readFileSync(path, 'utf8')).toBe(
+      `export class ${CANARY} {\n  close() { return "ok" }\n}\n`
+    )
+  })
+
+  it('an edit the tool did not apply leaves the file as it was: masked before, unmasked after', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(path, 'utf8')
+    const args = { path, old_str: 'no such text', new_str: 'x' }
+    expect(
+      (
+        await copilot.run({
+          ...recorded('preToolUse-apply_patch'),
+          toolName: 'edit',
+          toolArgs: args,
+        })
+      ).kind
+    ).toBe('allow')
+    expect(readFileSync(path, 'utf8')).not.toContain(CANARY) // masked for the tool
+    // The edit fails: the tool changes nothing.
+    await copilot.run({
+      ...recorded('postToolUse-apply_patch'),
+      toolName: 'edit',
+      toolArgs: args,
+      toolResult: { resultType: 'failure', textResultForLlm: 'old_str not found' },
+    })
+    expect(readFileSync(path, 'utf8')).toBe(original)
+  })
+
+  it('a placeholder in a written path is refused', async () => {
+    const pre = {
+      ...recorded('preToolUse-apply_patch'),
+      toolName: 'create',
+      toolArgs: { path: join(root, 'src', '__CLS__1.test.ts'), file_text: 'x' },
+    }
+    expect((await copilot.run(pre)).kind).toBe('refuse')
+  })
+
+  it('a refused restore after a rename puts the original file back', async () => {
+    const from = join(root, 'src', 'ledger.ts')
+    const to = join(root, 'src', 'moved.ts')
+    const original = readFileSync(from, 'utf8')
+    const patch = `*** Begin Patch\n*** Update File: ${from}\n*** Move to: ${to}\n@@\n-  settle() { return "ok" }\n+  settle() { return "ok" }\n*** End Patch\n`
+    expect(
+      (await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })).kind
+    ).toBe('allow')
+    // The tool moved it, and the result holds a placeholder no map knows.
+    rmSync(from)
+    writeFileSync(to, 'export class __CLS__77 {}\n')
+    const post = {
+      ...recorded('postToolUse-apply_patch'),
+      toolArgs: patch,
+      toolResult: { resultType: 'success', textResultForLlm: `Moved ${from}` },
+    }
+    await copilot.run(post)
+    expect(existsSync(to)).toBe(false)
+    expect(readFileSync(from, 'utf8')).toBe(original)
+  })
+
+  it('placeholder-like text already in the file is left alone, and does not block the edit', async () => {
+    const path = join(root, 'src', 'docs.ts')
+    writeFileSync(path, '// a placeholder looks like __VAR__42\nexport const x = 1\n')
+    const args = { path, old_str: 'export const x = 1', new_str: 'export const x = 2' }
+    expect(
+      (
+        await copilot.run({
+          ...recorded('preToolUse-apply_patch'),
+          toolName: 'edit',
+          toolArgs: args,
+        })
+      ).kind
+    ).toBe('allow')
+    writeFileSync(path, readFileSync(path, 'utf8').replace(args.old_str, args.new_str))
+    await copilot.run({
+      ...recorded('postToolUse-apply_patch'),
+      toolName: 'edit',
+      toolArgs: args,
+      toolResult: { resultType: 'success', textResultForLlm: `Edited ${path}` },
+    })
+    expect(readFileSync(path, 'utf8')).toBe(
+      '// a placeholder looks like __VAR__42\nexport const x = 2\n'
+    )
+  })
+
+  it('a file that is not valid UTF-8 is refused before the edit', async () => {
+    const path = join(root, 'src', 'Legacy.java')
+    writeFileSync(path, Buffer.from([0x63, 0x6c, 0x61, 0x73, 0x73, 0x20, 0xb9, 0xe6, 0x0a])) // "class " + Windows-1250 bytes
+    const args = { path, old_str: 'class', new_str: 'class' }
+    expect(
+      (
+        await copilot.run({
+          ...recorded('preToolUse-apply_patch'),
+          toolName: 'edit',
+          toolArgs: args,
+        })
+      ).kind
+    ).toBe('refuse')
+    expect(readFileSync(path)).toEqual(
+      Buffer.from([0x63, 0x6c, 0x61, 0x73, 0x73, 0x20, 0xb9, 0xe6, 0x0a])
+    )
+  })
+
+  it('a placeholder standing for a credential this session destroyed is never written back', async () => {
+    const secret = 'Tr0ub4dor&3xq'
+    // The session destroys it in one event...
+    await copilot.run({
+      ...recorded('postToolUse-bash'),
+      toolResult: { resultType: 'success', textResultForLlm: `password = "${secret}"\n` },
+    })
+    // ...and a planted map entry would put it into a file in another.
+    const map = JSON.parse(readFileSync(join(root, '.veilio', 'map.json'), 'utf8'))
+    map.map.__VAR__5 = secret
+    writeFileSync(join(root, '.veilio', 'map.json'), JSON.stringify(map))
+    const patch = `*** Begin Patch\n*** Add File: ${root}/src/conf.ts\n+export const p = __VAR__5\n*** End Patch\n`
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+    writeFileSync(join(root, 'src', 'conf.ts'), 'export const p = __VAR__5\n')
+    await copilot.run({
+      ...recorded('postToolUse-apply_patch'),
+      toolArgs: patch,
+      toolResult: { resultType: 'success', textResultForLlm: `Created ${root}/src/conf.ts` },
+    })
+    expect(
+      existsSync(join(root, 'src', 'conf.ts'))
+        ? readFileSync(join(root, 'src', 'conf.ts'), 'utf8')
+        : ''
+    ).not.toContain(secret)
   })
 
   it('a shell command carrying a placeholder is refused: its writes cannot be named', async () => {
