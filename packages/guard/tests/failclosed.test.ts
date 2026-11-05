@@ -13,6 +13,8 @@ import {
 // never carries the error's text, which can quote the raw input.
 const KEY = 'AKIAIOSFODNN7EXAMPLE'
 const SAFE: Record<Moment, Answer['kind']> = {
+  // Nothing reaches the model at a session start.
+  'session-start': 'allow',
   'before-tool': 'refuse',
   'after-tool': 'withhold',
   prompt: 'block-prompt',
@@ -33,7 +35,8 @@ describe('failClosed', () => {
     })
     expect(a.kind).toBe(kind)
     expect(JSON.stringify(a)).not.toContain(KEY)
-    expect(JSON.stringify(a)).toContain(FAILED)
+    // A session start's answer is allow: nothing passes through it to explain.
+    if (moment !== 'session-start') expect(JSON.stringify(a)).toContain(FAILED)
   })
 
   it.each(Object.entries(SAFE))(

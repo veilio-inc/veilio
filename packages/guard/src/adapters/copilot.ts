@@ -1,0 +1,320 @@
+// The GitHub Copilot CLI adapter (spec 069 US1; contracts/adapters.md;
+// live/copilot.md, recorded on Copilot 1.0.105).
+//
+// Copilot starts the hook program once per event. Its payloads carry no event
+// name, so the moment is read from the fields each event has. What it allows:
+// - before a tool, refuse or let it run - never rewrite the arguments, which
+//   Copilot writes back into the conversation history (research R11);
+// - after a tool, replace the result (`modifiedResult`); the files a write tool
+//   wrote are restored on disk first (restore-on-disk.ts);
+// - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { Guard, type ToolEvent } from '../guard.ts'
+import type { Answer, Moment } from '../hook/failclosed.ts'
+import { nodeIO } from '../hook/node-io.ts'
+import { restoreOnDisk, stashBefore, takeStash, writtenPaths } from '../restore-on-disk.ts'
+import { hasDestroyed, loadSession, startSession, updateSession } from '../session-state.ts'
+
+export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
+  'session-start': ['allow'],
+  // No allow-with-args: R11.
+  'before-tool': ['allow', 'refuse'],
+  'after-tool': ['allow', 'replace-result', 'restore-on-disk', 'withhold'],
+  prompt: ['allow', 'prompt', 'block-prompt'],
+}
+
+type Payload = Record<string, unknown>
+
+function payloadOf(payload: unknown): Payload {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload))
+    throw new Error('not a Copilot event')
+  const p = payload as Payload
+  if (typeof p.sessionId !== 'string' || typeof p.cwd !== 'string')
+    throw new Error('not a Copilot event')
+  return p
+}
+
+/** The moment, from the fields each recorded event has. A permission request,
+ *  the untransformed prompt, a notification or an end is not handled. */
+export function moment(payload: unknown): Moment {
+  const p = payloadOf(payload)
+  if ('hookName' in p || 'toolInput' in p)
+    throw new Error('a Copilot event this adapter does not handle')
+  if (typeof p.toolName === 'string' && 'toolArgs' in p)
+    return 'toolResult' in p ? 'after-tool' : 'before-tool'
+  if (typeof p.transformedPrompt === 'string') return 'prompt'
+  if ('source' in p && 'initialPrompt' in p) return 'session-start'
+  throw new Error('a Copilot event this adapter does not handle')
+}
+
+export function format(answer: Answer, payload: unknown): unknown {
+  const at = moment(payload)
+  if (!(expresses[at] ?? []).includes(answer.kind))
+    throw new Error(`Copilot cannot be given ${answer.kind} at ${at}`)
+  switch (answer.kind) {
+    case 'allow':
+      return {}
+    case 'refuse':
+      return { permissionDecision: 'deny', reason: answer.reason }
+    case 'replace-result':
+    case 'restore-on-disk':
+      return { modifiedResult: answer.text, resultType: 'success' }
+    case 'withhold':
+      return { modifiedResult: answer.reason, resultType: 'success' }
+    case 'prompt':
+      return { modifiedTransformedPrompt: answer.text }
+    case 'block-prompt':
+      // No block field was confirmed live: the prompt is replaced by the reason.
+      return { modifiedTransformedPrompt: answer.reason }
+    default:
+      throw new Error(`Copilot cannot be given ${answer.kind}`)
+  }
+}
+
+const hash = (text: string) => createHash('sha256').update(text).digest('base64')
+
+/** The engine and guard builds: an index saved by another is not used. */
+const STAMP = (() => {
+  const version = (path: string) => {
+    try {
+      return String((JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown }).version)
+    } catch {
+      return 'unknown'
+    }
+  }
+  const guard = version(new URL('../../package.json', import.meta.url).pathname)
+  let engine = 'unknown'
+  try {
+    const main = createRequire(import.meta.url).resolve('@veilio-inc/engine')
+    engine = version(join(dirname(main), '..', 'package.json'))
+  } catch {
+    // unknown: an index is still tied to it
+  }
+  return `engine ${engine} / guard ${guard}`
+})()
+
+const PLACEHOLDER = /__[A-Z][A-Z0-9_]*__\d+/
+
+/** Copilot's tool call as the guard's own events: what its checks run on. */
+function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] {
+  const abs = (p: unknown) => (typeof p === 'string' ? (isAbsolute(p) ? p : resolve(cwd, p)) : p)
+  const a = (args ?? {}) as Payload
+  switch (tool) {
+    case 'view':
+      return [{ tool: 'Read', file_path: abs(a.path) }]
+    case 'rg':
+      return [
+        {
+          tool: 'Grep',
+          pattern: a.pattern,
+          path: abs(Array.isArray(a.paths) ? a.paths[0] : cwd),
+        },
+      ]
+    case 'glob':
+      return [{ tool: 'Glob', pattern: a.pattern, path: abs(a.path ?? cwd) }]
+    case 'bash':
+      return [{ tool: 'Bash', command: a.command }]
+    case 'edit':
+      return [
+        { tool: 'Edit', file_path: abs(a.path), old_string: a.old_str, new_string: a.new_str },
+      ]
+    case 'create':
+      return [{ tool: 'Write', file_path: abs(a.path), content: a.file_text }]
+    case 'apply_patch':
+      // Each file the patch writes, checked with the whole patch as its text.
+      return (writtenPaths(tool, args, cwd) ?? []).map((path) => ({
+        tool: 'Write',
+        file_path: path,
+        content: typeof args === 'string' ? args : '',
+      }))
+    default:
+      return []
+  }
+}
+
+/**
+ * The strings in `texts` that could be a credential destroyed earlier in the
+ * session, to check against its salted hashes: each word between spaces, with
+ * the quotes, brackets and punctuation around it trimmed, and its pieces
+ * between `=`, `:`, `,` and `;`. A credential may hold any character, so a
+ * word is never cut at a character inside it.
+ * shortcut: a value glued to other text (`id=…&key=VALUE` with no delimiter
+ * we cut at) is not recognised; upgrade to hashing every window of each
+ * destroyed value's length if a case shows.
+ */
+export function candidatesIn(texts: readonly string[]): string[] {
+  const out = new Set<string>()
+  const add = (w: string) => {
+    const t = w.replace(/^[\s"'`([{<]+|[\s"'`)\]}>.,;:]+$/g, '')
+    if (t.length >= 6) out.add(t)
+  }
+  for (const text of texts)
+    for (const word of text.split(/\s+/)) {
+      add(word)
+      for (const piece of word.split(/[=:,;]/)) add(piece)
+    }
+  return [...out]
+}
+
+/** The fail-closed answer, with a reason. */
+function no(at: Moment, reason: string): Answer {
+  if (at === 'before-tool') return { kind: 'refuse', reason }
+  if (at === 'after-tool') return { kind: 'withhold', reason }
+  if (at === 'prompt') return { kind: 'block-prompt', reason }
+  return { kind: 'allow' }
+}
+
+export async function run(payload: unknown): Promise<Answer> {
+  const at = moment(payload)
+  const p = payloadOf(payload)
+  const cwd = p.cwd as string
+  const session = p.sessionId as string
+  const deadline = Date.now() + 3_500
+  const g = new Guard(nodeIO, {
+    rawOnly: [],
+    mcpRestore: [],
+    savedIndex: { hash, stamp: STAMP },
+  })
+  await g.load(cwd, homedir())
+
+  if (at === 'session-start') {
+    startSession(g.root, 'copilot', session, Date.now())
+    return { kind: 'allow' }
+  }
+  if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
+  if (g.state === 'off') return { kind: 'allow' }
+  const loaded = loadSession(g.root, 'copilot', session)
+  if (!loaded.ok)
+    return no(
+      at,
+      `Veilio could not read this session's state (${loaded.reason}). Start a new Copilot session.`
+    )
+  const budget = g.invocation()
+
+  // A credential destroyed earlier in this session stays destroyed: the
+  // session keeps it as a salted hash, so each candidate value is checked.
+  const recall = (texts: string[]) => {
+    const known = candidatesIn(texts).filter((w) => hasDestroyed(loaded.state, w))
+    if (known.length) g.destroyed.learn(known)
+  }
+  // ...and one destroyed now is kept for the rest of the session. If that
+  // cannot be saved, nothing of this event is passed on.
+  const keep = (): boolean =>
+    updateSession(
+      g.root,
+      'copilot',
+      session,
+      (_state, mark) => {
+        for (const value of g.destroyed.values) mark(value)
+      },
+      Date.now()
+    ).ok
+
+  const tool = typeof p.toolName === 'string' ? p.toolName : ''
+  const args = p.toolArgs
+  const stash = {
+    dir: join(g.root, '.veilio', 'sessions', `copilot-${session}.stash`),
+    key: createHash('sha256')
+      .update(`${tool}\0${JSON.stringify(args ?? null)}`)
+      .digest('hex')
+      .slice(0, 32),
+  }
+
+  if (at === 'prompt') {
+    const text = p.transformedPrompt as string
+    const state = g.index?.state
+    if (state === 'new' || state === 'indexing')
+      await g.indexProject(deadline, budget).catch(() => undefined)
+    recall([text])
+    const [scan] = g.learnTogether([text])
+    await g.learnRuleNames([text], budget)
+    const masked = g.applyText(text, 'prompt', scan, budget)
+    if (!keep()) return no(at, 'Veilio could not save what this session must keep redacted.')
+    return { kind: 'prompt', text: masked }
+  }
+
+  if (at === 'before-tool') {
+    for (const event of eventsOf(tool, args, cwd)) {
+      const checked = await g.beforeTool(event, budget)
+      if ('deny' in checked) return { kind: 'refuse', reason: checked.deny }
+    }
+    const writes = writtenPaths(tool, args, cwd)
+    if (writes === null) {
+      // The files it writes cannot be named, so they could not be restored:
+      // with a placeholder in it, it would write the placeholder (R11).
+      if (PLACEHOLDER.test(typeof args === 'string' ? args : JSON.stringify(args ?? null)))
+        return {
+          kind: 'refuse',
+          reason:
+            'Veilio refused this: it holds a placeholder, and on Copilot the real name cannot be put into a command or a tool it cannot follow. Ask the user to run it.',
+        }
+      return { kind: 'allow' }
+    }
+    if (writes.length > 0) await stashBefore(writes, stash)
+    return { kind: 'allow' }
+  }
+
+  // After the tool.
+  const result = (p.toolResult ?? {}) as Payload
+  const text = result.textResultForLlm
+  if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
+  const writes = writtenPaths(tool, args, cwd)
+  let notes: string[] = []
+  let restored = false
+  if (writes && writes.length > 0) {
+    const before = await takeStash(stash)
+    if (!before)
+      return no(
+        at,
+        'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'
+      )
+    const r = await restoreOnDisk(before, async (path, now) => {
+      const checked = await g.beforeTool({ tool: 'Write', file_path: path, content: now }, budget)
+      return 'deny' in checked ? { deny: checked.deny } : { text: String(checked.args.content) }
+    })
+    restored = true
+    notes = r.putBack.map(
+      (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
+    )
+  }
+  recall([text])
+  const events = eventsOf(tool, args, cwd)
+  let masked: string
+  if (tool === 'view' && events[0]) {
+    const path = String(events[0].file_path)
+    const lines = text.split('\n').length
+    const out = await g.afterTool(
+      'Read',
+      events[0],
+      {
+        result: {
+          type: 'text',
+          file: { filePath: path, content: text, numLines: lines, startLine: 1, totalLines: lines },
+        },
+      },
+      deadline,
+      budget
+    )
+    if ('deny' in out) return { kind: 'withhold', reason: out.deny }
+    masked = String((out.result as { file?: { content?: unknown } })?.file?.content ?? '')
+  } else if (events.length > 0 || tool === 'apply_patch') {
+    const event = events[0] ?? { tool: 'Bash', command: '' }
+    const out = await g.afterTool(event.tool, event, { result: text }, deadline, budget)
+    if ('deny' in out) return { kind: 'withhold', reason: out.deny }
+    masked = String(out.result)
+  } else {
+    return {
+      kind: 'withhold',
+      reason: `Veilio withheld the result of ${tool || 'a tool'}: a tool it does not know.`,
+    }
+  }
+  if (notes.length) masked += `\n${g.applyText(notes.join('\n'), 'result', undefined, budget)}`
+  if (!keep()) return no(at, 'Veilio could not save what this session must keep redacted.')
+  return restored && writes
+    ? { kind: 'restore-on-disk', paths: writes, text: masked }
+    : { kind: 'replace-result', text: masked }
+}

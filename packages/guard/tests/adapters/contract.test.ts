@@ -14,7 +14,7 @@ import { ALLOWED, safe, type Answer, type Moment } from '../../src/hook/failclos
 // The adapters still to be written, each by its own task (T018 Copilot, T024
 // Codex, T032 Antigravity). An adapter task starts by taking its agent off this
 // list, which turns the contract below red for it until it is implemented.
-const NOT_YET = ['copilot', 'codex', 'antigravity']
+const NOT_YET = ['codex', 'antigravity']
 
 const SRC = join(import.meta.dirname, '..', '..', 'src', 'adapters')
 const AGENTS = ['copilot', 'codex', 'antigravity']
@@ -46,6 +46,7 @@ type Check = (out: unknown) => void
 // whose exact text is the adapter's own (Codex's masked-result notice).
 const CONTRACT: Record<string, Partial<Record<Moment, Row>>> = {
   copilot: {
+    'session-start': { allow: {} },
     'before-tool': {
       allow: {},
       // modifiedArgs is written back into the history (live/copilot.md row 6, R11).
@@ -109,6 +110,7 @@ const CONTRACT: Record<string, Partial<Record<Moment, Row>>> = {
 const FIXTURES = join(import.meta.dirname, '..', 'fixtures')
 const MOMENTS: Record<string, Array<[RegExp, Moment | 'none']>> = {
   copilot: [
+    [/^sessionStart/, 'session-start'],
     [/^preToolUse-/, 'before-tool'],
     [/^postToolUse-/, 'after-tool'],
     [/^userPromptTransformed/, 'prompt'],

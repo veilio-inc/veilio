@@ -1,0 +1,222 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import type { Adapter } from '../../src/hook/adapter.ts'
+import type { Answer } from '../../src/hook/failclosed.ts'
+
+// Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
+// (T002, Copilot 1.0.105). Each test runs a recorded payload through the
+// adapter against a real throwaway project, as one hook event would, and
+// checks what Copilot would be told. The canary class and the key must never
+// come back; the arguments are never rewritten (R11: Copilot writes them back
+// into the history).
+
+const FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'copilot', '1.0.105')
+const CANARY = 'ZorblaxQuintLedger'
+const KEY = 'AKIAIOSFODNN7EXAMPLE'
+
+let root: string
+let home: string
+let savedHome: string | undefined
+let copilot: Adapter
+
+beforeEach(async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-project-')))
+  home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-home-')))
+  // Never the real ~/.veilio.
+  savedHome = process.env.HOME
+  process.env.HOME = home
+  execFileSync('git', ['init', '-q'], { cwd: root })
+  mkdirSync(join(root, 'src'))
+  writeFileSync(
+    join(root, 'src', 'ledger.ts'),
+    `export class ${CANARY} {\n  settle() { return "ok" }\n}\n`
+  )
+  writeFileSync(join(root, '.env'), `AWS_ACCESS_KEY_ID=${KEY}\n`)
+  execFileSync('git', ['add', '-A'], { cwd: root })
+  copilot = (await import('../../src/adapters/copilot.ts')) as Adapter
+  await copilot.run(recorded('sessionStart'))
+})
+afterEach(() => {
+  process.env.HOME = savedHome
+  rmSync(root, { recursive: true, force: true })
+  rmSync(home, { recursive: true, force: true })
+})
+
+/** A recorded payload, with its `<project>` placeholder pointing at this project. */
+function recorded(name: string, change: (p: Record<string, unknown>) => void = () => {}) {
+  const text = readFileSync(join(FIXTURES, `${name}.json`), 'utf8').replaceAll('<project>', root)
+  const payload = JSON.parse(text) as Record<string, unknown>
+  // One session for the whole test, started as Copilot starts it.
+  payload.sessionId = 's1'
+  change(payload)
+  return payload
+}
+
+async function answer(payload: unknown): Promise<{ answer: Answer; out: string }> {
+  const a = await copilot.run(payload)
+  return { answer: a, out: JSON.stringify(copilot.format(a, payload)) }
+}
+
+describe('Copilot: the prompt', () => {
+  it('userPromptTransformed: the transformed prompt comes back masked', async () => {
+    const payload = recorded('userPromptTransformed')
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('prompt')
+    expect(out).toContain('modifiedTransformedPrompt')
+    expect(out).not.toContain(CANARY)
+    // The rest of what Copilot sends is kept.
+    expect(out).toContain('current_datetime')
+  })
+})
+
+describe('Copilot: after a tool', () => {
+  it.each(['postToolUse-view', 'postToolUse-rg', 'postToolUse-bash'])(
+    '%s: the result comes back masked as modifiedResult',
+    async (name) => {
+      const payload = recorded(name, (p) => {
+        // The recorded bash result printed git status; make it print the canary.
+        if (name === 'postToolUse-bash')
+          (p.toolResult as Record<string, unknown>).textResultForLlm =
+            `src/ledger.ts: export class ${CANARY}\n<shellId: 0 completed with exit code 0>`
+      })
+      const { out } = await answer(payload)
+      expect(out).toContain('modifiedResult')
+      expect(out).not.toContain(CANARY)
+    }
+  )
+
+  it('postToolUse-apply_patch: string arguments are read, and the result is masked', async () => {
+    const payload = recorded('postToolUse-apply_patch', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `Modified 1 file(s): ${root}/src/ledger.ts (${CANARY})`
+    })
+    expect(typeof payload.toolArgs).toBe('string')
+    const { out } = await answer(payload)
+    expect(out).toContain('modifiedResult')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a result the guard cannot check is withheld, never passed through', async () => {
+    // A map the guard cannot read stops it: every result after that is withheld.
+    mkdirSync(join(root, '.veilio'), { recursive: true })
+    writeFileSync(join(root, '.veilio', 'map.json'), '{ not json')
+    const { answer: a, out } = await answer(recorded('postToolUse-view'))
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a failed tool result is masked too', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      p.toolResult = { resultType: 'failure', textResultForLlm: `cannot open ${CANARY}.ts` }
+    })
+    const { out } = await answer(payload)
+    expect(out).not.toContain(CANARY)
+  })
+})
+
+describe('Copilot: a tool the adapter does not know', () => {
+  it('its result is withheld, never passed on', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      p.toolName = 'mystery_tool'
+      p.toolArgs = { anything: 1 }
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+})
+
+describe('Copilot: before a tool', () => {
+  it.each(['preToolUse-view', 'preToolUse-rg', 'preToolUse-bash', 'preToolUse-apply_patch'])(
+    '%s never answers modifiedArgs (R11)',
+    async (name) => {
+      const payload = recorded(name, (p) => {
+        // Arguments holding a placeholder the map knows: the one case where a
+        // rewrite would restore something - and must not, on Copilot.
+        if (name === 'preToolUse-apply_patch')
+          p.toolArgs = String(p.toolArgs).replace('close()', '__FN__1()')
+      })
+      const { answer: a, out } = await answer(payload)
+      expect(a.kind).not.toBe('allow-with-args')
+      expect(out).not.toContain('modifiedArgs')
+    }
+  )
+
+  it('a read of .env is refused', async () => {
+    const payload = recorded('preToolUse-view', (p) => {
+      p.toolArgs = { path: join(root, '.env') }
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('refuse')
+    expect(out).not.toContain(KEY)
+  })
+})
+
+describe('Copilot: the session', () => {
+  it('an event in a session that never started fails closed', async () => {
+    const other = (name: string) => recorded(name, (p) => (p.sessionId = 'never-started'))
+    expect((await answer(other('postToolUse-view'))).answer.kind).toBe('withhold')
+    expect((await answer(other('preToolUse-view'))).answer.kind).toBe('refuse')
+    const prompt = await answer(other('userPromptTransformed'))
+    expect(prompt.answer.kind).toBe('block-prompt')
+    expect(prompt.out).not.toContain(CANARY)
+  })
+
+  it('a credential destroyed in one event stays redacted in the next (each is a new process)', async () => {
+    // A value the secret scan finds next to its key, and that would go out as
+    // written on its own (probed 2026-11-05), so the second event can redact it
+    // only by remembering the first.
+    const secret = 'Tr0ub4dor&3xq'
+    const first = await answer(
+      recorded('postToolUse-bash', (p) => {
+        ;(p.toolResult as Record<string, unknown>).textResultForLlm = `password = "${secret}"\n`
+      })
+    )
+    expect(first.out).not.toContain(secret)
+    const second = await answer(
+      recorded('postToolUse-bash', (p) => {
+        ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+          `connecting as admin with ${secret}\n`
+      })
+    )
+    expect(second.out).not.toContain(secret)
+  })
+})
+
+describe('Copilot: parallel events in one batch', () => {
+  it('two results at once are both masked, with one placeholder for the same name', async () => {
+    // Copilot runs one turn's tools at once, so their hooks run in parallel.
+    const view = recorded('postToolUse-view')
+    const rg = recorded('postToolUse-rg')
+    const [a, b] = await Promise.all([answer(view), answer(rg)])
+    expect(a.out).not.toContain(CANARY)
+    expect(b.out).not.toContain(CANARY)
+    const placeholderIn = (out: string) => /__[A-Z]+__\d+/.exec(out)?.[0]
+    const map = JSON.parse(readFileSync(join(root, '.veilio', 'map.json'), 'utf8')).map as Record<
+      string,
+      string
+    >
+    const placeholders = Object.keys(map).filter((p) => map[p] === CANARY)
+    expect(placeholders).toHaveLength(1)
+    expect(placeholderIn(a.out)).toBeDefined()
+    expect([placeholderIn(a.out), placeholderIn(b.out)]).toContain(placeholders[0])
+  })
+})
+
+describe('candidatesIn: what a destroyed credential is looked for as', () => {
+  it('finds a value with any character, bare, quoted, after a key, or in a list', async () => {
+    const { candidatesIn } = await import('../../src/adapters/copilot.ts')
+    const value = 'Tr0ub4dor&3xq'
+    for (const text of [
+      `connecting with ${value}`,
+      `"${value}"`,
+      `PASSWORD=${value};`,
+      `secret: ${value},`,
+      `(${value})`,
+    ])
+      expect(candidatesIn([text]), text).toContain(value)
+  })
+})
