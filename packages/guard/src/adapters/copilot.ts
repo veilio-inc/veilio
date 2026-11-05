@@ -9,9 +9,9 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { readdir } from 'node:fs/promises'
+import { readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
 import type { Answer, Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
@@ -204,12 +204,24 @@ export async function run(payload: unknown): Promise<Answer> {
   await g.load(cwd, homedir())
 
   const stashDir = stashDirFor(g.root, session)
-  // Every file a stash names lies inside the project, or nothing of it is written.
-  const inProject = (before: Stash) =>
-    [...before.keys()].every((path) => {
-      const r = relative(g.root, resolve(path))
-      return r !== '' && !r.startsWith('..') && !isAbsolute(r)
-    })
+  // Every file a stash names lies inside the project, or nothing of it is
+  // written: judged on real paths, so a symlinked folder that leads out of the
+  // project is outside it (code review).
+  const realRoot = await realpath(g.root).catch(() => g.root)
+  const real = async (path: string) =>
+    realpath(path).catch(() =>
+      realpath(dirname(path)).then(
+        (d) => join(d, basename(path)),
+        () => resolve(path)
+      )
+    )
+  const inProject = async (before: Stash) => {
+    for (const path of before.keys()) {
+      const r = relative(realRoot, await real(resolve(path)))
+      if (r === '' || r.startsWith('..') || isAbsolute(r)) return false
+    }
+    return true
+  }
   // The check a written file passes before its real names go back (R11): the
   // strict restore, and never a credential this session destroyed.
   const restoreCheck =
@@ -234,18 +246,15 @@ export async function run(payload: unknown): Promise<Answer> {
   // process that has exited is no one's (code review: not by age).
   const dead = (owner: number | null) => owner !== null && !alive(owner)
   const mine = (owner: number | null) => owner === process.ppid || dead(owner)
+  // Each stash is checked against the state of the session that made it.
+  const checkFor = (made: string | null): Check => {
+    if (made === null || g.state === 'stopped') return putBack
+    const state = loadSession(g.root, 'copilot', made)
+    return state.ok ? restoreCheck(state.state) : putBack
+  }
 
   if (at === 'turn-end') {
-    const loaded = g.state === 'stopped' ? null : loadSession(g.root, 'copilot', session)
-    await sweepStashes(
-      stashDir,
-      loaded?.ok ? restoreCheck(loaded.state) : putBack,
-      mine,
-      inProject,
-      {
-        temps: true,
-      }
-    )
+    await sweepStashes(stashDir, checkFor, mine, inProject, { temps: true })
     return { kind: 'allow' }
   }
 
@@ -258,14 +267,10 @@ export async function run(payload: unknown): Promise<Answer> {
     })
     // A Copilot killed mid-turn left its stashes: restored here once the
     // process that made them has exited, this session's or another's.
-    const own = loadSession(g.root, 'copilot', session)
     const stashes = dirname(stashDir)
-    for (const name of await readdir(stashes).catch(() => [] as string[])) {
-      const dir = join(stashes, name)
-      if (!name.endsWith('.stash')) continue
-      const check = dir === stashDir && own.ok ? restoreCheck(own.state) : putBack
-      await sweepStashes(dir, check, dead, inProject)
-    }
+    for (const name of await readdir(stashes).catch(() => [] as string[]))
+      if (name.endsWith('.stash'))
+        await sweepStashes(join(stashes, name), checkFor, dead, inProject)
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -301,6 +306,7 @@ export async function run(payload: unknown): Promise<Answer> {
   const args = p.toolArgs
   const stash = {
     dir: stashDir,
+    session,
     key: createHash('sha256')
       .update(`${tool}\0${JSON.stringify(args ?? null)}`)
       .digest('hex')
@@ -360,7 +366,7 @@ export async function run(payload: unknown): Promise<Answer> {
             'Veilio refused this: a path it writes holds a placeholder, which would become a file under that name. Use the path as it is shown in the project.',
         }
       // Only a file in the project is masked and restored (code review).
-      if (!inProject(new Map(writes.map((w) => [w, { original: null, baseline: null }]))))
+      if (!(await inProject(new Map(writes.map((w) => [w, { original: null, baseline: null }])))))
         return {
           kind: 'refuse',
           reason:
@@ -373,12 +379,7 @@ export async function run(payload: unknown): Promise<Answer> {
           g.maskForEdit(path, text, deadline, budget)
         )
       } catch (err) {
-        // Cut short after some files were masked: they go back now.
-        const kept = await readStash(stash).catch(() => null)
-        if (kept) {
-          await restoreOnDisk(kept, putBack)
-          await dropStash(stash)
-        }
+        // stashBefore undoes its own work when cut short (security review).
         return {
           kind: 'refuse',
           reason: `Veilio refused this edit: ${err instanceof Error ? err.message : 'its files could not be prepared'}.`,
@@ -408,7 +409,7 @@ export async function run(payload: unknown): Promise<Answer> {
   let restored = false
   if (writes && writes.length > 0) {
     const before = await readStash(stash)
-    if (!before || !inProject(before))
+    if (!before || !(await inProject(before)))
       return no(
         at,
         'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'

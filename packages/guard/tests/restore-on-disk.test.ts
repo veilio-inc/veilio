@@ -5,6 +5,8 @@ import {
   mkdtempSync,
   chmodSync,
   readdirSync,
+  lstatSync,
+  symlinkSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -398,17 +400,22 @@ describe('Copilot: writes', () => {
   // stash planted there, or one naming a path outside the project, is never
   // written from.
   it('a stash planted in the project is ignored: the stashes live under the home directory', async () => {
-    const target = join(home, 'victim.txt')
-    writeFileSync(target, 'mine\n')
+    // Well formed, owned by this process, naming a project file: only its
+    // location keeps it from being written.
+    const target = join(root, 'src', 'ledger.ts')
+    const before = readFileSync(target, 'utf8')
     const planted = join(root, '.veilio', 'sessions', 'copilot-s1.stash')
     mkdirSync(planted, { recursive: true })
-    const entry = [
-      [target, { original: Buffer.from('planted\n').toString('base64'), baseline: 'mine\n' }],
+    const entries = [
+      [target, { original: Buffer.from('planted\n').toString('base64'), baseline: before }],
     ]
-    writeFileSync(join(planted, 'k.json'), JSON.stringify(entry))
+    writeFileSync(
+      join(planted, 'k.json'),
+      JSON.stringify({ owner: process.ppid, session: 's1', entries })
+    )
     await copilot.run(recorded('agentStop'))
     await copilot.run({ ...recorded('sessionStart'), source: 'resume' })
-    expect(readFileSync(target, 'utf8')).toBe('mine\n')
+    expect(readFileSync(target, 'utf8')).toBe(before)
     expect(stashDirFor(root, 's1').startsWith(home)).toBe(true)
   })
 
@@ -430,18 +437,21 @@ describe('Copilot: writes', () => {
   })
 
   // Code review of the turn-end restore: a stash is its process's own.
-  const plant = (owner: number, path: string, original: string, baseline: string) => {
-    const dir = stashDirFor(root, 's1')
+  const plant = (owner: number, files: [string, string, string][], session = 's1') => {
+    const dir = stashDirFor(root, session)
     mkdirSync(dir, { recursive: true })
-    const entries = [[path, { original: Buffer.from(original).toString('base64'), baseline }]]
-    writeFileSync(join(dir, 'k.json'), JSON.stringify({ owner, entries }))
+    const entries = files.map(([path, original, baseline]) => [
+      path,
+      { original: Buffer.from(original).toString('base64'), baseline },
+    ])
+    writeFileSync(join(dir, 'k.json'), JSON.stringify({ owner, session, entries }))
   }
   const deadPid = () => spawnSync('true').pid!
 
   it('a turn end leaves the stash of another Copilot process that is still running', async () => {
     const path = join(root, 'src', 'ledger.ts')
     writeFileSync(path, 'masked for a tool still running\n')
-    plant(process.pid, path, 'original\n', 'masked for a tool still running\n')
+    plant(process.pid, [[path, 'original\n', 'masked for a tool still running\n']])
     await copilot.run(recorded('agentStop'))
     expect(readFileSync(path, 'utf8')).toBe('masked for a tool still running\n')
   })
@@ -449,10 +459,10 @@ describe('Copilot: writes', () => {
   it('a session start restores the stash of a process that has exited, and leaves a live one', async () => {
     const path = join(root, 'src', 'ledger.ts')
     writeFileSync(path, 'masked\n')
-    plant(process.pid, path, 'original\n', 'masked\n')
+    plant(process.pid, [[path, 'original\n', 'masked\n']])
     await copilot.run({ ...recorded('sessionStart'), source: 'resume' })
     expect(readFileSync(path, 'utf8')).toBe('masked\n')
-    plant(deadPid(), path, 'original\n', 'masked\n')
+    plant(deadPid(), [[path, 'original\n', 'masked\n']])
     await copilot.run({ ...recorded('sessionStart'), source: 'resume' })
     expect(readFileSync(path, 'utf8')).toBe('original\n')
   })
@@ -461,7 +471,7 @@ describe('Copilot: writes', () => {
     const path = join(root, 'src', 'ledger.ts')
     // The user edited the masked file, with text the map cannot restore.
     writeFileSync(path, 'my own edit __FN__99\n')
-    plant(deadPid(), path, 'original\n', 'masked\n')
+    plant(deadPid(), [[path, 'original\n', 'masked\n']])
     await copilot.run(recorded('agentStop'))
     expect(readFileSync(path, 'utf8')).toBe('my own edit __FN__99\n')
     expect(readdirSync(stashDirFor(root, 's1'))).toEqual(['k.json'])
@@ -473,6 +483,8 @@ describe('Copilot: writes', () => {
     chmodSync(path, 0o775)
     const args = { path, old_str: 'echo', new_str: 'printf' }
     await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    expect(readFileSync(path, 'utf8')).toBe('echo __CLS__1\n') // masked: written whole
+    expect(statSync(path).mode & 0o777).toBe(0o775)
     await copilot.run(recorded('agentStop'))
     expect(readFileSync(path, 'utf8')).toBe(`echo ${CANARY}\n`)
     expect(statSync(path).mode & 0o777).toBe(0o775)
@@ -504,9 +516,105 @@ describe('Copilot: writes', () => {
       const r = await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
       expect(r.kind).toBe('refuse')
       expect(readFileSync(a, 'utf8')).toBe(original)
+      expect(readFileSync(b, 'utf8')).toBe(`export const x = new ${CANARY}()\n`)
+      const left = stashDirFor(root, 's1')
+      expect(existsSync(left) ? readdirSync(left) : []).toEqual([])
     } finally {
       chmodSync(sub, 0o755)
     }
+  })
+
+  // Security review: two identical calls share a stash key.
+  it('an identical edit while the first is still pending is refused, and the first is left alone', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
+    const pre = { ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args }
+    expect((await copilot.run(pre)).kind).toBe('allow')
+    const masked = readFileSync(path, 'utf8')
+    expect((await copilot.run(pre)).kind).toBe('refuse')
+    expect(readFileSync(path, 'utf8')).toBe(masked)
+    expect(readdirSync(stashDirFor(root, 's1'))).toHaveLength(1)
+  })
+
+  it('a symlinked file stays a symlink: its target is masked and restored', async () => {
+    const real = join(root, 'src', 'ledger.ts')
+    const link = join(root, 'src', 'alias.ts')
+    symlinkSync(real, link)
+    const args = { path: link, old_str: 'export class __CLS__1 {', new_str: 'x' }
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    expect(lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(readFileSync(real, 'utf8')).not.toContain(CANARY)
+    await copilot.run(recorded('agentStop'))
+    expect(lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(readFileSync(real, 'utf8')).toContain(CANARY)
+  })
+
+  it('a path through a symlinked folder that leads out of the project is refused', async () => {
+    const away = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-away-')))
+    try {
+      writeFileSync(join(away, 'a.ts'), `export class ${CANARY} {}\n`)
+      symlinkSync(away, join(root, 'src', 'vendor'))
+      const path = join(root, 'src', 'vendor', 'a.ts')
+      const args = { path, old_str: 'export', new_str: 'x' }
+      const r = await copilot.run({
+        ...recorded('preToolUse-apply_patch'),
+        toolName: 'edit',
+        toolArgs: args,
+      })
+      expect(r.kind).toBe('refuse')
+      expect(readFileSync(join(away, 'a.ts'), 'utf8')).toBe(`export class ${CANARY} {}\n`)
+    } finally {
+      rmSync(away, { recursive: true, force: true })
+    }
+  })
+
+  it('a read-only file is not masked: the edit is refused', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(path, 'utf8')
+    chmodSync(path, 0o444)
+    try {
+      const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
+      const r = await copilot.run({
+        ...recorded('preToolUse-apply_patch'),
+        toolName: 'edit',
+        toolArgs: args,
+      })
+      expect(r.kind).toBe('refuse')
+      expect(readFileSync(path, 'utf8')).toBe(original)
+    } finally {
+      chmodSync(path, 0o644)
+    }
+  })
+
+  it('after a partial sweep, only the files left stay in the stash', async () => {
+    const a = join(root, 'src', 'a.ts')
+    const b = join(root, 'src', 'b.ts')
+    writeFileSync(a, 'masked a\n') // untouched since masking: restorable
+    writeFileSync(b, 'my edit __FN__99\n') // changed, cannot be restored
+    plant(deadPid(), [
+      [a, 'original a\n', 'masked a\n'],
+      [b, 'original b\n', 'masked b\n'],
+    ])
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(a, 'utf8')).toBe('original a\n')
+    // The user writes into a afterwards: a later sweep never touches it.
+    writeFileSync(a, 'masked a\n')
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(a, 'utf8')).toBe('masked a\n')
+    expect(readFileSync(b, 'utf8')).toBe('my edit __FN__99\n')
+  })
+
+  it("another session's stash is restored with that session's own state", async () => {
+    await copilot.run({ ...recorded('sessionStart'), sessionId: 's2' })
+    const path = join(root, 'src', 'use.ts')
+    // The tool of s2 created the file with a placeholder, then Copilot was killed.
+    writeFileSync(path, "import { __CLS__1 } from './ledger'\n")
+    const dir = stashDirFor(root, 's2')
+    mkdirSync(dir, { recursive: true })
+    const entries = [[path, { original: null, baseline: null }]]
+    writeFileSync(join(dir, 'k.json'), JSON.stringify({ owner: deadPid(), session: 's2', entries }))
+    await copilot.run({ ...recorded('sessionStart'), source: 'resume' })
+    expect(readFileSync(path, 'utf8')).toBe(`import { ${CANARY} } from './ledger'\n`)
   })
 
   it('a turn end with nothing left over changes nothing', async () => {

@@ -9,15 +9,18 @@
 // Between the write and the restore the file holds placeholders on disk for
 // one hook call; the coverage statement says so.
 import { randomBytes } from 'node:crypto'
+import { constants } from 'node:fs'
 import {
+  access,
   chmod,
+  lstat,
   mkdir,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   rmdir,
-  stat,
   writeFile,
 } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -60,7 +63,7 @@ export function writtenPaths(tool: string, args: unknown, cwd: string): string[]
 export type Stash = Map<string, { original: string | null; baseline: string | null }>
 /** Where a stash is kept, and the process that owns it: the agent's own
  *  process, the parent of each hook program (process.ppid by default). */
-type Where = { dir: string; key: string; owner?: number }
+type Where = { dir: string; key: string; owner?: number; session?: string }
 /** Masks a file's text for the tool, or says why it may not be edited. */
 export type Mask = (path: string, text: string) => Promise<{ text: string } | { deny: string }>
 
@@ -70,13 +73,36 @@ const utf8 = new TextDecoder('utf-8', { fatal: true })
 /** Writes whole or not at all: a hook killed mid-write leaves the old file,
  *  never a truncated one (code review). The file keeps its mode. */
 async function writeWhole(path: string, data: string | Buffer): Promise<void> {
-  const mode = await stat(path)
-    .then((st) => st.mode & 0o7777)
-    .catch(() => null)
-  const temp = join(dirname(path), `.${randomBytes(6).toString('hex')}.veilio-tmp`)
-  await writeFile(temp, data, { flag: 'wx', mode: mode ?? 0o644 })
-  if (mode !== null) await chmod(temp, mode)
-  await rename(temp, path)
+  // A symlink stays a symlink: its target is what is written.
+  const target = await realpath(path).catch(() => path)
+  const st = await lstat(target).catch(() => null)
+  // A file with other hard links is written in place, or they would part.
+  if (st && st.nlink > 1) return writeFile(target, data)
+  const mode = st ? st.mode & 0o7777 : null
+  const temp = join(dirname(target), `.veilio-tmp-${randomBytes(6).toString('hex')}`)
+  try {
+    await writeFile(temp, data, { flag: 'wx', mode: mode ?? 0o644 })
+    if (mode !== null) await chmod(temp, mode)
+    await rename(temp, target)
+  } catch (err) {
+    await rm(temp, { force: true })
+    throw err
+  }
+}
+
+/** A stash file, written whole. */
+async function writeStashFile(
+  where: Where,
+  meta: { owner: number; session: string | null },
+  stash: Stash
+): Promise<void> {
+  await mkdir(where.dir, { recursive: true, mode: 0o700 })
+  const temp = join(where.dir, `.${where.key}.${randomBytes(6).toString('hex')}.tmp`)
+  await writeFile(temp, JSON.stringify({ ...meta, entries: [...stash] }), {
+    mode: 0o600,
+    flag: 'wx',
+  })
+  await rename(temp, stashFile(where))
 }
 
 /** Keeps what each file holds before the tool. A file that is not valid UTF-8
@@ -89,6 +115,15 @@ export async function stashBefore(
   where?: Where,
   mask?: Mask
 ): Promise<Stash> {
+  // A stash under this key is a call still pending: an identical one waits.
+  if (
+    where &&
+    (await readFile(stashFile(where)).then(
+      () => true,
+      () => false
+    ))
+  )
+    throw new Error('the same edit is still pending; try again once it is done')
   const stash: Stash = new Map()
   const texts = new Map<string, string>()
   for (const path of paths) {
@@ -97,6 +132,14 @@ export async function stashBefore(
       stash.set(path, { original: null, baseline: null })
       continue
     }
+    // A file made read-only is not one to write placeholders into.
+    if (
+      !(await access(path, constants.W_OK).then(
+        () => true,
+        () => false
+      ))
+    )
+      throw new Error(`${path} is read-only, so it is not edited`)
     let text: string
     try {
       text = utf8.decode(bytes)
@@ -112,25 +155,27 @@ export async function stashBefore(
       if ('deny' in masked) throw new Error(masked.deny)
       stash.get(path)!.baseline = masked.text
     }
-  if (where) {
-    await mkdir(where.dir, { recursive: true, mode: 0o700 })
-    const temp = join(where.dir, `.${where.key}.${randomBytes(6).toString('hex')}.tmp`)
-    await writeFile(
-      temp,
-      JSON.stringify({ owner: where.owner ?? process.ppid, entries: [...stash] }),
-      {
-        mode: 0o600,
-        flag: 'wx',
-      }
+  if (where)
+    await writeStashFile(
+      where,
+      { owner: where.owner ?? process.ppid, session: where.session ?? null },
+      stash
     )
-    await rename(temp, stashFile(where))
-  }
   // Only once the originals are kept: the files the tool will edit, masked.
-  if (mask)
-    for (const [path, text] of texts) {
-      const baseline = stash.get(path)!.baseline!
-      if (baseline !== text) await writeWhole(path, baseline)
-    }
+  // Cut short, this call undoes exactly what it did, and nothing else.
+  const done: string[] = []
+  try {
+    if (mask)
+      for (const [path, text] of texts) {
+        const baseline = stash.get(path)!.baseline!
+        if (baseline !== text) await writeWhole(path, baseline)
+        done.push(path)
+      }
+  } catch (err) {
+    for (const path of done) await writeWhole(path, texts.get(path)!).catch(() => undefined)
+    if (where) await rm(stashFile(where), { force: true })
+    throw err
+  }
   return stash
 }
 
@@ -165,12 +210,18 @@ export async function readStash(where: Where): Promise<Stash | null> {
   }
 }
 
-/** The process that made a stash; null when it cannot be read. */
-export async function stashOwner(where: Where): Promise<number | null> {
+/** The process that made a stash, and the session it was made in; null
+ *  when they cannot be read. */
+export async function stashMeta(
+  where: Where
+): Promise<{ owner: number; session: string | null } | null> {
   try {
-    const owner = (JSON.parse(await readFile(stashFile(where), 'utf8')) as { owner?: unknown })
-      .owner
-    return typeof owner === 'number' && Number.isInteger(owner) && owner > 0 ? owner : null
+    const { owner, session } = JSON.parse(await readFile(stashFile(where), 'utf8')) as {
+      owner?: unknown
+      session?: unknown
+    }
+    if (typeof owner !== 'number' || !Number.isInteger(owner) || owner <= 0) return null
+    return { owner, session: typeof session === 'string' ? session : null }
   } catch {
     return null
   }
@@ -256,24 +307,33 @@ export async function restoreOnDisk(
  *  short, removed when no tool of the owner can be running. */
 export async function sweepStashes(
   dir: string,
-  check: Check,
+  // The check for a stash made in `session` (that session's own state).
+  checkFor: (session: string | null) => Check,
   owns: (owner: number | null) => boolean,
-  inProject: (before: Stash) => boolean,
+  inProject: (before: Stash) => Promise<boolean>,
   { temps = false }: { temps?: boolean } = {}
 ): Promise<{ left: string[] }> {
   const left: string[] = []
   for (const key of await stashKeys(dir)) {
     const where = { dir, key }
-    if (!owns(await stashOwner(where))) continue
+    const meta = await stashMeta(where)
+    if (!meta || !owns(meta.owner)) continue
     const before = await readStash(where)
     if (!before) continue
-    if (!inProject(before)) {
+    if (!(await inProject(before))) {
       await dropStash(where)
       continue
     }
-    const r = await restoreOnDisk(before, check, { revert: false })
-    if (r.putBack.length === 0) await dropStash(where)
-    else left.push(...r.putBack.map((x) => x.path))
+    const r = await restoreOnDisk(before, checkFor(meta.session), { revert: false })
+    if (r.putBack.length === 0) {
+      await dropStash(where)
+      continue
+    }
+    // Only the files left stay in the stash: one restored now is never
+    // checked again, whatever the user writes into it later (code review).
+    const refused = new Set(r.putBack.map((x) => x.path))
+    await writeStashFile(where, meta, new Map([...before].filter(([path]) => refused.has(path))))
+    left.push(...refused)
   }
   if (temps)
     for (const name of await readdir(dir).catch(() => [] as string[]))
