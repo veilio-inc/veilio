@@ -337,10 +337,14 @@ export class Guard {
         if (rulesStopped) this.counts.rulesStopped++
         grow(this.unsaved, additions)
         this.batch.push(rel)
+        // Out of rule budget: some of the file was not checked against the rules.
+        return rulesStopped ? { partial: true as const } : undefined
       },
       (rel) => isRawOnly(join(this.root, rel), this.extraRawOnly)
     )
-    await this.adoptSavedIndex()
+    // Unknown whether .veilio/index.json is committed (git answered late or
+    // not at all): it may be someone else's, so it is not taken over.
+    if (committed !== null) await this.adoptSavedIndex()
   }
 
   // ── saved index (spec 069 R2) ─────────────────────────────────────────────
@@ -379,8 +383,12 @@ export class Guard {
    *  write leaves the last index, whose names the map still holds. */
   private async saveIndex(): Promise<void> {
     const opts = this.config.savedIndex
-    const snapshot = opts && this.index?.snapshot()
-    if (!opts || !snapshot || Object.keys(snapshot.files).length === 0) return
+    // A name quarantined this session is in what masking reads but never in the
+    // map: a file scrubbed against it adds nothing and must not be claimed, so
+    // a session with a quarantine saves no index (review of T014a-b).
+    if (!opts || !this.index?.dirty || Object.keys(this.quarantine).length > 0) return
+    const snapshot = this.index.snapshot()
+    if (!snapshot || Object.keys(snapshot.files).length === 0) return
     try {
       await this.io.write(
         this.indexPath,
@@ -390,6 +398,7 @@ export class Guard {
           identifiers: Object.values(this.stored.map),
         })
       )
+      this.index.dirty = false
     } catch {
       // The index is a saving of time, never of safety.
     }

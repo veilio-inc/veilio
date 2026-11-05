@@ -135,6 +135,45 @@ describe('ProjectIndex: snapshot and adopt', () => {
     expect(p.state.scrubbed).toContain('src/ledger.ts')
   })
 
+  // Code review of T014a-b.
+  it('R2: a changed project shape (an alias, a workspace) makes the snapshot unusable', async () => {
+    const { p, snapshot } = await built()
+    p.state.files['tsconfig.json'] = '{ "compilerOptions": { "paths": { "acme/*": ["src/*"] } } }'
+    const again = p.index()
+    await again.start()
+    await again.adopt(snapshot)
+    expect(again.indexed.size).toBe(0)
+  })
+
+  it('R2: a removed file takes its imports with it - imports are exemptions', async () => {
+    const { p, snapshot } = await built()
+    delete p.state.files['src/router.ts'] // the only file importing `expect`
+    const again = p.index()
+    await again.start()
+    await again.adopt(snapshot)
+    await again.run(Infinity)
+    expect(again.externalFor('typescript').has('describe')).toBe(true)
+    expect(again.externalFor('typescript').has('expect')).toBe(false)
+  })
+
+  it('R6: a file whose scrub stopped short (rules out of budget) is never saved as indexed', async () => {
+    const p = project()
+    const index = new ProjectIndex(
+      {
+        list: async () => Object.keys(FILES),
+        read: async (rel) => FILES[rel]!,
+        now: () => 0,
+        hash,
+      },
+      async (rel) => (rel === 'src/ledger.ts' ? { partial: true } : undefined)
+    )
+    void p
+    await index.start()
+    await index.run(Infinity)
+    expect(Object.keys(index.snapshot()!.files)).not.toContain('src/ledger.ts')
+    expect(Object.keys(index.snapshot()!.files)).toContain('src/router.ts')
+  })
+
   it('without a hash function there is no snapshot (the Claude Code plugin keeps its index in memory)', async () => {
     const index = new ProjectIndex(
       { list: async () => Object.keys(FILES), read: async (rel) => FILES[rel]!, now: () => 0 },
@@ -182,6 +221,12 @@ describe('the saved index file', () => {
     ).not.toBeNull()
   })
 
+  it('R5: an index that claims files but records no identifier is absent', async () => {
+    const { snapshot } = await built()
+    const text = encodeSavedIndex(snapshot, { stamp: STAMP, rules: RULES, identifiers: [] })
+    expect(decodeSavedIndex(text, { stamp: STAMP, rules: RULES }, new Set(['Anything']))).toBeNull()
+  })
+
   it.each([
     ['malformed', (t: string) => t.slice(0, 20)],
     [
@@ -192,8 +237,17 @@ describe('the saved index file', () => {
     ['a future format', (t: string) => t.replace('"version":1', '"version":2')],
   ])('is absent when %s', async (_, spoil) => {
     const { snapshot } = await built()
-    const text = encodeSavedIndex(snapshot, { stamp: STAMP, rules: RULES, identifiers: [] })
-    expect(decodeSavedIndex(spoil(text), { stamp: STAMP, rules: RULES }, new Set())).toBeNull()
+    const text = encodeSavedIndex(snapshot, {
+      stamp: STAMP,
+      rules: RULES,
+      identifiers: ['LedgerQuayBook'],
+    })
+    expect(
+      decodeSavedIndex(text, { stamp: STAMP, rules: RULES }, new Set(['LedgerQuayBook']))
+    ).not.toBeNull()
+    expect(
+      decodeSavedIndex(spoil(text), { stamp: STAMP, rules: RULES }, new Set(['LedgerQuayBook']))
+    ).toBeNull()
   })
 })
 
@@ -271,6 +325,59 @@ describe('Guard with a saved index', () => {
     writeFileSync(join(root, 'src/leak.ts'), 'export function quaySecretValue42Handler() {}\n')
     await g.indexProject(Date.now() + 60_000)
     expect(existsSync(indexPath())).toBe(false)
+  })
+
+  it('R1: a quarantined name indexed again in the same session is never saved as indexed', async () => {
+    const g = new Guard(io(), config)
+    await g.load(root)
+    g.destroyed.learn(['quaySecretValue42'])
+    writeFileSync(join(root, 'src/leak.ts'), 'export function quaySecretValue42Handler() {}\n')
+    await g.indexProject(Date.now() + 60_000)
+    // A second batch scrubs the file again: its name is in the quarantine now,
+    // so nothing new is added - and the file must still not be claimed.
+    await g.indexFiles(['src/leak.ts', 'src/ledger.ts'], Date.now() + 60_000)
+    await g.indexProject(Date.now() + 60_000)
+    if (existsSync(indexPath())) {
+      const saved = JSON.parse(readFileSync(indexPath(), 'utf8'))
+      expect(Object.keys(saved.files)).not.toContain('src/leak.ts')
+    }
+  })
+
+  it('R3: when git cannot say which .veilio files are committed, no saved index is adopted', async () => {
+    await indexedGuard()
+    // The committed-file check gives up (its wait ends first), while the index's
+    // own listing still answers: the index must not be taken over.
+    const slow: GuardIO = {
+      ...io(),
+      sleep: async () => {},
+      list: async () => {
+        await new Promise((r) => setTimeout(r, 20))
+        return walk(root)
+      },
+    }
+    const next = new Guard(slow, config)
+    await next.load(root)
+    expect(next.index!.state).not.toBe('complete')
+  })
+
+  it('R9: a batch that indexed nothing new does not rewrite the index', async () => {
+    let writes = 0
+    const counting: GuardIO = {
+      ...io(),
+      write: async (p, t) => {
+        if (p.endsWith('index.json')) writes++
+        mkdirSync(dirname(p), { recursive: true })
+        writeFileSync(p, t)
+      },
+    }
+    const g = new Guard(counting, config)
+    await g.load(root)
+    await g.indexProject(Date.now() + 60_000)
+    const after = writes
+    expect(after).toBeGreaterThan(0)
+    await g.indexFiles(['src/ledger.ts'], Date.now() + 60_000)
+    await g.indexProject(Date.now() + 60_000)
+    expect(writes).toBe(after)
   })
 
   it('without the saved-index setting nothing is written or read (the Claude Code plugin)', async () => {

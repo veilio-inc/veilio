@@ -24,9 +24,10 @@ export function encodeSavedIndex(
     rules: opts.rules,
     identifiers: [...new Set(opts.identifiers)].sort(),
     files: snapshot.files,
+    importedBy: snapshot.importedBy,
     declared: snapshot.declared,
-    imported: snapshot.imported,
     languages: snapshot.languages,
+    shape: snapshot.shape,
   })
 }
 
@@ -60,17 +61,24 @@ export function decodeSavedIndex(
     !isStrings(r.identifiers) ||
     !isStringRecord(r.files, (x) => typeof x === 'string') ||
     !isStrings(r.declared) ||
-    !isStringRecord(r.imported, isStrings) ||
-    !isStrings(r.languages)
+    !isStringRecord(r.importedBy, (x) => isStringRecord(x, isStrings)) ||
+    !isStrings(r.languages) ||
+    typeof r.shape !== 'string'
   )
     return null
+  // Files claimed with no name recorded: the map check would prove nothing.
+  if (r.identifiers.length === 0 && Object.keys(r.files as object).length > 0) return null
   for (const name of r.identifiers) if (!mapIdentifiers.has(name)) return null
   return {
     files: { ...(r.files as Record<string, string>) },
-    declared: [...r.declared],
-    imported: Object.fromEntries(
-      Object.entries(r.imported as Record<string, string[]>).map(([l, n]) => [l, [...n]])
+    importedBy: Object.fromEntries(
+      Object.entries(r.importedBy as Record<string, Record<string, string[]>>).map(([rel, by]) => [
+        rel,
+        Object.fromEntries(Object.entries(by).map(([l, n]) => [l, [...n]])),
+      ])
     ),
+    declared: [...r.declared],
     languages: [...r.languages],
+    shape: r.shape,
   }
 }

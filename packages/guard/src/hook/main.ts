@@ -9,15 +9,9 @@
 // read at all ends with exit 2 and no answer: then no moment is known.
 import { Worker } from 'node:worker_threads'
 import type { Adapter } from './adapter.ts'
-import { DEADLINE_MS, FAILED, type Answer, type Moment } from './failclosed.ts'
+import { DEADLINE_MS, safe, type Answer, type Moment } from './failclosed.ts'
 
 export type HookRun = { code: number; stdout: string; stderr: string }
-
-function safe(moment: Moment): Answer {
-  if (moment === 'before-tool') return { kind: 'refuse', reason: FAILED }
-  if (moment === 'after-tool') return { kind: 'withhold', reason: FAILED }
-  return { kind: 'block-prompt', reason: FAILED }
-}
 
 export async function runHook(opts: {
   adapterUrl: string

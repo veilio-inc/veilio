@@ -126,18 +126,20 @@ const MOMENTS: Record<string, Array<[RegExp, Moment | 'none']>> = {
 function fixtures(
   agent: string
 ): Array<{ name: string; payload: unknown; moment: Moment | 'none' }> {
-  const [version] = readdirSync(join(FIXTURES, agent))
-  const dir = join(FIXTURES, agent, version!)
-  return readdirSync(dir).flatMap((file) => {
-    const rule = MOMENTS[agent]!.find(([re]) => re.test(file))
-    if (!rule) return []
-    return [
-      { name: file, payload: JSON.parse(readFileSync(join(dir, file), 'utf8')), moment: rule[1] },
-    ]
-  })
+  // One recorded version per agent: a second one must be chosen on purpose.
+  const versions = readdirSync(join(FIXTURES, agent))
+  expect(versions, `${agent}: one fixture version`).toHaveLength(1)
+  const dir = join(FIXTURES, agent, versions[0]!)
+  // An event no rule names (session start, a permission request, the
+  // untransformed prompt) is one the adapter must refuse, not one to skip.
+  return readdirSync(dir).map((file) => ({
+    name: file,
+    payload: JSON.parse(readFileSync(join(dir, file), 'utf8')),
+    moment: MOMENTS[agent]!.find(([re]) => re.test(file))?.[1] ?? 'none',
+  }))
 }
-const payloadFor = (agent: string, moment: Moment) =>
-  fixtures(agent).find((f) => f.moment === moment)!.payload
+const payloadsFor = (agent: string, moment: Moment) =>
+  fixtures(agent).filter((f) => f.moment === moment)
 
 describe.each(AGENTS.filter((a) => !NOT_YET.includes(a)))('the %s adapter', (agent) => {
   const adapter = ADAPTERS[agent]!
@@ -165,7 +167,7 @@ describe.each(AGENTS.filter((a) => !NOT_YET.includes(a)))('the %s adapter', (age
   for (const [moment, row] of Object.entries(CONTRACT[agent]!) as [Moment, Row][]) {
     describe(`${moment}`, () => {
       it('runs every answer the moment allows: written as its contract row, or refused', () => {
-        const payload = payloadFor(agent, moment)
+        const payload = payloadsFor(agent, moment)[0]!.payload
         for (const kind of ALLOWED[moment]) {
           const expected = row[kind]
           expect(expected, `the contract has no ${kind} row for ${moment}`).not.toBeUndefined()
@@ -182,13 +184,20 @@ describe.each(AGENTS.filter((a) => !NOT_YET.includes(a)))('the %s adapter', (age
         }
       })
 
-      it('never repeats anything of the payload', () => {
-        const payload = payloadFor(agent, moment)
-        for (const kind of adapter.expresses[moment] ?? []) {
-          const out = JSON.stringify(adapter.format(SAMPLE[kind], payload))
-          expect(out).not.toContain('Zorblax')
-          expect(out).not.toContain('AKIAIOSFODNN7EXAMPLE')
-        }
+      it('never repeats anything of any recorded payload', () => {
+        const recorded = payloadsFor(agent, moment)
+        // At least one of them carries the canary, or this proves nothing.
+        expect(
+          recorded.some(({ payload }) =>
+            /Zorblax|AKIAIOSFODNN7EXAMPLE/.test(JSON.stringify(payload))
+          )
+        ).toBe(true)
+        for (const { name, payload } of recorded)
+          for (const kind of adapter.expresses[moment] ?? []) {
+            const out = JSON.stringify(adapter.format(SAMPLE[kind], payload))
+            expect(out, `${name}: ${kind}`).not.toContain('Zorblax')
+            expect(out, `${name}: ${kind}`).not.toContain('AKIAIOSFODNN7EXAMPLE')
+          }
       })
     })
   }
