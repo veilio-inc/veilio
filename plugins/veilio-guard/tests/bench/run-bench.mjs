@@ -521,7 +521,8 @@ async function runCopilot(a, prompt, repo, home, base) {
   // gzipped beside them.
   const stdout = redact(readFileSync(`${base}.out`, 'utf8'), GH_TOKEN)
   writeFileSync(`${base}.out`, stdout)
-  writeFileSync(`${base}.err`, redact(readFileSync(`${base}.err`, 'utf8'), GH_TOKEN))
+  const stderr = redact(readFileSync(`${base}.err`, 'utf8'), GH_TOKEN)
+  writeFileSync(`${base}.err`, stderr)
   const logs = join(env.COPILOT_HOME, 'logs')
   const log = existsSync(logs)
     ? readdirSync(logs)
@@ -531,7 +532,7 @@ async function runCopilot(a, prompt, repo, home, base) {
         .join('\n')
     : ''
   writeFileSync(`${base}.log.gz`, gzipSync(redact(log, GH_TOKEN)))
-  return { run, wallMs, s: copilotSession({ run, stdout, log, token: GH_TOKEN }) }
+  return { run, wallMs, s: copilotSession({ run, stdout, stderr, log, token: GH_TOKEN }) }
 }
 
 // The planted bug's test, the diff and what reached the model: the same for

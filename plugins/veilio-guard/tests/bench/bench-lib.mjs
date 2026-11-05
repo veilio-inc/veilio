@@ -85,12 +85,18 @@ const ACTIVITY = /^(?:[●✗/]|\s*[│└])/
  * made of them. `final` is the reply: after the tool activity, before the
  * footer (stdout, as the reply is in no request to the model).
  */
+// The footer's other lines, as copilot -p prints them (pilot, 2026-11-05).
+const FOOTER_OTHER = /^(?:Changes\s+[+-]\d+\s+[+-]\d+|Resume\s+copilot --resume=\S+)\s*$/
+
 export function parseCopilotFooter(stdout) {
   const lines = stdout.replace(ANSI, '').split('\n')
   let at = lines.length
   while (
     at > 0 &&
-    (!lines[at - 1].trim() || CREDITS_LINE.test(lines[at - 1]) || TOKENS_LINE.test(lines[at - 1]))
+    (!lines[at - 1].trim() ||
+      CREDITS_LINE.test(lines[at - 1]) ||
+      TOKENS_LINE.test(lines[at - 1]) ||
+      FOOTER_OTHER.test(lines[at - 1]))
   )
     at--
   const foot = lines.slice(at)
@@ -355,8 +361,11 @@ export const RAW_READ_CALL =
  * A session killed at its time limit is 'timeout': scored as a failure (no
  * turn cap exists in Copilot), not a run that stops.
  */
-export function copilotSession({ run, stdout, log, token }) {
-  const f = parseCopilotFooter(stdout)
+export function copilotSession({ run, stdout, stderr = '', log, token }) {
+  // copilot -p prints the reply on stdout and the footer on stderr (pilot,
+  // 2026-11-05); a footer on stdout is still read.
+  const out = parseCopilotFooter(stdout)
+  const f = out.credits != null ? out : { ...parseCopilotFooter(stderr), final: out.final }
   const w = copilotSent(wireRequests(log, { partial: Boolean(run.timedOut) }))
   // shortcut: Copilot's wording for a refused permission is not confirmed
   // live; check the pilot's tool results and fix this pattern if it misses.

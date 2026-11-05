@@ -782,6 +782,24 @@ test('the token is taken out of every field of a record, keys included', () => {
   assert.deepEqual(r.toolCalls, { '<GH_TOKEN>': 1 })
 })
 
+// Pilot, 2026-11-05: copilot -p prints the reply on stdout and its footer
+// (Changes, AI Credits, Tokens, Resume) on stderr.
+test('the footer is read from stderr, where copilot -p prints it; the reply from stdout', () => {
+  const log = wire({ model: 'gpt-6-luna', input: [{ role: 'user', content: 'fix' }] })
+  const s = copilotSession({
+    run: { status: 0 },
+    stdout: '● Read a.ts\n  └ 3 lines read\n\nI fixed it.\n',
+    stderr:
+      '\n\nChanges    +0 -0\nAI Credits 0.39 (33s)\nTokens     ↑ 80.7k (62.3k cached, 18.5k written) • ↓ 1.9k (1.5k reasoning)\nResume     copilot --resume=cfaaf599\n',
+    log,
+    token: 'gho_X',
+  })
+  assert.equal(s.subtype, 'success')
+  assert.equal(s.credits, 0.39)
+  assert.equal(s.outputTokens, 1900)
+  assert.match(s.final, /I fixed it\./)
+})
+
 test('a token in the log reaches no field of the session it makes', () => {
   const log = wire({
     model: 'gho_S',
