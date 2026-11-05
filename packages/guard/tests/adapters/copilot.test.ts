@@ -83,7 +83,7 @@ describe('Copilot: after a tool', () => {
             `src/ledger.ts: export class ${CANARY}\n<shellId: 0 completed with exit code 0>`
       })
       const { out } = await answer(payload)
-      expect(out).toContain('modifiedResult')
+      expect(JSON.parse(out).modifiedResult.textResultForLlm).toEqual(expect.any(String))
       expect(out).not.toContain(CANARY)
     }
   )
@@ -95,7 +95,7 @@ describe('Copilot: after a tool', () => {
     })
     expect(typeof payload.toolArgs).toBe('string')
     const { out } = await answer(payload)
-    expect(out).toContain('modifiedResult')
+    expect(JSON.parse(out).modifiedResult.textResultForLlm).toEqual(expect.any(String))
     expect(out).not.toContain(CANARY)
   })
 
@@ -153,6 +153,13 @@ describe('Copilot: before a tool', () => {
     expect((await answer(payload)).answer.kind).toBe('refuse')
   })
 
+  it('rg with a path in a list that starts with - is refused', async () => {
+    const payload = recorded('preToolUse-rg', (p) => {
+      p.toolArgs = { pattern: 'x', paths: ['src', '--pre=./run'] }
+    })
+    expect((await answer(payload)).answer.kind).toBe('refuse')
+  })
+
   it('rg with paths that are not a list of strings is refused', async () => {
     const payload = recorded('preToolUse-rg', (p) => {
       p.toolArgs = { pattern: 'KEY', paths: { a: 1 } }
@@ -168,8 +175,22 @@ describe('Copilot: before a tool', () => {
       })
     expect((await answer(one('src/ledger.ts'))).answer.kind).toBe('allow')
     expect((await answer(one(join(root, '.env')))).answer.kind).toBe('refuse')
-    // Two paths in one string could not be told apart from one: refused.
-    expect((await answer(one('src/ledger.ts .env'))).answer.kind).toBe('refuse')
+    // Not plain path characters (how Copilot would split them is not known),
+    // or read as an rg flag: refused as arguments it cannot check, whatever
+    // the paths name.
+    for (const odd of [
+      'src/ledger.ts src/other.ts',
+      'src/a.ts,src/b.ts',
+      'src/*',
+      '-uu',
+      '--pre=./x',
+    ]) {
+      const { answer: a } = await answer(one(odd))
+      expect(a.kind, odd).toBe('refuse')
+      expect((a as { reason: string }).reason, odd).toMatch(/not in a form it can check/)
+    }
+    // The form recorded live (T021): one string, with a glob beside it.
+    expect((await answer(recorded('preToolUse-rg-paths-string'))).answer.kind).toBe('allow')
   })
 
   it('a tool the adapter does not know is checked before it runs: a raw-only path refuses it', async () => {
@@ -223,7 +244,7 @@ describe('Copilot: before a tool', () => {
     }
     const { answer: a, out } = await answer(payload)
     expect(['replace-result', 'restore-on-disk']).toContain(a.kind)
-    expect(out).toContain('modifiedResult')
+    expect(JSON.parse(out).modifiedResult.textResultForLlm).toEqual(expect.any(String))
     expect(out).toContain('src/ledger.ts holds class')
     expect(out).not.toContain(CANARY)
   })

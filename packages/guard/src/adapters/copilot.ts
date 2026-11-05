@@ -116,13 +116,18 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
     case 'rg': {
       // Every path it searches is checked, not only the first (security review).
       if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd }]
-      // One path may come as a string (T021); one with whitespace could be two.
-      if (typeof a.paths === 'string')
-        return /\s/.test(a.paths)
-          ? null
-          : [{ tool: 'Grep', pattern: a.pattern, path: abs(a.paths) }]
-      if (!Array.isArray(a.paths) || !a.paths.every((x) => typeof x === 'string')) return null
-      return (a.paths as string[]).map((path) => ({
+      // One path may come as a string (T021). How Copilot would read one with
+      // a comma, a space or a glob in it is not known, so only plain path
+      // characters pass; a path starting with - could be read as an rg flag.
+      const list =
+        typeof a.paths === 'string'
+          ? /^[A-Za-z0-9._/@+~-]+$/.test(a.paths)
+            ? [a.paths]
+            : null
+          : a.paths
+      if (!Array.isArray(list) || !list.every((x) => typeof x === 'string' && !x.startsWith('-')))
+        return null
+      return (list as string[]).map((path) => ({
         tool: 'Grep',
         pattern: a.pattern,
         path: abs(path),
@@ -430,7 +435,11 @@ export async function run(payload: unknown): Promise<Answer> {
     )
   }
   recall([text])
-  const events = eventsOf(tool, args, cwd) ?? []
+  // An rg call whose paths could not be read (refused before it ran, unless
+  // the hook failed open) is still masked as a search, not as shell output.
+  const events =
+    eventsOf(tool, args, cwd) ??
+    (tool === 'rg' ? [{ tool: 'Grep', pattern: (args as Payload | null)?.pattern, path: cwd }] : [])
   const known = KNOWN.has(tool)
   let masked: string
   if (tool === 'view' && events[0]) {
