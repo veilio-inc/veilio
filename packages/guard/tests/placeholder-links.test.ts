@@ -185,6 +185,12 @@ describe('placeholder-named links (R13)', () => {
       'node --test --import ./x.mjs src/__PKG__16.ts',
       'node --test --test-reporter-destination=o src/__PKG__16.ts',
       'node --test -r ./x src/__PKG__16.ts',
+      'find src/__PKG__16.ts "-exec" rm {} ;',
+      'find src/__PKG__16.ts "-delete"',
+      "find src/__PKG__16.ts -ok'dir' rm {} ;",
+      'node --test-reporter=./x src/__PKG__16.ts',
+      'node --test-reporter-destination=o --test src/__PKG__16.ts',
+      'cat "src/__PKG__16.ts',
     ]
     for (const command of refused) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')

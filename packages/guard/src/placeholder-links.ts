@@ -60,7 +60,7 @@ const WRITES_OR_RUNS =
 /** A command's words as the shell passes them: quotes and backslashes
  *  removed, so a quoted flag is judged as the program will see it (security
  *  review). */
-export function shellWords(command: string): string[] {
+export function shellWords(command: string): string[] | null {
   const words: string[] = []
   let word = ''
   let started = false
@@ -88,13 +88,14 @@ export function shellWords(command: string): string[] {
       started = true
     }
   }
+  if (quote) return null // unbalanced: not a command to judge
   if (started) words.push(word)
   return words
 }
 
 /** A flag of an allowed command that writes a file or runs a program. */
 function unsafeWord(program: string, word: string): boolean {
-  if (program === 'find') return /^-(fprint\w*|fls)$/.test(word)
+  if (program === 'find') return /^-(fprint\w*|fls|exec|execdir|ok|okdir|delete)$/.test(word)
   if (program === 'rg')
     return /^--(pre|pre-glob|search-zip)(=|$)/.test(word) || /^-[A-Za-z]*z/.test(word)
   if (program === 'git') return /^--(output|ext-diff|textconv)(=|$)/.test(word) || word === '-c'
@@ -111,11 +112,16 @@ export function shellRefusal(command: string): string | null {
     return 'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code'
   for (const part of c.split(/&&|\|\||;|\|/)) {
     const words = shellWords(part)
+    if (words === null)
+      return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
     const program = words[0] ?? ''
     if (words.slice(1).some((w) => unsafeWord(program, w)))
       return `a command that names a file by its placeholder may only read or test it, and ${program} is given an option that writes or runs`
     // node --test takes paths only: its options load or run code.
-    if (program === 'node' && words.slice(2).some((w) => w.startsWith('-')))
+    if (
+      program === 'node' &&
+      (words[1] !== '--test' || words.slice(2).some((w) => w.startsWith('-')))
+    )
       return 'a command that names a file by its placeholder may only read or test it: node --test takes paths only'
     const cmd = words.join(' ')
     if (cmd && !READS_OR_TESTS.some((r) => r.test(cmd)))
