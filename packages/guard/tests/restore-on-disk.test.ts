@@ -617,6 +617,51 @@ describe('Copilot: writes', () => {
     expect(readFileSync(path, 'utf8')).toBe(`import { ${CANARY} } from './ledger'\n`)
   })
 
+  // T022b pilot: masking a file for an edit redacts what the secret scan takes
+  // for a credential; those tokens must not be left in the file afterwards.
+  it('an edit to a file holding a credential: untouched redactions come back as they were', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = `export class ${CANARY} {\n  settle() { return "ok" }\n}\nconst k = 'AKIAIOSFODNN7EXAMPLE'\nconst j = 'AKIAIOSFODNN7EXAMPLE' + settleTag\n`
+    writeFileSync(path, original)
+    const args = { path, old_str: 'return "ok"', new_str: 'return "done"' }
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    const masked = readFileSync(path, 'utf8')
+    expect(masked).not.toContain('AKIAIOSFODNN7EXAMPLE')
+    // The tool edits the masked file, and also a line holding a redaction.
+    writeFileSync(
+      path,
+      masked.replace('return "ok"', 'return "done"').replace(/^(const j = .*)$/m, '$1 // tagged')
+    )
+    await copilot.run({
+      ...recorded('postToolUse-apply_patch'),
+      toolName: 'edit',
+      toolArgs: args,
+      toolResult: { resultType: 'success', textResultForLlm: `Edited ${path}` },
+    })
+    expect(readFileSync(path, 'utf8')).toBe(
+      original
+        .replace('return "ok"', 'return "done"')
+        .replace('+ settleTag', '+ settleTag // tagged')
+    )
+  })
+
+  it('a redaction written into a file it did not come from is refused, and the files are put back', async () => {
+    const a = join(root, 'src', 'ledger.ts')
+    const b = join(root, 'src', 'keys.ts')
+    writeFileSync(b, "export const k = 'AKIAIOSFODNN7EXAMPLE'\n")
+    const before = readFileSync(a, 'utf8')
+    const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "ok" }\n*** End Patch\n`
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+    // The model copies the redaction token it saw elsewhere into ledger.ts.
+    writeFileSync(a, readFileSync(a, 'utf8') + "const k = '__REDACTED_CREDENTIAL_1__'\n")
+    await copilot.run({
+      ...recorded('postToolUse-apply_patch'),
+      toolArgs: patch,
+      toolResult: { resultType: 'success', textResultForLlm: 'Done' },
+    })
+    expect(readFileSync(a, 'utf8')).toBe(before)
+  })
+
   it('a turn end with nothing left over changes nothing', async () => {
     const path = join(root, 'src', 'ledger.ts')
     const original = readFileSync(path, 'utf8')

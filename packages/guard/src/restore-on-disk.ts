@@ -257,6 +257,35 @@ export type Check = (
   baseline: string
 ) => Promise<{ text: string } | { deny: string }>
 
+const TOKEN = /__REDACTED_[A-Z_]+?_\d+__|__[A-Z][A-Z0-9]*__\d+/g
+const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** What each redaction token in a file's masked text stood for in that same
+ *  file: the masked and original texts read line by line, each masked line
+ *  matched against its original with every token as a gap. A token whose
+ *  value cannot be told (lines that do not line up) is left out. */
+export function ownRedactions(original: string, masked: string): Map<string, string> {
+  const map = new Map<string, string>()
+  const o = original.split('\n')
+  const m = masked.split('\n')
+  if (o.length !== m.length) return map
+  for (let i = 0; i < m.length; i++) {
+    const line = m[i]!
+    if (line === o[i] || !/__REDACTED_/.test(line)) continue
+    const tokens = line.match(TOKEN) ?? []
+    const pattern = line.split(TOKEN).map(escape).join('([\\s\\S]+?)')
+    const hit = new RegExp(`^${pattern}$`).exec(o[i]!)
+    if (!hit) continue
+    tokens.forEach((t, k) => {
+      if (!t.startsWith('__REDACTED_')) return
+      const value = hit[k + 1]!
+      if (map.has(t) && map.get(t) !== value) map.delete(t)
+      else map.set(t, value)
+    })
+  }
+  return map
+}
+
 /** Restores the files of one tool call, all or nothing. A file the tool wrote
  *  is restored; a masked file it left alone gets its original bytes back; a
  *  file it removed stays removed. If any restore refuses, every file is put
@@ -281,7 +310,17 @@ export async function restoreOnDisk(
       if (baseline !== originalText && original !== null) writes.push([path, originalText!])
       continue
     }
-    const r = await check(path, now, baseline ?? '')
+    // Redactions the masking put into this file come back from its own
+    // original (T022b: they were left on disk). Placeholder-like text counts
+    // as already there only if the original held it: a token the masking
+    // introduced and that cannot be mapped back refuses the restore.
+    const own =
+      originalText === null
+        ? new Map<string, string>()
+        : ownRedactions(originalText, baseline ?? '')
+    let fixed = now
+    for (const [token, value] of own) fixed = fixed.split(token).join(value)
+    const r = await check(path, fixed, originalText ?? '')
     if ('deny' in r) refused.push({ path, reason: r.deny })
     else if (r.text !== now) writes.push([path, r.text])
   }

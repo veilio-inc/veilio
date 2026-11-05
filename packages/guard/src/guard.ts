@@ -1020,8 +1020,17 @@ export class Guard {
    *  this session destroyed, or a value that is never written back refuses. */
   restoreWritten(now: string, baseline: string): { text: string } | { deny: string } {
     const r = restoreArgs(now, this.restoreMap)
-    const already = new Set(baseline.match(/__[A-Z][A-Z0-9_]*?__\d+/g) ?? [])
-    const unknown = [...new Set(r.unresolved.filter((p) => /\d$/.test(p) && !already.has(p)))]
+    const already = new Set(
+      baseline.match(/__REDACTED_[A-Z_]+?_\d+__|__[A-Z][A-Z0-9_]*?__\d+/g) ?? []
+    )
+    // A redaction token not already in the file stands for a credential that
+    // is never written back (T022b: such tokens were let through).
+    const redactions = (now.match(/__REDACTED_[A-Z_]+?_\d+__/g) ?? []).filter(
+      (t) => !already.has(t)
+    )
+    const unknown = [
+      ...new Set([...r.unresolved.filter((p) => /\d$/.test(p) && !already.has(p)), ...redactions]),
+    ]
     if (unknown.length)
       return { deny: `${unknown.join(', ')} ${unknown.length > 1 ? 'are' : 'is'} not in the map` }
     if (this.destroyed.values.some((v) => r.text.includes(v) && !now.includes(v)))

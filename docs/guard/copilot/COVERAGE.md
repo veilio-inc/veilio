@@ -22,6 +22,8 @@ Each section below is one row of the vendor table checked on 2026-11-01. Under i
 - While they exist, the links are listed in a marked block of `.git/info/exclude`, so `git status` does not show them and `git add` refuses them; the block goes with the last link. Test: `packages/guard/tests/placeholder-links.test.ts` › a link is hidden from git while it exists, and the exclude block goes with it
 - **Not covered:** during a session the links are on disk beside the real files, visible to anything that lists the folder. They go when the session ends, or, after Copilot was killed, when the next session starts. A path is followed as the tool writes it: a command that moves its own working folder (`cd`, a test runner's `--root`) is refused when the file is not found where the words lead.
 
+- A file holding a credential, masked for an edit, gets that credential back in the same file afterwards; a redaction token written into any other file is refused, and the call's files are put back. Tests: `packages/guard/tests/restore-on-disk.test.ts` › an edit to a file holding a credential: untouched redactions come back as they were; `packages/guard/tests/restore-on-disk.test.ts` › a redaction written into a file it did not come from is refused, and the files are put back
+
 ## Replace what the model reads
 
 - The results of `view`, `rg`, `glob`, `bash`, `apply_patch`, `edit` and `create` are masked before the model reads them. The live run confirmed it for `view`, `rg`, `bash` and `apply_patch`. Tests: `packages/guard/tests/adapters/copilot.test.ts` › %s: the result comes back masked as modifiedResult; `packages/guard/tests/adapters/copilot.test.ts` › %s: the result comes back masked too; `packages/guard/tests/adapters/copilot.test.ts` › postToolUse-apply_patch: string arguments are read, and the result is masked
@@ -57,4 +59,5 @@ Each section below is one row of the vendor table checked on 2026-11-01. Under i
 ## Tools that skip hooks
 
 - **Not covered:** MCP tools that skip hooks. Whether Copilot runs hooks for MCP tools is not confirmed. A tool the guard does not know has its result withheld, so an MCP tool that does run hooks gets no result through unchecked.
+- **Not covered:** Copilot's built-in subagents (such as `search_code_subagent`). They run under a session the guard did not see start, so every tool call they make is refused and their result withheld: nothing reaches the model unmasked, but they do no work (live run, 2026-11-05).
 - **Out of scope:** the Copilot cloud agent (its hooks live in the repository, so anyone with commit access can remove them) and Copilot in VS Code.

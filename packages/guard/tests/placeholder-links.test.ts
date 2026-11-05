@@ -174,6 +174,17 @@ describe('placeholder-named links (R13)', () => {
       '(cat src/__PKG__16.ts)',
       'cat <(cat src/__PKG__16.ts)',
       'cat <<EOF src/__PKG__16.ts',
+      // Security review: quoting does not hide a flag, and node --test takes
+      // paths only.
+      "rg --'pre' ./run x src/__PKG__16.ts",
+      'rg "--pre=./run" x src/__PKG__16.ts',
+      'rg -nz x src/__PKG__16.ts',
+      'git diff --ext"-diff" src/__PKG__16.ts',
+      'git diff --out\\put=o src/__PKG__16.ts',
+      'find src/__PKG__16.ts "-fprint" o',
+      'node --test --import ./x.mjs src/__PKG__16.ts',
+      'node --test --test-reporter-destination=o src/__PKG__16.ts',
+      'node --test -r ./x src/__PKG__16.ts',
     ]
     for (const command of refused) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')

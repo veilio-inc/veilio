@@ -57,6 +57,50 @@ const CONTROL = /\n|\r|(^|[^&])&([^&]|$)|[(){}]|<</
 const WRITES_OR_RUNS =
   /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(sed|awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
 
+/** A command's words as the shell passes them: quotes and backslashes
+ *  removed, so a quoted flag is judged as the program will see it (security
+ *  review). */
+export function shellWords(command: string): string[] {
+  const words: string[] = []
+  let word = ''
+  let started = false
+  let quote: string | null = null
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!
+    if (quote) {
+      if (c === quote) quote = null
+      else if (c === '\\' && quote === '"' && i + 1 < command.length) word += command[++i]
+      else word += c
+      continue
+    }
+    if (c === "'" || c === '"') {
+      quote = c
+      started = true
+    } else if (c === '\\' && i + 1 < command.length) {
+      word += command[++i]
+      started = true
+    } else if (/\s/.test(c)) {
+      if (started) words.push(word)
+      word = ''
+      started = false
+    } else {
+      word += c
+      started = true
+    }
+  }
+  if (started) words.push(word)
+  return words
+}
+
+/** A flag of an allowed command that writes a file or runs a program. */
+function unsafeWord(program: string, word: string): boolean {
+  if (program === 'find') return /^-(fprint\w*|fls)$/.test(word)
+  if (program === 'rg')
+    return /^--(pre|pre-glob|search-zip)(=|$)/.test(word) || /^-[A-Za-z]*z/.test(word)
+  if (program === 'git') return /^--(output|ext-diff|textconv)(=|$)/.test(word) || word === '-c'
+  return false
+}
+
 /** Why a shell command naming a file by its placeholder may not run, or null
  *  when it only reads or tests. `2>&1` is not a write. */
 export function shellRefusal(command: string): string | null {
@@ -66,7 +110,14 @@ export function shellRefusal(command: string): string | null {
   if (WRITES_OR_RUNS.test(c) || c.split(/&&|\|\||;|\|/).some((x) => UNSAFE_FLAGS.test(x.trim())))
     return 'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code'
   for (const part of c.split(/&&|\|\||;|\|/)) {
-    const cmd = part.trim()
+    const words = shellWords(part)
+    const program = words[0] ?? ''
+    if (words.slice(1).some((w) => unsafeWord(program, w)))
+      return `a command that names a file by its placeholder may only read or test it, and ${program} is given an option that writes or runs`
+    // node --test takes paths only: its options load or run code.
+    if (program === 'node' && words.slice(2).some((w) => w.startsWith('-')))
+      return 'a command that names a file by its placeholder may only read or test it: node --test takes paths only'
+    const cmd = words.join(' ')
     if (cmd && !READS_OR_TESTS.some((r) => r.test(cmd)))
       return `a command that names a file by its placeholder may only read or test it, and ${cmd.split(/\s+/)[0]} is not one of those`
   }
