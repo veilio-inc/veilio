@@ -87,9 +87,10 @@ export function format(answer: Answer, payload: unknown): unknown {
       return { permissionDecision: 'deny', permissionDecisionReason: answer.reason }
     case 'replace-result':
     case 'restore-on-disk':
-      return { modifiedResult: answer.text, resultType: 'success' }
+      // An object: a bare string is ignored, and the raw result goes on (T021).
+      return { modifiedResult: { resultType: 'success', textResultForLlm: answer.text } }
     case 'withhold':
-      return { modifiedResult: answer.reason, resultType: 'success' }
+      return { modifiedResult: { resultType: 'success', textResultForLlm: answer.reason } }
     case 'prompt':
       return { modifiedTransformedPrompt: answer.text }
     case 'block-prompt':
@@ -115,6 +116,11 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
     case 'rg': {
       // Every path it searches is checked, not only the first (security review).
       if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd }]
+      // One path may come as a string (T021); one with whitespace could be two.
+      if (typeof a.paths === 'string')
+        return /\s/.test(a.paths)
+          ? null
+          : [{ tool: 'Grep', pattern: a.pattern, path: abs(a.paths) }]
       if (!Array.isArray(a.paths) || !a.paths.every((x) => typeof x === 'string')) return null
       return (a.paths as string[]).map((path) => ({
         tool: 'Grep',

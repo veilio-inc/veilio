@@ -56,10 +56,18 @@ const CONTRACT: Record<string, Partial<Record<Moment, Row>>> = {
     },
     'after-tool': {
       allow: {},
-      'replace-result': { modifiedResult: 'MASKED-TEXT', resultType: 'success' },
+      // An object, as the live test printed it (2026-11-02, live row 5); a
+      // bare string is ignored and the raw result goes on (T021, 2026-11-05).
+      'replace-result': {
+        modifiedResult: { resultType: 'success', textResultForLlm: 'MASKED-TEXT' },
+      },
       // The guard writes the files itself, then replaces the result (R11).
-      'restore-on-disk': { modifiedResult: 'MASKED-TEXT', resultType: 'success' },
-      withhold: { modifiedResult: 'WITHHOLD-REASON', resultType: 'success' },
+      'restore-on-disk': {
+        modifiedResult: { resultType: 'success', textResultForLlm: 'MASKED-TEXT' },
+      },
+      withhold: {
+        modifiedResult: { resultType: 'success', textResultForLlm: 'WITHHOLD-REASON' },
+      },
     },
     prompt: {
       allow: {},

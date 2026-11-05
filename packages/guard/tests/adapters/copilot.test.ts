@@ -155,9 +155,21 @@ describe('Copilot: before a tool', () => {
 
   it('rg with paths that are not a list of strings is refused', async () => {
     const payload = recorded('preToolUse-rg', (p) => {
-      p.toolArgs = { pattern: 'KEY', paths: join(root, '.env') }
+      p.toolArgs = { pattern: 'KEY', paths: { a: 1 } }
     })
     expect((await answer(payload)).answer.kind).toBe('refuse')
+  })
+
+  // T021: Copilot sends one path as a string.
+  it('rg with paths as one string: that path is checked', async () => {
+    const one = (paths: string) =>
+      recorded('preToolUse-rg', (p) => {
+        p.toolArgs = { pattern: 'close', paths, output_mode: 'content' }
+      })
+    expect((await answer(one('src/ledger.ts'))).answer.kind).toBe('allow')
+    expect((await answer(one(join(root, '.env')))).answer.kind).toBe('refuse')
+    // Two paths in one string could not be told apart from one: refused.
+    expect((await answer(one('src/ledger.ts .env'))).answer.kind).toBe('refuse')
   })
 
   it('a tool the adapter does not know is checked before it runs: a raw-only path refuses it', async () => {
