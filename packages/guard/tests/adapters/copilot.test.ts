@@ -255,6 +255,18 @@ describe('Copilot: session start and resume (code review of T018)', () => {
 })
 
 describe('Copilot: search results (code review of T018)', () => {
+  it('rg in heading mode: the lines under a raw-only file are dropped too', async () => {
+    const payload = recorded('postToolUse-rg', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `${root}/.env\n1:SUPPORT_NOTE=only-in-the-raw-only-file\n2:REGION=quay-district-nine\n\n${root}/src/ledger.ts\n1:export class ${CANARY} {\n`
+    })
+    const { out } = await answer(payload)
+    // Not credentials: only the raw-only rule removes these lines.
+    expect(out).not.toContain('only-in-the-raw-only-file')
+    expect(out).not.toContain('quay-district-nine')
+    expect(out).toContain('ledger.ts')
+  })
+
   it('rg lines from a raw-only file are dropped from the result, and the result says so', async () => {
     const payload = recorded('postToolUse-rg', (p) => {
       ;(p.toolResult as Record<string, unknown>).textResultForLlm =

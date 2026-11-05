@@ -302,6 +302,19 @@ describe('Copilot: writes', () => {
     expect(readFileSync(path, 'utf8')).toBe(original)
   })
 
+  it('a credential found while masking a file before an edit stays redacted in later events', async () => {
+    const secret = 'Tr0ub4dor&3xq'
+    const path = join(root, 'src', 'conf.ts')
+    writeFileSync(path, `export const password = "${secret}"\n`)
+    const args = { path, old_str: 'export const', new_str: 'export const' }
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    const later = await copilot.run({
+      ...recorded('postToolUse-bash'),
+      toolResult: { resultType: 'success', textResultForLlm: `logged in with ${secret}\n` },
+    })
+    expect(JSON.stringify(later)).not.toContain(secret)
+  })
+
   it('a placeholder in a written path is refused', async () => {
     const pre = {
       ...recorded('preToolUse-apply_patch'),

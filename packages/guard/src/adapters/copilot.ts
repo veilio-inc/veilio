@@ -171,6 +171,15 @@ export function candidatesIn(texts: readonly string[]): string[] {
   return [...out]
 }
 
+/** The file a line of rg or glob output names, or null when it names none. */
+export function fileOfLine(line: string): string | null {
+  const looksLikePath = (p: string) => /[/.]/.test(p) && !/\s/.test(p)
+  const m = /^(.+?):\d+(?::|$)/.exec(line) ?? /^(.+?)-\d+-/.exec(line)
+  if (m && looksLikePath(m[1]!)) return m[1]!
+  const bare = line.trim()
+  return bare !== '' && bare !== '--' && looksLikePath(bare) ? bare : null
+}
+
 /** The fail-closed answer, with a reason. */
 function no(at: Moment, reason: string): Answer {
   if (at === 'before-tool') return { kind: 'refuse', reason }
@@ -300,6 +309,13 @@ export async function run(payload: unknown): Promise<Answer> {
           reason: `Veilio refused this edit: ${err instanceof Error ? err.message : 'its files could not be prepared'}.`,
         }
       }
+      // Masking may have destroyed a credential: kept for the rest of the
+      // session, or the tool does not run (security review).
+      if (!keep())
+        return {
+          kind: 'refuse',
+          reason: 'Veilio could not save what this session must keep redacted.',
+        }
     }
     return { kind: 'allow' }
   }
@@ -367,17 +383,15 @@ export async function run(payload: unknown): Promise<Answer> {
       // is dropped here, as the guard drops it from Claude Code's (code review).
       const kept: string[] = []
       let dropped = 0
+      // Each line names its file (path:N:text, path-N-text, path:N, a bare
+      // path), or follows the last one that did (rg's heading mode): a line is
+      // dropped when its file is raw-only, never judged on its own.
+      let inRawOnly = false
       for (const line of text.split('\n')) {
-        let hit = false
-        for (const word of line.split(/[\s:'"]+/))
-          if (
-            /[/.]/.test(word) &&
-            (await g.isRawOnlyPath(isAbsolute(word) ? word : resolve(cwd, word)))
-          ) {
-            hit = true
-            break
-          }
-        if (hit) dropped++
+        const path = fileOfLine(line)
+        if (path !== null)
+          inRawOnly = await g.isRawOnlyPath(isAbsolute(path) ? path : resolve(cwd, path))
+        if (inRawOnly && line.trim() !== '' && line !== '--') dropped++
         else kept.push(line)
       }
       shown = kept.join('\n')
