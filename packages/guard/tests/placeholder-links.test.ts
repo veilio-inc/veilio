@@ -191,6 +191,11 @@ describe('placeholder-named links (R13)', () => {
       'node --test-reporter=./x src/__PKG__16.ts',
       'node --test-reporter-destination=o --test src/__PKG__16.ts',
       'cat "src/__PKG__16.ts',
+      // A glob could expand to a flag (a file named -exec in the folder).
+      'find src/__PKG__16.ts -exe? rm {} ;',
+      'find src/__PKG__16.ts ?delete',
+      'rg --pr[e] ./run x src/__PKG__16.ts',
+      'git diff --ext-dif* src/__PKG__16.ts',
     ]
     for (const command of refused) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')
@@ -201,6 +206,7 @@ describe('placeholder-named links (R13)', () => {
       'grep -n class src/__PKG__16.ts && git diff src/__PKG__16.ts',
       'head -5 src/__PKG__16.ts; ls src',
       'node --test src/__PKG__16.ts',
+      'rg -n "settle.*ok" src/__PKG__16.ts',
       'npx vitest run src/__PKG__16.ts 2>&1 | tail -20',
     ])
       expect((await pre('bash', { command })).kind, command).toBe('allow')

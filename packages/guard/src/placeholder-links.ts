@@ -93,6 +93,23 @@ export function shellWords(command: string): string[] | null {
   return words
 }
 
+/** Whether the command holds a glob character the shell would expand: one
+ *  outside quotes and not escaped. Such a word could expand to a flag (a file
+ *  named -exec in the folder; security review). */
+export function unquotedGlob(command: string): boolean {
+  let quote: string | null = null
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!
+    if (quote) {
+      if (c === quote) quote = null
+      else if (c === '\\' && quote === '"') i++
+    } else if (c === "'" || c === '"') quote = c
+    else if (c === '\\') i++
+    else if (c === '*' || c === '?' || c === '[') return true
+  }
+  return false
+}
+
 /** A flag of an allowed command that writes a file or runs a program. */
 function unsafeWord(program: string, word: string): boolean {
   if (program === 'find') return /^-(fprint\w*|fls|exec|execdir|ok|okdir|delete)$/.test(word)
@@ -115,7 +132,10 @@ export function shellRefusal(command: string): string | null {
     if (words === null)
       return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
     const program = words[0] ?? ''
-    if (words.slice(1).some((w) => unsafeWord(program, w)))
+    if (
+      words.slice(1).some((w) => unsafeWord(program, w)) ||
+      (['find', 'rg', 'git', 'node'].includes(program) && unquotedGlob(part))
+    )
       return `a command that names a file by its placeholder may only read or test it, and ${program} is given an option that writes or runs`
     // node --test takes paths only: its options load or run code.
     if (
