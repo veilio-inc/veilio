@@ -98,22 +98,27 @@ const STAMP = (() => {
 })()
 
 const PLACEHOLDER = /__[A-Z][A-Z0-9_]*__\d+/
+// The tools mapped below; any other one's result is withheld.
+const KNOWN = new Set(['view', 'rg', 'glob', 'bash', 'edit', 'create', 'apply_patch'])
 
-/** Copilot's tool call as the guard's own events: what its checks run on. */
-function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] {
+/** Copilot's tool call as the guard's own events: what its checks run on.
+ *  Null: arguments of a shape the checks cannot cover - refused. */
+function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null {
   const abs = (p: unknown) => (typeof p === 'string' ? (isAbsolute(p) ? p : resolve(cwd, p)) : p)
   const a = (args ?? {}) as Payload
   switch (tool) {
     case 'view':
       return [{ tool: 'Read', file_path: abs(a.path) }]
-    case 'rg':
-      return [
-        {
-          tool: 'Grep',
-          pattern: a.pattern,
-          path: abs(Array.isArray(a.paths) ? a.paths[0] : cwd),
-        },
-      ]
+    case 'rg': {
+      // Every path it searches is checked, not only the first (security review).
+      if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd }]
+      if (!Array.isArray(a.paths) || !a.paths.every((x) => typeof x === 'string')) return null
+      return (a.paths as string[]).map((path) => ({
+        tool: 'Grep',
+        pattern: a.pattern,
+        path: abs(path),
+      }))
+    }
     case 'glob':
       return [{ tool: 'Glob', pattern: a.pattern, path: abs(a.path ?? cwd) }]
     case 'bash':
@@ -132,7 +137,17 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] {
         content: typeof args === 'string' ? args : '',
       }))
     default:
-      return []
+      // A tool with no mapping is checked as a tool with no policy: any
+      // path-like argument naming a raw-only file refuses it (security review).
+      // Prefixed so it can never be read as one of Claude Code's own tools.
+      return [
+        {
+          tool: `copilot:${tool}`,
+          ...(args !== null && typeof args === 'object' && !Array.isArray(args)
+            ? (args as Payload)
+            : { input: args }),
+        },
+      ]
   }
 }
 
@@ -238,7 +253,13 @@ export async function run(payload: unknown): Promise<Answer> {
   }
 
   if (at === 'before-tool') {
-    for (const event of eventsOf(tool, args, cwd)) {
+    const events = eventsOf(tool, args, cwd)
+    if (events === null)
+      return {
+        kind: 'refuse',
+        reason: 'Veilio refused this: its arguments are not in a form it can check.',
+      }
+    for (const event of events) {
       const checked = await g.beforeTool(event, budget)
       if ('deny' in checked) return { kind: 'refuse', reason: checked.deny }
     }
@@ -282,7 +303,8 @@ export async function run(payload: unknown): Promise<Answer> {
     )
   }
   recall([text])
-  const events = eventsOf(tool, args, cwd)
+  const events = eventsOf(tool, args, cwd) ?? []
+  const known = KNOWN.has(tool)
   let masked: string
   if (tool === 'view' && events[0]) {
     const path = String(events[0].file_path)
@@ -301,7 +323,7 @@ export async function run(payload: unknown): Promise<Answer> {
     )
     if ('deny' in out) return { kind: 'withhold', reason: out.deny }
     masked = String((out.result as { file?: { content?: unknown } })?.file?.content ?? '')
-  } else if (events.length > 0 || tool === 'apply_patch') {
+  } else if (known) {
     const event = events[0] ?? { tool: 'Bash', command: '' }
     const out = await g.afterTool(event.tool, event, { result: text }, deadline, budget)
     if ('deny' in out) return { kind: 'withhold', reason: out.deny }

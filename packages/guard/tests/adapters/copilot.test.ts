@@ -145,6 +145,29 @@ describe('Copilot: before a tool', () => {
     }
   )
 
+  // Security review of df953e2.
+  it('rg over several paths checks every one: .env among them is refused', async () => {
+    const payload = recorded('preToolUse-rg', (p) => {
+      p.toolArgs = { pattern: 'KEY', paths: [join(root, 'src'), join(root, '.env')] }
+    })
+    expect((await answer(payload)).answer.kind).toBe('refuse')
+  })
+
+  it('rg with paths that are not a list of strings is refused', async () => {
+    const payload = recorded('preToolUse-rg', (p) => {
+      p.toolArgs = { pattern: 'KEY', paths: join(root, '.env') }
+    })
+    expect((await answer(payload)).answer.kind).toBe('refuse')
+  })
+
+  it('a tool the adapter does not know is checked before it runs: a raw-only path refuses it', async () => {
+    const payload = recorded('preToolUse-view', (p) => {
+      p.toolName = 'mystery_reader'
+      p.toolArgs = { target: join(root, '.env') }
+    })
+    expect((await answer(payload)).answer.kind).toBe('refuse')
+  })
+
   it('a read of .env is refused', async () => {
     const payload = recorded('preToolUse-view', (p) => {
       p.toolArgs = { path: join(root, '.env') }

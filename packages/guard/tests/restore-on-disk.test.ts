@@ -44,6 +44,22 @@ describe('writtenPaths: the files a tool call writes', () => {
     )
   })
 
+  it('a header with leading spaces is read; a header-like line that does not parse makes the paths unknown', () => {
+    expect(
+      writtenPaths(
+        'apply_patch',
+        '*** Begin Patch\n  *** Update File: src/a.ts\n*** End Patch\n',
+        cwd
+      )
+    ).toEqual(['/p/src/a.ts'])
+    expect(
+      writtenPaths('apply_patch', '*** Begin Patch\n***Update File: src/a.ts\n*** End Patch\n', cwd)
+    ).toBeNull()
+    expect(
+      writtenPaths('apply_patch', '*** Begin Patch\n*** Update File:\n*** End Patch\n', cwd)
+    ).toBeNull()
+  })
+
   it('edit and create: their path, made absolute', () => {
     expect(writtenPaths('edit', { path: 'src/a.ts', old_str: 'x', new_str: 'y' }, cwd)).toEqual([
       '/p/src/a.ts',

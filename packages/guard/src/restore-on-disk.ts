@@ -12,7 +12,9 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 
-const HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm
+const HEADER = /^\s*\*\*\* (?:Add File|Update File|Delete File|Move to): *(\S.*?)\s*$/
+// A line that mentions a header keyword at all: each one must parse as a header.
+const HEADER_LIKE = /^\s*\*{3}\s*(?:Add|Update|Delete)\s*File\b|^\s*\*{3}\s*Move\s*to\b/
 // Tools that read only: nothing to restore after them.
 const READ_ONLY = new Set(['view', 'rg', 'glob', 'grep'])
 
@@ -24,7 +26,17 @@ export function writtenPaths(tool: string, args: unknown, cwd: string): string[]
   if (READ_ONLY.has(tool)) return []
   if (tool === 'apply_patch') {
     if (typeof args !== 'string') return null
-    return [...new Set([...args.matchAll(HEADER)].map((m) => abs(m[1]!.trim())))]
+    // A header the patch tool may read that this does not would be a write
+    // nobody restores: any header-like line that does not parse - the paths
+    // are unknown, and the call is refused (security review).
+    const paths = new Set<string>()
+    for (const line of args.split('\n')) {
+      if (!HEADER_LIKE.test(line)) continue
+      const m = HEADER.exec(line)
+      if (!m) return null
+      paths.add(abs(m[1]!))
+    }
+    return [...paths]
   }
   if (tool === 'edit' || tool === 'create') {
     const path = (args as { path?: unknown } | null)?.path
