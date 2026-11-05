@@ -54,7 +54,15 @@ export const realDeps: GuardDeps = {
 
 const PLUGIN = 'veilio-guard'
 // The Copilot hook events the adapter handles.
-const EVENTS = ['sessionStart', 'preToolUse', 'postToolUse', 'userPromptTransformed'] as const
+const EVENTS = [
+  'sessionStart',
+  'preToolUse',
+  'postToolUse',
+  'userPromptTransformed',
+  // A turn's end: files masked for a tool that never ran are restored.
+  'agentStop',
+  'sessionEnd',
+] as const
 
 const pluginDir = (home: string) => join(home, '.veilio', 'agents', 'copilot', PLUGIN)
 
@@ -66,7 +74,8 @@ const COVERAGE = [
   '- edits are written with placeholders and restored on disk after the tool, so the history keeps placeholders.',
   'What it cannot hold:',
   '- a hook Copilot kills, or one that runs past its time limit, fails open: Copilot lets the raw result through;',
-  '- while an edit runs, the files it changes hold placeholders on disk (a watcher may see them);',
+  '- while an edit runs, the files it changes hold placeholders on disk (a watcher may see them); if the tool never runs, until the turn ends;',
+  '- a tool call that fails: its error text reaches the model unmasked (not handled yet);',
   '- a tool the guard does not know has its result withheld, never passed on.',
 ].join('\n')
 

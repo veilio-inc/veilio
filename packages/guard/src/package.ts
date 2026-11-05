@@ -8,6 +8,8 @@ import { STAMP, hash } from './hook/stamp.ts'
 
 /** The agent versions each adapter's recorded payloads came from (research R7). */
 export const VERIFIED = { copilot: '1.0.105' } as const
+/** Each agent's hook program answers within this; the install's own time limit is set well above it. */
+export { DEADLINE_MS } from './hook/failclosed.ts'
 export type GuardAgent = keyof typeof VERIFIED
 
 const EXT = import.meta.url.endsWith('.ts') ? '.ts' : '.js'

@@ -28,7 +28,7 @@ export type Answer =
 
 /** When the agent asks. `session-start` creates the session's state file
  *  (session-state.ts); nothing passes through it, so its only answer is allow. */
-export type Moment = 'session-start' | 'before-tool' | 'after-tool' | 'prompt'
+export type Moment = 'session-start' | 'before-tool' | 'after-tool' | 'prompt' | 'turn-end'
 
 /** Inside each agent's own hook limit (Copilot 30 s by default, Codex 600 s,
  *  Antigravity 30 s), with room for the process to start and answer.
@@ -44,6 +44,7 @@ export const ALLOWED: Record<Moment, ReadonlySet<Answer['kind']>> = {
   'before-tool': new Set(['allow', 'allow-with-args', 'refuse']),
   'after-tool': new Set(['allow', 'replace-result', 'restore-on-disk', 'withhold']),
   prompt: new Set(['allow', 'prompt', 'block-prompt']),
+  'turn-end': new Set(['allow']),
 }
 
 const isText = (v: unknown) => typeof v === 'string'
@@ -74,7 +75,8 @@ function wellFormed(a: Answer): boolean {
 export function safe(moment: Moment): Answer {
   // Nothing reaches the model at a session start; a start that failed leaves
   // no session file, and every later event fails closed on that.
-  if (moment === 'session-start') return { kind: 'allow' }
+  // Nothing reaches the model at a turn's end either.
+  if (moment === 'session-start' || moment === 'turn-end') return { kind: 'allow' }
   if (moment === 'before-tool') return { kind: 'refuse', reason: FAILED }
   if (moment === 'after-tool') return { kind: 'withhold', reason: FAILED }
   return { kind: 'block-prompt', reason: FAILED }

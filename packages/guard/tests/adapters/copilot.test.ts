@@ -189,6 +189,33 @@ describe('Copilot: before a tool', () => {
     expect((await answer(payload)).answer.kind).toBe('refuse')
   })
 
+  it('a patch whose header does not parse is refused, for an ordinary file too', async () => {
+    const payload = recorded('preToolUse-apply_patch', (p) => {
+      p.toolArgs = `*** Begin Patch\n*** update file: ${root}/src/ledger.ts\n+x\n*** End Patch\n`
+    })
+    expect((await answer(payload)).answer.kind).toBe('refuse')
+  })
+
+  it.each(['glob', 'edit', 'create'])('%s: the result comes back masked too', async (tool) => {
+    const payload = recorded('postToolUse-rg', (p) => {
+      p.toolName = tool
+      p.toolArgs = tool === 'glob' ? { pattern: '**/*.ts' } : { path: `${root}/src/new.ts` }
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `src/ledger.ts holds class ${CANARY}`
+    })
+    if (tool !== 'glob') {
+      // An edit's result follows its before-tool event, which keeps the stash.
+      const pre = { ...payload, toolResult: undefined }
+      delete (pre as Record<string, unknown>).toolResult
+      await copilot.run(pre)
+    }
+    const { answer: a, out } = await answer(payload)
+    expect(['replace-result', 'restore-on-disk']).toContain(a.kind)
+    expect(out).toContain('modifiedResult')
+    expect(out).toContain('src/ledger.ts holds class')
+    expect(out).not.toContain(CANARY)
+  })
+
   it('a read of .env is refused', async () => {
     const payload = recorded('preToolUse-view', (p) => {
       p.toolArgs = { path: join(root, '.env') }

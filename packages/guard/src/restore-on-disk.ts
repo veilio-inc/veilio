@@ -9,7 +9,7 @@
 // Between the write and the restore the file holds placeholders on disk for
 // one hook call; the coverage statement says so.
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 
 const HEADER = /^\s*\*\*\* (?:Add File|Update File|Delete File|Move to): *(\S.*?)\s*$/
@@ -103,15 +103,15 @@ export async function stashBefore(
   return stash
 }
 
-/** The stash kept before the tool, once: it is removed as it is read. */
-export async function takeStash(where: Where): Promise<Stash | null> {
+/** The stash kept before the tool. It stays until dropped, so a restore cut
+ *  short (a throw, the deadline) can be finished at the turn's end. */
+export async function readStash(where: Where): Promise<Stash | null> {
   let text: string
   try {
     text = await readFile(stashFile(where), 'utf8')
   } catch {
     return null
   }
-  await rm(stashFile(where), { force: true })
   try {
     const entries = JSON.parse(text) as unknown
     const ok = (v: unknown) => typeof v === 'string' || v === null
@@ -132,6 +132,18 @@ export async function takeStash(where: Where): Promise<Stash | null> {
   } catch {
     return null
   }
+}
+
+/** Removes a stash once its files are restored. */
+export async function dropStash(where: Where): Promise<void> {
+  await rm(stashFile(where), { force: true })
+}
+
+/** The keys of the stashes kept in `dir`: tools whose files were masked and
+ *  not restored yet. */
+export async function stashKeys(dir: string): Promise<string[]> {
+  const names = await readdir(dir).catch(() => [] as string[])
+  return names.filter((n) => n.endsWith('.json') && !n.startsWith('.')).map((n) => n.slice(0, -5))
 }
 
 /** The strict restore of a written file's text: the restored text, or why

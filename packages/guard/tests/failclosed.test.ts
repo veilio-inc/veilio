@@ -18,6 +18,7 @@ const SAFE: Record<Moment, Answer['kind']> = {
   'before-tool': 'refuse',
   'after-tool': 'withhold',
   prompt: 'block-prompt',
+  'turn-end': 'allow',
 }
 
 describe('failClosed', () => {
@@ -36,7 +37,8 @@ describe('failClosed', () => {
     expect(a.kind).toBe(kind)
     expect(JSON.stringify(a)).not.toContain(KEY)
     // A session start's answer is allow: nothing passes through it to explain.
-    if (moment !== 'session-start') expect(JSON.stringify(a)).toContain(FAILED)
+    if (moment !== 'session-start' && moment !== 'turn-end')
+      expect(JSON.stringify(a)).toContain(FAILED)
   })
 
   it.each(Object.entries(SAFE))(

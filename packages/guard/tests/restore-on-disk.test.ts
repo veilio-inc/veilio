@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  chmodSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -13,7 +14,14 @@ import {
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { restoreOnDisk, stashBefore, takeStash, writtenPaths } from '../src/restore-on-disk.ts'
+import {
+  dropStash,
+  readStash,
+  restoreOnDisk,
+  stashBefore,
+  stashKeys,
+  writtenPaths,
+} from '../src/restore-on-disk.ts'
 import type { Adapter } from '../src/hook/adapter.ts'
 
 // Spec 069 T017 (research R11): Copilot writes rewritten arguments back into
@@ -148,7 +156,7 @@ describe('restoreOnDisk', () => {
     expect(r.restored).toEqual([])
   })
 
-  it('the stash outlives the event: written 0600, read once, then gone', async () => {
+  it('the stash outlives the event: written 0600, read until dropped, then gone', async () => {
     const a = join(dir, 'a.ts')
     writeFileSync(a, 'before\n')
     const stashDir = join(dir, '.veilio', 'sessions', 'copilot-s1')
@@ -156,9 +164,13 @@ describe('restoreOnDisk', () => {
     const files = (): string[] => (existsSync(stashDir) ? readdirSync(stashDir) : [])
     expect(files()).toHaveLength(1)
     expect(statSync(join(stashDir, files()[0]!)).mode & 0o777).toBe(0o600)
-    const taken = await takeStash({ dir: stashDir, key: 'k1' })
+    const taken = await readStash({ dir: stashDir, key: 'k1' })
     expect(taken!.get(a)!.baseline).toBe('before\n')
-    expect(await takeStash({ dir: stashDir, key: 'k1' })).toBeNull()
+    expect(await readStash({ dir: stashDir, key: 'k1' })).not.toBeNull()
+    expect(await stashKeys(stashDir)).toEqual(['k1'])
+    await dropStash({ dir: stashDir, key: 'k1' })
+    expect(await readStash({ dir: stashDir, key: 'k1' })).toBeNull()
+    expect(await stashKeys(stashDir)).toEqual([])
   })
 })
 
@@ -299,6 +311,90 @@ describe('Copilot: writes', () => {
       toolArgs: args,
       toolResult: { resultType: 'failure', textResultForLlm: 'old_str not found' },
     })
+    expect(readFileSync(path, 'utf8')).toBe(original)
+  })
+
+  // Code review of T020: a tool that never runs (refused by Copilot, declined
+  // by the user, cut off at the deadline) has no postToolUse, so the files
+  // masked for it are restored when the turn ends.
+  it.each(['agentStop', 'sessionEnd'])(
+    'an edit that never ran: its masked file is restored at %s',
+    async (end) => {
+      const path = join(root, 'src', 'ledger.ts')
+      const original = readFileSync(path, 'utf8')
+      const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
+      await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+      expect(readFileSync(path, 'utf8')).not.toContain(CANARY)
+      const answer = await copilot.run(recorded(end))
+      expect(answer.kind).toBe('allow')
+      expect(readFileSync(path, 'utf8')).toBe(original)
+      expect(readdirSync(join(root, '.veilio', 'sessions')).join()).not.toMatch(/stash/)
+    }
+  )
+
+  it('a restore cut short is finished when the turn ends', async () => {
+    const a = join(root, 'src', 'ledger.ts')
+    const b = join(root, 'src', 'use.ts')
+    const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Add File: ${b}\n+import { __CLS__1 } from './ledger'\n*** End Patch\n`
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+    // The tool wrote both files with placeholders; the after-tool event never came.
+    writeFileSync(a, readFileSync(a, 'utf8').replace('"ok"', '"done"'))
+    writeFileSync(b, "import { __CLS__1 } from './ledger'\n")
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(a, 'utf8')).toBe(
+      `export class ${CANARY} {\n  settle() { return "done" }\n}\n`
+    )
+    expect(readFileSync(b, 'utf8')).toBe(`import { ${CANARY} } from './ledger'\n`)
+  })
+
+  it('an edit refused after its file was masked (the session could not be saved): the file goes back at once', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(path, 'utf8')
+    const sessions = join(root, '.veilio', 'sessions')
+    // The stash can be written, the session file cannot.
+    mkdirSync(join(sessions, 'copilot-s1.stash'), { recursive: true })
+    chmodSync(sessions, 0o555)
+    try {
+      const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
+      const a = await copilot.run({
+        ...recorded('preToolUse-apply_patch'),
+        toolName: 'edit',
+        toolArgs: args,
+      })
+      expect(a.kind).toBe('refuse')
+      expect(readFileSync(path, 'utf8')).toBe(original)
+      expect(readdirSync(join(sessions, 'copilot-s1.stash'))).toEqual([])
+    } finally {
+      chmodSync(sessions, 0o755)
+    }
+  })
+
+  it('an after-tool restore that fails partway keeps its stash, and the turn end finishes it', async () => {
+    const a = join(root, 'src', 'ledger.ts')
+    const b = join(root, 'src', 'use.ts')
+    const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Add File: ${b}\n+import { __CLS__1 } from './ledger'\n*** End Patch\n`
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+    writeFileSync(a, readFileSync(a, 'utf8').replace('"ok"', '"done"'))
+    writeFileSync(b, "import { __CLS__1 } from './ledger'\n")
+    chmodSync(b, 0o444) // its restore cannot be written
+    const post = {
+      ...recorded('postToolUse-apply_patch'),
+      toolArgs: patch,
+      toolResult: { resultType: 'success', textResultForLlm: 'Done' },
+    }
+    await expect(copilot.run(post)).rejects.toThrow()
+    chmodSync(b, 0o644)
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(b, 'utf8')).toBe(`import { ${CANARY} } from './ledger'\n`)
+    expect(readFileSync(a, 'utf8')).toBe(
+      `export class ${CANARY} {\n  settle() { return "done" }\n}\n`
+    )
+  })
+
+  it('a turn end with nothing left over changes nothing', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(path, 'utf8')
+    expect((await copilot.run(recorded('agentStop'))).kind).toBe('allow')
     expect(readFileSync(path, 'utf8')).toBe(original)
   })
 

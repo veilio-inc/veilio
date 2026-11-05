@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DEADLINE_MS } from '@veilio-inc/guard'
 import { parseArgs } from '../src/args.js'
 import { runGuardInstall, runGuardUninstall, type GuardDeps } from '../src/guard-install.js'
 import type { Io } from '../src/commands.js'
@@ -104,8 +105,10 @@ describe('veilio guard install --agent copilot', () => {
     const hooks = JSON.parse(readFileSync(join(pluginDir(), 'hooks.json'), 'utf8'))
     expect(hooks.version).toBe(1)
     expect(Object.keys(hooks.hooks).sort()).toEqual([
+      'agentStop',
       'postToolUse',
       'preToolUse',
+      'sessionEnd',
       'sessionStart',
       'userPromptTransformed',
     ])
@@ -127,6 +130,7 @@ describe('veilio guard install --agent copilot', () => {
     expect(all()).toMatch(/12 files indexed/)
     expect(all()).toMatch(/fails open|let the raw result through/i)
     expect(all()).toMatch(/placeholders on disk/i)
+    expect(all()).toMatch(/fails: its error text reaches the model unmasked/)
   })
 
   it('a newer Copilot than the verified one is refused, and nothing is written', async () => {
@@ -242,6 +246,15 @@ describe('veilio guard install --agent copilot', () => {
     )
     expect(all()).toMatch(/copilot/)
     expect(calls).toEqual([])
+  })
+})
+
+describe('the time limit the install gives each hook', () => {
+  it('is well above the deadline the guard answers within, so only a hung hook reaches it', async () => {
+    await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
+    const hooks = JSON.parse(readFileSync(join(pluginDir(), 'hooks.json'), 'utf8'))
+    for (const entries of Object.values(hooks.hooks) as { timeoutSec: number }[][])
+      expect(entries[0]!.timeoutSec * 1000).toBeGreaterThanOrEqual(DEADLINE_MS.copilot * 5)
   })
 })
 

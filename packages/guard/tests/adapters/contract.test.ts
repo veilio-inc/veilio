@@ -47,6 +47,7 @@ type Check = (out: unknown) => void
 const CONTRACT: Record<string, Partial<Record<Moment, Row>>> = {
   copilot: {
     'session-start': { allow: {} },
+    'turn-end': { allow: {} },
     'before-tool': {
       allow: {},
       // modifiedArgs is written back into the history (live/copilot.md row 6, R11).
@@ -114,6 +115,7 @@ const MOMENTS: Record<string, Array<[RegExp, Moment | 'none']>> = {
     [/^preToolUse-/, 'before-tool'],
     [/^postToolUse-/, 'after-tool'],
     [/^userPromptTransformed/, 'prompt'],
+    [/^(agentStop|sessionEnd)/, 'turn-end'],
   ],
   codex: [
     [/^PreToolUse-/, 'before-tool'],
@@ -188,12 +190,15 @@ describe.each(AGENTS.filter((a) => !NOT_YET.includes(a)))('the %s adapter', (age
 
       it('never repeats anything of any recorded payload', () => {
         const recorded = payloadsFor(agent, moment)
-        // At least one of them carries the canary, or this proves nothing.
-        expect(
-          recorded.some(({ payload }) =>
-            /Zorblax|AKIAIOSFODNN7EXAMPLE/.test(JSON.stringify(payload))
-          )
-        ).toBe(true)
+        // At least one of them carries the canary, or this proves nothing -
+        // unless the moment only allows, whose answer carries nothing at all.
+        const onlyAllow = (adapter.expresses[moment] ?? []).every((k) => k === 'allow')
+        if (!onlyAllow)
+          expect(
+            recorded.some(({ payload }) =>
+              /Zorblax|AKIAIOSFODNN7EXAMPLE/.test(JSON.stringify(payload))
+            )
+          ).toBe(true)
         for (const { name, payload } of recorded)
           for (const kind of adapter.expresses[moment] ?? []) {
             const out = JSON.stringify(adapter.format(SAMPLE[kind], payload))

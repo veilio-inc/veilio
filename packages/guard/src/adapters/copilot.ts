@@ -9,13 +9,22 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
+import { readdir, rmdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
 import type { Answer, Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
 import { STAMP, hash } from '../hook/stamp.ts'
-import { restoreOnDisk, stashBefore, takeStash, writtenPaths } from '../restore-on-disk.ts'
+import {
+  dropStash,
+  readStash,
+  restoreOnDisk,
+  stashBefore,
+  stashKeys,
+  writtenPaths,
+  type Check,
+} from '../restore-on-disk.ts'
 import { hasDestroyed, loadSession, startSession, updateSession } from '../session-state.ts'
 
 export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
@@ -24,6 +33,9 @@ export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
   'before-tool': ['allow', 'refuse'],
   'after-tool': ['allow', 'replace-result', 'restore-on-disk', 'withhold'],
   prompt: ['allow', 'prompt', 'block-prompt'],
+  // agentStop and sessionEnd: no tool is running, so files masked for a tool
+  // that never ran are restored here (code review of T020).
+  'turn-end': ['allow'],
 }
 
 type Payload = Record<string, unknown>
@@ -46,6 +58,7 @@ export function moment(payload: unknown): Moment {
   if (typeof p.toolName === 'string' && 'toolArgs' in p)
     return 'toolResult' in p ? 'after-tool' : 'before-tool'
   if (typeof p.transformedPrompt === 'string') return 'prompt'
+  if (!('toolName' in p) && ('stopReason' in p || 'reason' in p)) return 'turn-end'
   // An interactive start has no initial prompt: `source` alone marks it.
   if ('source' in p && !('reason' in p) && !('stopReason' in p)) return 'session-start'
   throw new Error('a Copilot event this adapter does not handle')
@@ -179,6 +192,44 @@ export async function run(payload: unknown): Promise<Answer> {
   })
   await g.load(cwd, homedir())
 
+  const sessions = join(g.root, '.veilio', 'sessions')
+  const stashDir = join(sessions, `copilot-${session}.stash`)
+  // The check a written file passes before its real names go back (R11): the
+  // strict restore, and never a credential this session destroyed.
+  const restoreCheck =
+    (state: Parameters<typeof hasDestroyed>[0]): Check =>
+    async (_path, now, baseline) => {
+      const restoredText = g.restoreWritten(now, baseline)
+      if ('deny' in restoredText) return restoredText
+      const back = candidatesIn([restoredText.text]).filter(
+        (w) => !now.includes(w) && hasDestroyed(state, w)
+      )
+      if (back.length)
+        return {
+          deny: 'a placeholder in it stands for a credential Veilio removed, which is never written back',
+        }
+      return restoredText
+    }
+  // Without a readable session, nothing written is trusted: each file goes
+  // back to its bytes from before the tool.
+  const putBack: Check = async () => ({ deny: 'Veilio could not check it' })
+  const sweep = async (dir: string, check: Check) => {
+    for (const key of await stashKeys(dir)) {
+      const where = { dir, key }
+      const before = await readStash(where)
+      if (!before) continue
+      await restoreOnDisk(before, check)
+      await dropStash(where)
+    }
+    await rmdir(dir).catch(() => undefined) // only when empty
+  }
+
+  if (at === 'turn-end') {
+    const loaded = g.state === 'stopped' ? null : loadSession(g.root, 'copilot', session)
+    await sweep(stashDir, loaded?.ok ? restoreCheck(loaded.state) : putBack)
+    return { kind: 'allow' }
+  }
+
   if (at === 'session-start') {
     // Only a new session starts a fresh state file; a resumed one whose file is
     // gone fails closed (what it destroyed is not known).
@@ -186,6 +237,21 @@ export async function run(payload: unknown): Promise<Answer> {
     startSession(g.root, 'copilot', session, Date.now(), {
       resumed: p.source !== 'new' && p.source !== 'startup',
     })
+    // A session that ended without a turn end (Copilot killed) left its
+    // masked files: this session's own now, any other's once a day old.
+    // shortcut: a day is the line for "no longer running"; a session idle at a
+    // permission prompt longer than that gets its files put back under it.
+    const own = loadSession(g.root, 'copilot', session)
+    await sweep(stashDir, own.ok ? restoreCheck(own.state) : putBack)
+    const old = Date.now() - 24 * 3600 * 1000
+    for (const name of await readdir(sessions).catch(() => [] as string[])) {
+      const dir = join(sessions, name)
+      if (!name.endsWith('.stash') || dir === stashDir) continue
+      const mtime = await stat(dir)
+        .then((st) => st.mtimeMs)
+        .catch(() => Date.now())
+      if (mtime < old) await sweep(dir, putBack)
+    }
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -220,7 +286,7 @@ export async function run(payload: unknown): Promise<Answer> {
   const tool = typeof p.toolName === 'string' ? p.toolName : ''
   const args = p.toolArgs
   const stash = {
-    dir: join(g.root, '.veilio', 'sessions', `copilot-${session}.stash`),
+    dir: stashDir,
     key: createHash('sha256')
       .update(`${tool}\0${JSON.stringify(args ?? null)}`)
       .digest('hex')
@@ -280,8 +346,9 @@ export async function run(payload: unknown): Promise<Answer> {
             'Veilio refused this: a path it writes holds a placeholder, which would become a file under that name. Use the path as it is shown in the project.',
         }
       // The edit's text matches the file as the model saw it: masked (R11).
+      let stashed: Awaited<ReturnType<typeof stashBefore>>
       try {
-        await stashBefore(writes, stash, (path, text) =>
+        stashed = await stashBefore(writes, stash, (path, text) =>
           g.maskForEdit(path, text, deadline, budget)
         )
       } catch (err) {
@@ -292,11 +359,15 @@ export async function run(payload: unknown): Promise<Answer> {
       }
       // Masking may have destroyed a credential: kept for the rest of the
       // session, or the tool does not run (security review).
-      if (!keep())
+      if (!keep()) {
+        // Refused, so the tool will not run: its files go back now.
+        await restoreOnDisk(stashed, putBack)
+        await dropStash(stash)
         return {
           kind: 'refuse',
           reason: 'Veilio could not save what this session must keep redacted.',
         }
+      }
     }
     return { kind: 'allow' }
   }
@@ -309,27 +380,16 @@ export async function run(payload: unknown): Promise<Answer> {
   let notes: string[] = []
   let restored = false
   if (writes && writes.length > 0) {
-    const before = await takeStash(stash)
+    const before = await readStash(stash)
     if (!before)
       return no(
         at,
         'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'
       )
     recall([text])
-    const r = await restoreOnDisk(before, async (_path, now, baseline) => {
-      const restoredText = g.restoreWritten(now, baseline)
-      if ('deny' in restoredText) return restoredText
-      // A credential this session destroyed in an earlier event, which the
-      // restore would put into the file.
-      const back = candidatesIn([restoredText.text]).filter(
-        (w) => !now.includes(w) && hasDestroyed(loaded.state, w)
-      )
-      if (back.length)
-        return {
-          deny: 'a placeholder in it stands for a credential Veilio removed, which is never written back',
-        }
-      return restoredText
-    })
+    const r = await restoreOnDisk(before, restoreCheck(loaded.state))
+    // Only once every file is done: a restore cut short is finished at the turn's end.
+    await dropStash(stash)
     restored = true
     notes = r.putBack.map(
       (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`

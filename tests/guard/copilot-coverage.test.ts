@@ -41,9 +41,24 @@ describe('docs/guard/copilot/COVERAGE.md', () => {
     expect([...coverage.matchAll(/^## (.+)$/gm)].map((m) => m[1])).toEqual(rows)
   })
 
+  it('every claim cites a test, or says it is a gap or still to be checked live', () => {
+    const bullets = coverage.split('\n').filter((l) => l.startsWith('- '))
+    expect(bullets.length).toBeGreaterThan(15)
+    for (const b of bullets)
+      expect(
+        b.includes(' › ') ||
+          /^- \*\*(Not covered( yet)?|Not used|Not offered|Out of scope|Live check pending):\*\*/.test(
+            b
+          ),
+        b
+      ).toBe(true)
+  })
+
   it('states what the guard does not cover', () => {
     expect(coverage).toMatch(/lets the raw result through/)
     expect(coverage).toMatch(/hold placeholders on disk/)
     expect(coverage).toMatch(/postToolUseFailure/)
+    expect(coverage).toMatch(/until the turn ends/)
+    expect(coverage).toMatch(/cannot read/)
   })
 })

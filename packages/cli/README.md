@@ -27,12 +27,12 @@ signed-in `scrub` offline, `veilio logout` first.
 
 ## Commands
 
-| Command              | Purpose                                                                                                                                                                                                 |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scrub [files...]`   | Mask identifiers, redact credentials. Reads stdin when given no file.                                                                                                                                   |
+| Command              | Purpose                                                                                                                                                                                                                                           |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scrub [files...]`   | Mask identifiers, redact credentials. Reads stdin when given no file.                                                                                                                                                                             |
 | `restore [files...]` | Swap placeholders back, strip AI-generated noise. Signed in, also a teammate's placeholders — see below. Names anything it could not restore, a redacted value included; `--strict` writes nothing if a placeholder or a redaction would be left. |
-| `scan [files...]`    | Detect credentials only. Never rewrites. Exits 1 on a credential; with `--strict`, on any finding.                                                                                                      |
-| `map`                | Show the symbol map (`--clear` to wipe it).                                                                                                                                                             |
+| `scan [files...]`    | Detect credentials only. Never rewrites. Exits 1 on a credential; with `--strict`, on any finding.                                                                                                                                                |
+| `map`                | Show the symbol map (`--clear` to wipe it).                                                                                                                                                                                                       |
 
 ## Cloud sync (Individual plan and above)
 
@@ -389,11 +389,11 @@ so write files from PowerShell 7 (`pwsh`).
 
 ## Exit codes
 
-| Code | Meaning                                                                                                            |
-| ---- | ------------------------------------------------------------------------------------------------------------------ |
-| 0    | Clean                                                                                                              |
+| Code | Meaning                                                                                                                         |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Clean                                                                                                                           |
 | 1    | Findings that should stop the pipeline: a credential (`scan`), or a placeholder or redaction `restore --strict` would have left |
-| 2    | Usage or IO error                                                                                                  |
+| 2    | Usage or IO error                                                                                                               |
 
 As a pre-commit hook:
 
