@@ -1,0 +1,232 @@
+// `veilio guard install|uninstall --agent <name>` (spec 069 T019).
+//
+// Copilot: the guard is a plugin installed from a local folder (the founder's
+// choice, 2026-11-05) - `copilot plugin install <folder>` and, to remove it,
+// `copilot plugin uninstall veilio-guard`. Its hooks run the guard's hook
+// program with Node directly, no shell. Before anything is written, the agent
+// version is checked against the one the adapter was verified on (research
+// R7) and the project is indexed, so the hooks start with the whole project
+// known (R2).
+import { execFile } from 'node:child_process'
+import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { VERIFIED, buildProjectIndex, hookProgram } from '@veilio-inc/guard'
+import type { Io } from './commands.js'
+
+export interface GuardDeps {
+  /** Runs a command, no shell. Throws when it cannot be started. */
+  run: (
+    cmd: string,
+    args: readonly string[]
+  ) => Promise<{ code: number; stdout: string; stderr: string }>
+  buildIndex: typeof buildProjectIndex
+  hookProgram: () => string
+  /** How the hooks start Node: an executable and the arguments before the program. */
+  node: { exec: string; args: string[] }
+}
+
+// Node by name, looked up when each hook runs, not this process's own path: a
+// versioned path (Homebrew's Cellar/node/<version>) is deleted by an upgrade,
+// and a hook that cannot start lets Copilot pass the raw result (live row 7).
+const nodeByName = (): GuardDeps['node'] =>
+  process.platform === 'win32'
+    ? { exec: process.execPath, args: [] }
+    : { exec: '/usr/bin/env', args: ['node'] }
+
+export const realDeps: GuardDeps = {
+  run: (cmd, args) =>
+    new Promise((resolve, reject) =>
+      execFile(cmd, [...args], { maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
+        const code = (err as { code?: unknown } | null)?.code
+        if (err && typeof code === 'string') return reject(err) // not started (ENOENT)
+        resolve({ code: typeof code === 'number' ? code : 0, stdout, stderr })
+      })
+    ),
+  buildIndex: buildProjectIndex,
+  hookProgram,
+  node: nodeByName(),
+}
+
+const PLUGIN = 'veilio-guard'
+// The Copilot hook events the adapter handles.
+const EVENTS = ['sessionStart', 'preToolUse', 'postToolUse', 'userPromptTransformed'] as const
+
+const pluginDir = (home: string) => join(home, '.veilio', 'agents', 'copilot', PLUGIN)
+
+/** What the guard holds on Copilot, and what it cannot (live/copilot.md, research R11). */
+const COVERAGE = [
+  'What the guard does on Copilot:',
+  '- results of view, rg, glob, bash and edits are masked before the model sees them; files Veilio keeps from the model are refused or left out;',
+  '- the prompt is masked; a credential removed once stays removed for the session;',
+  '- edits are written with placeholders and restored on disk after the tool, so the history keeps placeholders.',
+  'What it cannot hold:',
+  '- a hook Copilot kills, or one that runs past its time limit, fails open: Copilot lets the raw result through;',
+  '- while an edit runs, the files it changes hold placeholders on disk (a watcher may see them);',
+  '- a tool the guard does not know has its result withheld, never passed on.',
+].join('\n')
+
+function parseVersion(text: string): [number, number, number] | null {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(text)
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
+}
+
+/** Newer major or minor than verified: not verified (R7). */
+function newerThanVerified(seen: [number, number, number], verified: string): boolean {
+  const v = parseVersion(verified)!
+  return seen[0] > v[0] || (seen[0] === v[0] && seen[1] > v[1])
+}
+
+export async function runGuardInstall(
+  opts: { agent: string | null; acceptUnverified: boolean },
+  io: Io,
+  deps: GuardDeps = realDeps
+): Promise<number> {
+  if (opts.agent !== 'copilot') {
+    io.stderr(`veilio guard: --agent must be one of: ${Object.keys(VERIFIED).join(', ')}.\n`)
+    return 2
+  }
+  const home = io.home ?? homedir()
+
+  let version: { code: number; stdout: string; stderr: string }
+  try {
+    version = await deps.run('copilot', ['--version'])
+  } catch {
+    io.stderr(
+      'veilio guard: could not run copilot (not found on PATH). Install the GitHub Copilot CLI first.\n'
+    )
+    return 1
+  }
+  const seen = parseVersion(version.stdout)
+  if (version.code !== 0 || !seen) {
+    io.stderr(
+      `veilio guard: could not read the Copilot version (${version.stderr.trim() || 'no version printed'}).\n`
+    )
+    return 1
+  }
+  const unverified = newerThanVerified(seen, VERIFIED.copilot)
+  if (unverified && !opts.acceptUnverified) {
+    io.stderr(
+      `veilio guard: Copilot ${seen.join('.')} is newer than ${VERIFIED.copilot}, the version this guard was verified on. ` +
+        'Its hooks may have changed. Run again with --accept-unverified to install anyway.\n'
+    )
+    return 1
+  }
+
+  const index = await deps.buildIndex(io.cwd, home)
+  if (index.stopped !== null) {
+    io.stderr(
+      `veilio guard: the guard cannot run in this project: ${index.stopped}. Nothing was installed.\n`
+    )
+    return 1
+  }
+
+  const program = deps.hookProgram()
+  // npx runs the CLI from a cache it may clear: the hooks would point at nothing.
+  if (/[\\/]_npx[\\/]/.test(program)) {
+    io.stderr(
+      'veilio guard: this CLI runs from the npx cache, which npm may clear - the hooks would stop working. ' +
+        'Install it first (npm install -g @veilio-inc/cli), then run veilio guard install.\n'
+    )
+    return 1
+  }
+  const dir = pluginDir(home)
+  const entry = {
+    type: 'command',
+    exec: deps.node.exec,
+    args: [...deps.node.args, program, 'copilot'],
+    timeoutSec: 30,
+  }
+  await mkdir(dir, { recursive: true })
+  await writeFile(
+    join(dir, 'plugin.json'),
+    JSON.stringify(
+      {
+        name: PLUGIN,
+        description:
+          'Veilio guard: masks project names and credentials in what Copilot sends to the model.',
+        hooks: 'hooks.json',
+      },
+      null,
+      2
+    ) + '\n'
+  )
+  await writeFile(
+    join(dir, 'hooks.json'),
+    JSON.stringify(
+      { version: 1, hooks: Object.fromEntries(EVENTS.map((e) => [e, [entry]])) },
+      null,
+      2
+    ) + '\n'
+  )
+
+  let installed: { code: number; stdout: string; stderr: string }
+  try {
+    installed = await deps.run('copilot', ['plugin', 'install', dir])
+  } catch (err) {
+    installed = { code: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) }
+  }
+  if (installed.code !== 0) {
+    await rm(dir, { recursive: true, force: true })
+    io.stderr(
+      `veilio guard: copilot plugin install failed: ${installed.stderr.trim() || `exit ${installed.code}`}. Nothing was left installed.\n`
+    )
+    return 1
+  }
+
+  io.stdout(
+    `Installed the Veilio guard for Copilot ${seen.join('.')} (plugin ${PLUGIN}). ` +
+      `${index.files} ${index.files === 1 ? 'file' : 'files'} indexed in ${index.root}.\n` +
+      (unverified
+        ? `Copilot ${seen.join('.')} is not verified (verified: ${VERIFIED.copilot}): what follows may not hold until it is.\n`
+        : '') +
+      `${COVERAGE}\n`
+  )
+  return 0
+}
+
+export async function runGuardUninstall(
+  opts: { agent: string | null },
+  io: Io,
+  deps: GuardDeps = realDeps
+): Promise<number> {
+  if (opts.agent !== 'copilot') {
+    io.stderr(`veilio guard: --agent must be one of: ${Object.keys(VERIFIED).join(', ')}.\n`)
+    return 2
+  }
+  const dir = pluginDir(io.home ?? homedir())
+  if (!existsSync(join(dir, 'plugin.json'))) {
+    io.stdout('The Veilio guard is not installed for Copilot. Nothing to remove.\n')
+    return 0
+  }
+  // Only a folder this command wrote is removed.
+  const manifest = JSON.parse(await readFile(join(dir, 'plugin.json'), 'utf8')) as {
+    name?: unknown
+  }
+  if (manifest.name !== PLUGIN) {
+    io.stderr(`veilio guard: ${dir} was not written by veilio guard install; left as it is.\n`)
+    return 1
+  }
+  let removed: { code: number; stdout: string; stderr: string }
+  try {
+    removed = await deps.run('copilot', ['plugin', 'uninstall', PLUGIN])
+  } catch {
+    io.stderr('veilio guard: could not run copilot to uninstall the plugin; nothing was removed.\n')
+    return 1
+  }
+  if (removed.code !== 0) {
+    io.stderr(
+      `veilio guard: copilot plugin uninstall failed: ${removed.stderr.trim() || `exit ${removed.code}`}.\n`
+    )
+    return 1
+  }
+  await rm(dir, { recursive: true, force: true })
+  // The parents this command made, only when nothing else is in them.
+  for (const parent of [join(dir, '..'), join(dir, '..', '..')])
+    await rmdir(parent).catch(() => undefined)
+  io.stdout(
+    "Removed the Veilio guard from Copilot. The project's map is kept: the CLI and the MCP server use it too.\n"
+  )
+  return 0
+}

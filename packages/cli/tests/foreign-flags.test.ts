@@ -32,6 +32,7 @@ const VALUES: Record<string, string> = {
   '--map': 'some/map.json',
   '--days': '3',
   '--instance': 'https://veilio.example.com',
+  '--agent': 'copilot',
 }
 
 function withValue(spelling: string, long: string): string[] {

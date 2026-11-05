@@ -319,6 +319,11 @@ a plan feature the web app couldn't.
                         shared allocation, for a map you intend to publish.
                         maps push: publish as the team's shared map
                         For: scrub, maps push
+    --agent <name>      The coding agent to guard
+                        For: guard install, guard uninstall
+    --accept-unverified Install even when the agent is newer than the version
+                        the guard was verified on
+                        For: guard install
     --days <n>          Keep the key for n days (1 to 30; 7 by default)
                         For: team unlock, vault unlock
     --allow-drop        Allow dropping entries the Cloud map has and the local

@@ -125,6 +125,21 @@ export async function run(args: ParsedArgs, io: Io): Promise<number> {
             return EXIT_ERROR
         }
       }
+      case 'guard': {
+        const { runGuardInstall, runGuardUninstall } = await import('./guard-install.js')
+        switch (args.guardAction) {
+          case 'install':
+            return await runGuardInstall(
+              { agent: args.agent, acceptUnverified: args.acceptUnverified },
+              io
+            )
+          case 'uninstall':
+            return await runGuardUninstall({ agent: args.agent }, io)
+          default:
+            io.stderr(`veilio: ${needsAction('guard')}\n`)
+            return EXIT_ERROR
+        }
+      }
       case 'projects':
         if (args.projectsAction === 'use') return await runProjectsUse(args.files[0] ?? null, io)
         return await runProjectsList(io)

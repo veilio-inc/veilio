@@ -44,6 +44,7 @@ on:
       - '.changeset/**'
       - 'packages/cli/**'
       - 'packages/mcp/**'
+      - 'packages/guard/**'
       - '.github/workflows/publish-tools.yml'
   workflow_dispatch:
 
@@ -134,7 +135,7 @@ jobs:
       # before anything is versioned.
       - name: Verify tarballs contain only allowlisted files
         run: |
-          for pkg in cli mcp; do
+          for pkg in guard cli mcp; do
             ( cd "packages/$pkg" && npm pack --dry-run --json | node -e '
               const allowed = /^dist\//
               const named = /^(README\.md|LICENSE|CHANGELOG\.md|package\.json)$/
