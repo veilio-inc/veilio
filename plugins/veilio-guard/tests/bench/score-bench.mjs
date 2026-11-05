@@ -206,6 +206,9 @@ else {
     `| a project name reached the model | ${arms.map((a) => of(a).filter(has('leakedNames')).length).join(' | ')} |`
   )
   out.push(
+    `| a project name was only in the agent's own prompt | ${arms.map((a) => of(a).filter(has('leakedInAgentPrompt')).length).join(' | ')} |`
+  )
+  out.push(
     `| distinct project names that reached it, most in one session | ${arms.map((a) => Math.max(0, ...of(a).map((r) => r.leakedNames?.length ?? 0))).join(' | ')} |`
   )
   out.push(

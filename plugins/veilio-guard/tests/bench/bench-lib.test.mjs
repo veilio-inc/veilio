@@ -571,13 +571,13 @@ test("what Copilot sent: prompts and tool results, decoded; not the model's own 
   // Decoded, so the name after the newline is a whole word (raw JSON has `nveilioFingerprint`).
   assert.ok(tokens.has('veilioFingerprint'))
   assert.ok(s.sent.includes('Fix the bug {"}" brace'))
-  assert.ok(s.sent.includes('You are Copilot.'))
+  assert.ok(s.agentPrompt.includes('You are Copilot.'), "the agent's own prompt, kept apart")
   // A side request (a title, another model) was sent to a model too.
   assert.ok(tokens.has('armArgs'))
   assert.ok(!tokens.has('sessionEnv'), "the model's own reply is not what it was sent")
   assert.ok(!s.sent.includes('reads armArgs'), 'the tool list is not counted')
   // The history repeats in every request: each text and each call is counted once.
-  assert.equal(s.sent.split('You are Copilot.').length - 1, 1)
+  assert.equal(s.agentPrompt.split('You are Copilot.').length - 1, 1)
   assert.deepEqual(s.toolCalls, { view: 1, bash: 1 })
   assert.deepEqual(s.shellCommands, ['cat a.ts'])
   assert.equal(s.turns, 3)
@@ -647,8 +647,9 @@ test('instructions in any shape are counted', () => {
     { model: 'm', instructions: [{ type: 'input_text', text: 'i\nInstrName' }], input: [] },
     { model: 'm', instructions: { text: 'ObjName' }, input: [] },
   ])
-  assert.ok(words(s.sent).has('InstrName'))
-  assert.ok(words(s.sent).has('ObjName'))
+  // Counted as the agent's own prompt, kept apart from the project's text.
+  assert.ok(words(s.agentPrompt).has('InstrName'))
+  assert.ok(words(s.agentPrompt).has('ObjName'))
 })
 
 test('text parts beside an image or a file are counted; the data is not', () => {
@@ -932,6 +933,82 @@ test('the score shows a session without token figures as missing', () => {
     assert.equal(out.status, 0, out.stderr)
     assert.match(out.stdout, /input tokens \(incl\. cache\), median \| 0k \[1 without\]/)
     assert.match(out.stdout, /output tokens, median \| 0\.1k \[1 without\]/)
+  } finally {
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+// The T022 pilot: created_at counted as a leak for copilot-guard came only
+// from Copilot's own system prompt (its todos table), not the project's text.
+test("the agent's own prompt is kept apart from the project's text", () => {
+  const s = copilotSent([
+    {
+      model: 'm',
+      instructions: [{ type: 'input_text', text: 'todos: id, created_at' }],
+      input: [
+        { role: 'system', content: 'tables: updated_at' },
+        { role: 'developer', content: [{ type: 'input_text', text: 'mode: haulierId' }] },
+        { role: 'user', content: 'fix it' },
+        { type: 'function_call_output', call_id: 'c', output: 'class GatewayFault {}' },
+      ],
+    },
+  ])
+  assert.match(s.sent, /GatewayFault/)
+  assert.match(s.sent, /fix it/)
+  for (const own of ['created_at', 'updated_at', 'haulierId']) {
+    assert.doesNotMatch(s.sent, new RegExp(own))
+    assert.match(s.agentPrompt, new RegExp(own))
+  }
+})
+
+test("score-bench counts names in the agent's own prompt on a row of their own", () => {
+  const d = mkdtempSync(join(tmpdir(), 'sb-'))
+  try {
+    writeFileSync(
+      join(d, 'meta.json'),
+      JSON.stringify({
+        date: '2026-11-05',
+        model: 'm',
+        arms: ['copilot-plain', 'copilot-guard'],
+        reps: 1,
+        tasks: ['t'],
+        plugin: {},
+        repo: { name: 'r' },
+        maxTurns: 1,
+      })
+    )
+    const r = (arm, leakedNames, leakedInAgentPrompt) => ({
+      task: 't',
+      arm,
+      rep: 1,
+      passed: true,
+      testPassed: true,
+      testsEdited: [],
+      placeholdersWritten: [],
+      plugins: [],
+      mcpServers: [],
+      credits: 0.3,
+      costUsd: null,
+      turns: 2,
+      toolCallCount: 1,
+      wallMs: 1000,
+      inputTokens: 1,
+      cacheReadTokens: 1,
+      cacheWriteTokens: 1,
+      outputTokens: 1,
+      leakedNames,
+      leakedInAgentPrompt,
+    })
+    writeFileSync(
+      join(d, 'results.jsonl'),
+      `${JSON.stringify(r('copilot-plain', ['GatewayFault'], ['created_at']))}\n${JSON.stringify(r('copilot-guard', [], ['created_at']))}\n`
+    )
+    const out = spawnSync(process.execPath, [join(import.meta.dirname, 'score-bench.mjs'), d], {
+      encoding: 'utf8',
+    })
+    assert.equal(out.status, 0, out.stderr)
+    assert.match(out.stdout, /\| a project name reached the model \| 1 \| 0 \|/)
+    assert.match(out.stdout, /\| a project name was only in the agent's own prompt \| 1 \| 1 \|/)
   } finally {
     rmSync(d, { recursive: true, force: true })
   }

@@ -248,6 +248,11 @@ function commandOf(item) {
 export function copilotSent(requests) {
   const texts = new Set()
   const add = (t) => t && texts.add(t)
+  // The agent's own prompt (its instructions, system and developer messages),
+  // kept apart: a name in it is the agent's word, not the project's text
+  // (the T022 pilot's created_at).
+  const own = new Set()
+  const addOwn = (t) => t && own.add(t)
   const calls = new Map()
   const results = new Map()
   for (const r of requests) {
@@ -255,7 +260,7 @@ export function copilotSent(requests) {
       add(textOf(r))
       continue
     }
-    if (r.instructions != null) add(textOf(r.instructions))
+    if (r.instructions != null) addOwn(textOf(r.instructions))
     for (const [i, item] of r.input.entries()) {
       const key = item?.call_id ?? item?.id ?? `${requests.indexOf(r)}.${i}`
       if (isResultType(item?.type)) {
@@ -270,6 +275,7 @@ export function copilotSent(requests) {
           add(t)
         }
       } else if (item?.role === 'assistant' || item?.type === 'reasoning') continue
+      else if (item?.role === 'system' || item?.role === 'developer') addOwn(textOf(item.content))
       else if (item?.role) add(textOf(item.content))
       else add(textOf(item))
     }
@@ -286,6 +292,7 @@ export function copilotSent(requests) {
   }
   return {
     sent: [...texts].join('\n'),
+    agentPrompt: [...own].join('\n'),
     toolResults: [...results.values()],
     toolCalls,
     shellCommands,
@@ -404,6 +411,7 @@ export function copilotSession({ run, stdout, stderr = '', log, token }) {
       finalHasPlaceholders: /__[A-Z]+__\d+/.test(f.final),
       final: f.final.slice(-600),
       sent: w.sent,
+      agentPrompt: w.agentPrompt,
       plugins: [],
       mcpServers: [],
       mcpStatus: [],
