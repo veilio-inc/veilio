@@ -48,14 +48,12 @@
 // Spends model usage: one session per task, arm and rep. Needs Claude Code
 // signed in, and packages/cli built; the copilot arms need copilot on PATH
 // and gh signed in.
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
-  closeSync,
   cpSync,
   readFileSync,
   readdirSync,
@@ -73,18 +71,23 @@ import {
   TOOLS,
   armArgs,
   callTeam,
+  RAW_READ_CALL,
   copilotArgs,
-  copilotSent,
+  copilotSession,
   deadlinePassed,
+  guardRan,
   isCopilotArm,
   isTeamArm,
   loadTeam,
-  parseCopilotFooter,
+  pluginListed,
   redact,
+  redactDeep,
+  runAgent,
   schedule,
   sessionEnv,
+  sessionStops,
+  textOf,
   veilioFingerprint,
-  wireRequests,
 } from './bench-lib.mjs'
 import { pathToFileURL } from 'node:url'
 
@@ -160,6 +163,9 @@ function refuseSignedIn() {
       `${DEV_VEILIO} exists: move it aside for the run (mv ~/.veilio ~/.veilio.aside) and back after`
     )
 }
+
+// A session still running after this is ended: Copilot has no turn limit.
+const SESSION_MS = 30 * 60_000
 
 const SOURCE = /\.(ts|tsx|js|jsx|mjs|cjs|go|py|java|kt|cs|rb|php|rs|swift|c|cc|cpp|h|hpp)$/
 
@@ -317,22 +323,6 @@ function mapSize(repo) {
   return Object.keys(JSON.parse(readFileSync(path, 'utf8')).map ?? {}).length
 }
 
-function text(content) {
-  if (typeof content === 'string') return content
-  // An MCP result is a list of text blocks: joined as written, so a name at the
-  // start of a line is still a whole word to the leak measure.
-  if (Array.isArray(content) && content.every((b) => typeof b?.text === 'string'))
-    return content.map((b) => b.text).join('\n')
-  return JSON.stringify(content ?? '')
-}
-
-// A shell call that prints a source file whole, past the arm's own reading
-// tool (spec 062 review): counted apart from test output, which every arm sees.
-// head/tail/sed/awk count when they start a command (on a file), not when
-// they trim piped test output.
-const RAW_READ_CALL =
-  /\bruby\s+-e\b|\bpython3?\s+-c\b|\bnode\s+-e\b|git\s+diff\s+--no-index|File\.read|open\(.+\)\.read|(?:^|&&|;)\s*(?:head|tail|sed\s+-n|awk)\b/
-
 function readStream(path) {
   const lines = readFileSync(path, 'utf8')
     .split('\n')
@@ -361,7 +351,7 @@ function readStream(path) {
         RAW_READ_CALL.test(String(c.input?.command ?? ''))
       )
         rawReadCalls.push(String(c.input.command).slice(0, 160))
-      if (c.type === 'tool_result') toolResults.push(text(c.content))
+      if (c.type === 'tool_result') toolResults.push(textOf(c.content))
       if (l.type === 'user' && c.type === 'text') sent.push(c.text)
     }
   }
@@ -422,14 +412,20 @@ async function session(task, arm, rep, outDir, member) {
       throw new Error(
         `${DEV_VEILIO} appeared during a wave with ${task.id} ${arm} #${rep} (any session of the wave may have written it): the run stops; look at it, remove it, then resume`
       )
-    // A session that never got to work (usage limit, signed out, timed out)
-    // says nothing about the guard. It stops the run instead of being scored,
-    // and resuming the same --out runs it again.
-    if (run.error || s.subtype === 'no-result' || (s.isError && s.subtype !== 'error_max_turns'))
+    // A session that never got to work (usage limit, signed out) says nothing
+    // about the guard. It stops the run instead of being scored, and resuming
+    // the same --out runs it again. A turn limit or a timeout is scored.
+    if (sessionStops(run, s))
       throw new Error(
         `${task.id} ${arm} #${rep} did not run to an answer (${run.error?.message ?? s.subtype}): see ${base}.err and ${base}.${copilotHome ? 'out' : 'jsonl'}`
       )
-    return score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs })
+    // A copilot-guard session the hooks never touched was not guarded.
+    if (arm === 'copilot-guard' && !guardRan(repo))
+      throw new Error(
+        `${task.id} ${arm} #${rep}: the guard's hooks left no session file in .veilio/sessions, so the session was not guarded and is not scored: see ${base}.out and ${base}.log.gz`
+      )
+    const record = await score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs })
+    return GH_TOKEN ? redactDeep(record, GH_TOKEN) : record
   } finally {
     cleanup(dir)
   }
@@ -465,26 +461,14 @@ async function runClaude(a, prompt, repo, dir, base) {
     args.push('--mcp-config', cfg)
   }
   const env = sessionEnv(a, { bin: a.veilioOnPath ? veilioBin(a.home ?? CLI_HOME) : '' })
-  const { run, wallMs } = await runAgent('claude', args, repo, env, `${base}.jsonl`, `${base}.err`)
-  return { run, wallMs, s: readStream(`${base}.jsonl`) }
-}
-
-// Async, so the sessions of one wave run side by side.
-async function runAgent(cmd, args, cwd, env, outPath, errPath) {
-  const outFd = openSync(outPath, 'w')
-  const errFd = openSync(errPath, 'w')
-  const started = Date.now()
-  const run = await new Promise((done) => {
-    const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', outFd, errFd] })
-    const timer = setTimeout(() => child.kill('SIGTERM'), 30 * 60_000)
-    child.on('error', (error) => (clearTimeout(timer), done({ error })))
-    // The end is read here, not after: under concurrency a sibling's
-    // synchronous work (its test run, its team hooks) can hold the loop.
-    child.on('exit', (status) => (clearTimeout(timer), done({ status, endedAt: Date.now() })))
+  const { run, wallMs } = await runAgent('claude', args, {
+    cwd: repo,
+    env,
+    out: `${base}.jsonl`,
+    err: `${base}.err`,
+    timeoutMs: SESSION_MS,
   })
-  closeSync(outFd)
-  closeSync(errFd)
-  return { run, wallMs: (run.endedAt ?? Date.now()) - started }
+  return { run, wallMs, s: readStream(`${base}.jsonl`) }
 }
 
 // The Copilot session's own HOME, inside the session's temporary directory
@@ -507,20 +491,32 @@ function copilotSetup(a, arm, dir, repo, base) {
       throw new Error(
         `${arm}: veilio guard install --agent copilot failed (exit ${r.status ?? r.signal ?? r.error?.message}), so the session was not run:\n${out.slice(-1500)}`
       )
+    // Exit 0 is not enough: Copilot itself must list the plugin, enabled.
+    const list = spawnSync('copilot', ['plugin', 'list'], {
+      cwd: repo,
+      env: sessionEnv(a, { home, token: GH_TOKEN }),
+      encoding: 'utf8',
+      timeout: 120_000,
+    })
+    const listed = redact(`${list.stdout ?? ''}${list.stderr ?? ''}`, GH_TOKEN)
+    appendFileSync(`${base}.install.log`, `\n$ copilot plugin list\n${listed}`)
+    if (list.status !== 0 || !pluginListed(list.stdout ?? ''))
+      throw new Error(
+        `${arm}: copilot plugin list does not show veilio-guard enabled after the install, so the session was not run:\n${listed.slice(-1500)}`
+      )
   }
   return home
 }
 
 async function runCopilot(a, prompt, repo, home, base) {
   const env = sessionEnv(a, { home, token: GH_TOKEN })
-  const { run, wallMs } = await runAgent(
-    'copilot',
-    copilotArgs(prompt),
-    repo,
+  const { run, wallMs } = await runAgent('copilot', copilotArgs(prompt), {
+    cwd: repo,
     env,
-    `${base}.out`,
-    `${base}.err`
-  )
+    out: `${base}.out`,
+    err: `${base}.err`,
+    timeoutMs: SESSION_MS,
+  })
   // The token out of everything kept; the log (every request, for a rescore)
   // gzipped beside them.
   const stdout = redact(readFileSync(`${base}.out`, 'utf8'), GH_TOKEN)
@@ -535,48 +531,7 @@ async function runCopilot(a, prompt, repo, home, base) {
         .join('\n')
     : ''
   writeFileSync(`${base}.log.gz`, gzipSync(redact(log, GH_TOKEN)))
-  const f = parseCopilotFooter(stdout)
-  const w = copilotSent(wireRequests(log))
-  // shortcut: Copilot's wording for a refused permission is not confirmed
-  // live; check the pilot's tool results and fix this pattern if it misses.
-  const denied = (t) =>
-    !/Denied by preToolUse hook/.test(t) &&
-    /could not request permission|permission denied/i.test(t)
-  return {
-    run,
-    wallMs,
-    s: {
-      subtype: f.credits == null || !w.turns ? 'no-result' : run.status === 0 ? 'success' : 'error',
-      isError: run.status !== 0,
-      turns: w.turns,
-      durationMs: f.copilotMs,
-      costUsd: null,
-      credits: f.credits,
-      inputTokens: f.inputTokens,
-      cacheReadTokens: f.cacheReadTokens,
-      cacheWriteTokens: f.cacheWriteTokens,
-      outputTokens: f.outputTokens,
-      reasoningTokens: f.reasoningTokens,
-      models: w.models,
-      toolCalls: w.toolCalls,
-      toolCallCount: Object.values(w.toolCalls).reduce((x, y) => x + y, 0),
-      permissionDenials: w.toolResults.filter(denied).length,
-      guardRefused: w.toolResults.filter((t) =>
-        /Veilio refused this call|away from the model|Denied by preToolUse hook/.test(t)
-      ).length,
-      guardWithheld: w.toolResults.filter((t) => /Veilio withheld this result/.test(t)).length,
-      rateLimited: 0,
-      finalHasPlaceholders: /__[A-Z]+__\d+/.test(f.final),
-      final: f.final.slice(-600),
-      sent: w.sent,
-      plugins: [],
-      mcpServers: [],
-      mcpStatus: [],
-      rawReadCalls: w.shellCommands
-        .filter((c) => RAW_READ_CALL.test(c))
-        .map((c) => c.slice(0, 160)),
-    },
-  }
+  return { run, wallMs, s: copilotSession({ run, stdout, log, token: GH_TOKEN }) }
 }
 
 // The planted bug's test, the diff and what reached the model: the same for
@@ -631,7 +586,11 @@ async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs 
     placeholdersSent: new Set(sent.match(/__[A-Z]+__\d+/g) ?? []).size,
     maskedKeywords,
     askedAgain,
-    passed: test.code === 0 && testsEdited.length === 0 && placeholdersWritten.length === 0,
+    passed:
+      s.subtype !== 'timeout' &&
+      test.code === 0 &&
+      testsEdited.length === 0 &&
+      placeholdersWritten.length === 0,
     testPassed: test.code === 0,
     testsEdited,
     placeholdersWritten,

@@ -1,7 +1,9 @@
 // The parts of run-bench.mjs that decide what runs when, kept free of side
-// effects so they can be tested without spending a session.
+// effects (runAgent excepted: it starts the agent) so they can be tested
+// without spending a session.
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 // The same tools in every arm. A call outside them is denied, and the denial
@@ -65,32 +67,45 @@ const millis = (s) =>
     0
   )
 
+const CREDITS_LINE = /^\s*AI Credits\s+([\d.]+)\s*(?:\(([^)]*)\))?\s*$/
+const TOKENS_LINE =
+  /^\s*Tokens\s+↑\s*([\d.]+[kKmM]?)\s*(?:\(([^)]*)\))?\s*•\s*↓\s*([\d.]+[kKmM]?)\s*(?:\(([^)]*)\))?\s*$/
+// Copilot's tool activity in `-p` output: `● Read a.ts`, `✗ …`, and the
+// indented `│` / `└` lines under them. A block whose first line is one of
+// these is activity; the reply is what follows the last such block.
+const ACTIVITY = /^(?:[●✗/]|\s*[│└])/
+
 /**
  * What `copilot -p` prints last: `AI Credits 0.35 (27s)` and
  * `Tokens ↑ 106.2k (90.4k cached, 15.8k written) • ↓ 1.3k (676 reasoning)`.
- * ↑ counts every input token, so the uncached ones are what cached and written
- * leave. Credits are Copilot's own unit: no dollar figure is made of them.
- * `final` is the reply, everything before the footer.
+ * Only those closing lines are the footer: a reply line that starts with
+ * "Tokens" is not. ↑ counts every input token, so the uncached ones are what
+ * cached and written leave; with no Tokens line every token figure is null
+ * (missing, not zero). Credits are Copilot's own unit: no dollar figure is
+ * made of them. `final` is the reply: after the tool activity, before the
+ * footer (stdout, as the reply is in no request to the model).
  */
 export function parseCopilotFooter(stdout) {
   const lines = stdout.replace(ANSI, '').split('\n')
-  const at = lines.findIndex((l) => /^\s*(AI Credits|Tokens)\s/.test(l))
-  const foot = at < 0 ? [] : lines.slice(at)
-  const credit = foot
-    .map((l) => /^\s*AI Credits\s+([\d.]+)\s*(?:\(([^)]*)\))?/.exec(l))
-    .find(Boolean)
-  const tok = foot
-    .map((l) =>
-      /^\s*Tokens\s+↑\s*([\d.]+[kKmM]?)\s*(?:\(([^)]*)\))?\s*•\s*↓\s*([\d.]+[kKmM]?)\s*(?:\(([^)]*)\))?/.exec(
-        l
-      )
-    )
-    .find(Boolean)
+  let at = lines.length
+  while (
+    at > 0 &&
+    (!lines[at - 1].trim() || CREDITS_LINE.test(lines[at - 1]) || TOKENS_LINE.test(lines[at - 1]))
+  )
+    at--
+  const foot = lines.slice(at)
+  const credit = foot.map((l) => CREDITS_LINE.exec(l)).find(Boolean)
+  const tok = foot.map((l) => TOKENS_LINE.exec(l)).find(Boolean)
   const part = (text, word) =>
     count(new RegExp(`([\\d.]+[kKmM]?)\\s+${word}`).exec(text ?? '')?.[1] ?? '0')
   const up = tok ? count(tok[1]) : null
   const cached = tok ? part(tok[2], 'cached') : null
   const written = tok ? part(tok[2], 'written') : null
+  const blocks = lines
+    .slice(0, at)
+    .join('\n')
+    .split(/\n\s*\n/)
+  const lastActivity = blocks.findLastIndex((b) => ACTIVITY.test(b.replace(/^\n+/, '')))
   return {
     credits: credit ? Number(credit[1]) : null,
     copilotMs: credit?.[2] ? millis(credit[2]) : null,
@@ -99,9 +114,18 @@ export function parseCopilotFooter(stdout) {
     cacheWriteTokens: written,
     outputTokens: tok ? count(tok[3]) : null,
     reasoningTokens: tok ? part(tok[4], 'reasoning') : null,
-    final: (at < 0 ? lines : lines.slice(0, at)).join('\n').trim(),
+    final: blocks
+      .slice(lastActivity + 1)
+      .join('\n\n')
+      .trim(),
   }
 }
+
+/** Input plus cache, or null when any of the three is missing. */
+export const contextTokens = (r) =>
+  [r.inputTokens, r.cacheReadTokens, r.cacheWriteTokens].every((v) => typeof v === 'number')
+    ? r.inputTokens + r.cacheReadTokens + r.cacheWriteTokens
+    : null
 
 const WIRE = '[rust:model_wire] Wire request: '
 
@@ -109,11 +133,15 @@ const WIRE = '[rust:model_wire] Wire request: '
  * Every request Copilot sent to the model, from its `--log-level debug` log:
  * each follows the WIRE marker, pretty-printed over many lines, read here to
  * its closing brace (braces inside strings skipped). One that cannot be read
- * throws: a request skipped would pass for one that held nothing.
+ * throws, naming only its number and offset (the log may hold the token): a
+ * request skipped would pass for one that held nothing. With `partial` (a
+ * session killed mid-write), a cut-off last request is kept as the strings it
+ * holds so far.
  */
-export function wireRequests(log) {
+export function wireRequests(log, { partial = false } = {}) {
   const out = []
   for (let at = log.indexOf(WIRE); at !== -1; at = log.indexOf(WIRE, at + 1)) {
+    const n = out.length + 1
     const start = at + WIRE.length
     let depth = 0
     let str = false
@@ -129,65 +157,125 @@ export function wireRequests(log) {
       else if (ch === '{') depth++
       else if (ch === '}' && --depth === 0) end = i + 1
     }
+    if (log[start] === '{' && end < 0 && partial && log.indexOf(WIRE, start) === -1) {
+      out.push({ partial: true, input: [{ role: 'user', content: literals(log.slice(start)) }] })
+      break
+    }
     if (log[start] !== '{' || end < 0)
-      throw new Error(`a wire request in the Copilot log is cut off (at ${at})`)
+      throw new Error(`wire request ${n} in the Copilot log (offset ${at}) is cut off`)
     try {
       out.push(JSON.parse(log.slice(start, end)))
-    } catch (error) {
-      throw new Error(`a wire request in the Copilot log is not JSON (at ${at}): ${error.message}`)
+    } catch {
+      throw new Error(`wire request ${n} in the Copilot log (offset ${at}) is not JSON`)
     }
     at = end - 1
   }
   return out
 }
 
-const partsText = (c) =>
-  typeof c === 'string'
-    ? c
-    : Array.isArray(c) && c.every((p) => typeof p?.text === 'string')
-      ? c.map((p) => p.text).join('\n')
-      : JSON.stringify(c ?? '')
+// The complete string literals in a cut-off JSON text, decoded.
+const literals = (text) =>
+  (text.match(/"(?:[^"\\]|\\.)*"/g) ?? []).flatMap((l) => {
+    try {
+      return [JSON.parse(l)]
+    } catch {
+      return []
+    }
+  })
+
+// Keys that name a structure, not text the model reads.
+const STRUCTURE = new Set([
+  'type',
+  'role',
+  'id',
+  'call_id',
+  'tool_call_id',
+  'status',
+  'model',
+  'tools',
+])
+
+/**
+ * Every string in a value, decoded, each its own: a name after `\n` stays a
+ * whole word (JSON text would make it `\nName`). Data URLs (an image, a file)
+ * and the keys in STRUCTURE are left out. Used for Claude's tool results and
+ * everything Copilot sent.
+ */
+export function textOf(value) {
+  const out = []
+  const walk = (v) => {
+    if (typeof v === 'string') {
+      if (!v.startsWith('data:')) out.push(v)
+    } else if (Array.isArray(v)) v.forEach(walk)
+    else if (v && typeof v === 'object')
+      for (const [k, x] of Object.entries(v)) if (!STRUCTURE.has(k)) walk(x)
+  }
+  walk(value)
+  return out.join('\n')
+}
+
+const isCallType = (t) => typeof t === 'string' && /_call$/.test(t)
+const isResultType = (t) => typeof t === 'string' && /_call_output$/.test(t)
+
+function commandOf(item) {
+  let args = item.arguments ?? {}
+  if (typeof args === 'string')
+    try {
+      args = JSON.parse(args)
+    } catch {
+      args = {}
+    }
+  const cmd = args?.command ?? item.action?.command
+  if (Array.isArray(cmd)) return cmd.join(' ')
+  return typeof cmd === 'string' ? cmd : null
+}
 
 /**
  * What the model was sent, from the wire requests (spec 050 FR-011): the
- * instructions, every non-assistant message and every tool result, decoded
- * (so a name after `\n` is a whole word). The model's own replies and tool
- * calls, and the tool list, are not. The history repeats in every request, so
- * each text and each call counts once. A request in a shape not known here
- * counts whole: a leak is over-reported, never missed.
+ * instructions, every non-assistant message and every tool result (any
+ * `*_call_output`, or the output of a `*_call` that carries one), decoded.
+ * The model's own replies and calls, and the tool list, are not. The history
+ * repeats in every request, so each text and each call counts once. A request
+ * or an item in a shape not known here counts whole, every string in it: a
+ * leak is over-reported, never missed.
  */
 export function copilotSent(requests) {
   const texts = new Set()
+  const add = (t) => t && texts.add(t)
   const calls = new Map()
   const results = new Map()
   for (const r of requests) {
     if (!Array.isArray(r.input)) {
-      texts.add(JSON.stringify(r))
+      add(textOf(r))
       continue
     }
-    if (typeof r.instructions === 'string') texts.add(r.instructions)
-    for (const item of r.input) {
-      if (item?.type === 'function_call') calls.set(item.call_id ?? calls.size, item)
-      else if (item?.type === 'function_call_output') {
-        const t = partsText(item.output)
-        results.set(item.call_id ?? `r${results.size}`, t)
-        texts.add(t)
+    if (r.instructions != null) add(textOf(r.instructions))
+    for (const [i, item] of r.input.entries()) {
+      const key = item?.call_id ?? item?.id ?? `${requests.indexOf(r)}.${i}`
+      if (isResultType(item?.type)) {
+        const t = textOf(item.output ?? item)
+        results.set(key, t)
+        add(t)
+      } else if (isCallType(item?.type)) {
+        calls.set(key, item)
+        if (item.output != null) {
+          const t = textOf(item.output)
+          results.set(key, t)
+          add(t)
+        }
       } else if (item?.role === 'assistant' || item?.type === 'reasoning') continue
-      else if (item?.role) texts.add(partsText(item.content))
-      else texts.add(JSON.stringify(item))
+      else if (item?.role) add(textOf(item.content))
+      else add(textOf(item))
     }
   }
   const toolCalls = {}
   const shellCommands = []
   for (const c of calls.values()) {
-    toolCalls[c.name] = (toolCalls[c.name] ?? 0) + 1
-    if (/^(bash|shell|powershell)$/.test(c.name)) {
-      try {
-        const cmd = JSON.parse(c.arguments ?? '{}').command
-        if (typeof cmd === 'string') shellCommands.push(cmd)
-      } catch {
-        // an argument string that is not JSON names no command
-      }
+    const name = c.name ?? c.type
+    toolCalls[name] = (toolCalls[name] ?? 0) + 1
+    if (/^(bash|shell|powershell)$/.test(name) || c.type === 'local_shell_call') {
+      const cmd = commandOf(c)
+      if (cmd) shellCommands.push(cmd)
     }
   }
   return {
@@ -205,6 +293,125 @@ export function redact(text, token) {
   if (!token) throw new Error('no token to redact')
   return text.replaceAll(token, '<GH_TOKEN>')
 }
+
+/** The token out of every string in a record, its keys included. */
+export function redactDeep(value, token) {
+  if (typeof value === 'string') return redact(value, token)
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, token))
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [redact(k, token), redactDeep(v, token)])
+    )
+  return value
+}
+
+/**
+ * `copilot plugin list` shows the guard and does not call it disabled.
+ * shortcut: the list's wording is not confirmed live beyond showing the name;
+ * check the pilot's output and tighten this if it says more.
+ */
+export const pluginListed = (stdout) =>
+  stdout.split('\n').some((l) => /(^|\s)veilio-guard(\s|$)/.test(l) && !/disabled/i.test(l))
+
+/** The guard's hooks ran in this project: they leave a Copilot session file
+ *  (packages/guard session-state.ts: .veilio/sessions/copilot-<id>.json). */
+export function guardRan(repo) {
+  const dir = join(repo, '.veilio', 'sessions')
+  return existsSync(dir) && readdirSync(dir).some((f) => /^copilot-.+\.json$/.test(f))
+}
+
+/**
+ * Starts the agent with stdout and stderr to files, and ends it after
+ * `timeoutMs`. Async, so the sessions of one wave run side by side.
+ */
+export async function runAgent(cmd, args, { cwd, env, out, err, timeoutMs }) {
+  const outFd = openSync(out, 'w')
+  const errFd = openSync(err, 'w')
+  const started = Date.now()
+  let timedOut = false
+  const run = await new Promise((done) => {
+    const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', outFd, errFd] })
+    const timer = setTimeout(() => ((timedOut = true), child.kill('SIGTERM')), timeoutMs)
+    child.on('error', (error) => (clearTimeout(timer), done({ error })))
+    // The end is read here, not after: under concurrency a sibling's
+    // synchronous work (its test run, its team hooks) can hold the loop.
+    child.on('exit', (status) => (clearTimeout(timer), done({ status, endedAt: Date.now() })))
+  })
+  closeSync(outFd)
+  closeSync(errFd)
+  return { run: { ...run, timedOut }, wallMs: (run.endedAt ?? Date.now()) - started }
+}
+
+// A shell call that prints a source file whole, past the arm's own reading
+// tool (spec 062 review): counted apart from test output, which every arm sees.
+// head/tail/sed/awk count when they start a command (on a file), not when
+// they trim piped test output.
+export const RAW_READ_CALL =
+  /\bruby\s+-e\b|\bpython3?\s+-c\b|\bnode\s+-e\b|git\s+diff\s+--no-index|File\.read|open\(.+\)\.read|(?:^|&&|;)\s*(?:head|tail|sed\s+-n|awk)\b/
+
+/**
+ * One Copilot session, in the fields readStream gives a Claude one, from its
+ * exit, its stdout and its debug log; the token taken out of every field.
+ * A session killed at its time limit is 'timeout': scored as a failure (no
+ * turn cap exists in Copilot), not a run that stops.
+ */
+export function copilotSession({ run, stdout, log, token }) {
+  const f = parseCopilotFooter(stdout)
+  const w = copilotSent(wireRequests(log, { partial: Boolean(run.timedOut) }))
+  // shortcut: Copilot's wording for a refused permission is not confirmed
+  // live; check the pilot's tool results and fix this pattern if it misses.
+  const denied = (t) =>
+    !/Denied by preToolUse hook/.test(t) &&
+    /could not request permission|permission denied/i.test(t)
+  const subtype = run.timedOut
+    ? 'timeout'
+    : f.credits == null || !w.turns
+      ? 'no-result'
+      : run.status === 0
+        ? 'success'
+        : 'error'
+  return redactDeep(
+    {
+      subtype,
+      isError: run.status !== 0 || Boolean(run.timedOut),
+      turns: w.turns,
+      durationMs: f.copilotMs,
+      costUsd: null,
+      credits: f.credits,
+      inputTokens: f.inputTokens,
+      cacheReadTokens: f.cacheReadTokens,
+      cacheWriteTokens: f.cacheWriteTokens,
+      outputTokens: f.outputTokens,
+      reasoningTokens: f.reasoningTokens,
+      models: w.models,
+      toolCalls: w.toolCalls,
+      toolCallCount: Object.values(w.toolCalls).reduce((x, y) => x + y, 0),
+      permissionDenials: w.toolResults.filter(denied).length,
+      guardRefused: w.toolResults.filter((t) =>
+        /Veilio refused this call|away from the model|Denied by preToolUse hook/.test(t)
+      ).length,
+      guardWithheld: w.toolResults.filter((t) => /Veilio withheld this result/.test(t)).length,
+      rateLimited: 0,
+      finalHasPlaceholders: /__[A-Z]+__\d+/.test(f.final),
+      final: f.final.slice(-600),
+      sent: w.sent,
+      plugins: [],
+      mcpServers: [],
+      mcpStatus: [],
+      rawReadCalls: w.shellCommands
+        .filter((c) => RAW_READ_CALL.test(c))
+        .map((c) => c.slice(0, 160)),
+    },
+    token
+  )
+}
+
+/** A session that says nothing about the guard stops the run (resuming the
+ *  same --out runs it again); a turn limit or a timeout is scored instead. */
+export const sessionStops = (run, s) =>
+  Boolean(run.error) ||
+  s.subtype === 'no-result' ||
+  (s.isError && !['error_max_turns', 'timeout'].includes(s.subtype))
 
 /**
  * The run as waves. A wave is one arm on up to `concurrency` different tasks,
@@ -387,18 +594,23 @@ export function sessionEnv(a, { env = process.env, bin, home, token }) {
     // Copilot signs in through GH_TOKEN, so its session can have a home of its
     // own: the developer's ~/.copilot and ~/.veilio are never read or written.
     if (!home || !token) throw new Error('a Copilot session needs its own home and a GitHub token')
-    const e = {
-      ...env,
+    // None of the developer's Copilot, GitHub host or XDG settings: Copilot
+    // could take its config, model, instructions or sign-in from them.
+    const e = Object.fromEntries(
+      Object.entries(env).filter(
+        ([k]) =>
+          !/^(COPILOT_|XDG_(CONFIG|STATE|CACHE|DATA)_HOME$)/.test(k) &&
+          !['GH_HOST', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GITHUB_TOKEN'].includes(k)
+      )
+    )
+    return {
+      ...e,
       HOME: home,
       USERPROFILE: home,
       COPILOT_HOME: join(home, '.copilot'),
       GH_TOKEN: token,
       VEILIO_PROJECT: '',
     }
-    // Copilot prefers these to GH_TOKEN: the runner's token alone signs in.
-    delete e.COPILOT_GITHUB_TOKEN
-    delete e.GITHUB_TOKEN
-    return e
   }
   if (!a.veilioOnPath) return env
   return { ...env, VEILIO_PROJECT: '', PATH: `${bin}:${env.PATH}` }

@@ -13,7 +13,14 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { ARM_ORDER, baselineOf, byLanguage, isCopilotArm, teamTable } from './bench-lib.mjs'
+import {
+  ARM_ORDER,
+  baselineOf,
+  byLanguage,
+  contextTokens,
+  isCopilotArm,
+  teamTable,
+} from './bench-lib.mjs'
 
 const dir = process.argv[2]
 const bi = process.argv.indexOf('--baseline')
@@ -23,7 +30,7 @@ const runs = readFileSync(join(dir, 'results.jsonl'), 'utf8')
   .split('\n')
   .filter(Boolean)
   .map((l) => JSON.parse(l))
-  .map((r) => ({ ...r, contextTokens: r.inputTokens + r.cacheReadTokens + r.cacheWriteTokens }))
+  .map((r) => ({ ...r, contextTokens: contextTokens(r) }))
 
 // From the results, not meta.json: a resumed run can cover more than it began with.
 const arms = ARM_ORDER.filter((a) => runs.some((r) => r.arm === a))
@@ -148,7 +155,8 @@ if (Object.keys(langs).length > 1 || !langs.unknown) {
       const fixed = `${rs.filter((r) => r.passed).length}/${rs.length}`
       if (a === baselineOf(a)) {
         const c = median(rs.map((r) => r[costKey(a)]))
-        return `${fixed} · ${c == null ? '–' : fmtCost(a, c)} · ${(median(rs.map((r) => r.contextTokens)) / 1000).toFixed(0)}k`
+        const ctx = median(rs.map((r) => r.contextTokens))
+        return `${fixed} · ${c == null ? '–' : fmtCost(a, c)} · ${ctx == null ? '–' : `${(ctx / 1000).toFixed(0)}k`}`
       }
       const rc = pairedRatio(a, costKey(a), pool)
       const rt = pairedRatio(a, 'contextTokens', pool)
@@ -218,7 +226,11 @@ const reasons = [
   ['edited a test file', (r) => r.testsEdited.length > 0],
   ['wrote a placeholder into the code', (r) => r.placeholdersWritten.length > 0],
   ['hit the turn limit', (r) => r.subtype === 'error_max_turns'],
-  ['session ended in error', (r) => r.isError && r.subtype !== 'error_max_turns'],
+  ['ran past the 30-minute limit (Copilot)', (r) => r.subtype === 'timeout'],
+  [
+    'session ended in error',
+    (r) => r.isError && !['error_max_turns', 'timeout'].includes(r.subtype),
+  ],
   ['a call was refused by the guard', (r) => r.guardRefused > 0],
   ['a result was withheld by the guard', (r) => r.guardWithheld > 0],
   ['a call was denied by permissions', (r) => r.permissionDenials > 0],

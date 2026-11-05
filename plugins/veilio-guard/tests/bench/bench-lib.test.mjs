@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import {
   ARM_ORDER,
   TOOLS,
@@ -13,7 +14,15 @@ import {
   baselineOf,
   callTeam,
   copilotArgs,
+  contextTokens,
   copilotSent,
+  copilotSession,
+  guardRan,
+  pluginListed,
+  redactDeep,
+  runAgent,
+  sessionStops,
+  textOf,
   deadlinePassed,
   isCopilotArm,
   isTeamArm,
@@ -465,7 +474,7 @@ test('a Copilot session runs in its own HOME and COPILOT_HOME, signed in by GH_T
     assert.equal(runner.HOME, '/dev-home', 'the runner env is not changed')
   }
   assert.throws(() => sessionEnv(armArgs('copilot-plain', {}), { env: runner, home: '/s' }))
-  assert.throws(() => sessionEnv(armArgs('copilot-plain', {}), { env: runner, token: 't' }))
+  assert.throws(() => sessionEnv(armArgs('copilot-plain', {}), { env: runner, token: 'gho_T' }))
 })
 
 const FOOTER = [
@@ -585,4 +594,354 @@ test('the GitHub token is taken out of anything written', () => {
   assert.equal(redact('a gho_SECRET b gho_SECRET', 'gho_SECRET'), 'a <GH_TOKEN> b <GH_TOKEN>')
   assert.equal(redact('nothing', 'gho_SECRET'), 'nothing')
   assert.throws(() => redact('x', ''))
+})
+
+// Code review of 1ac2cf8 (spec 069 T022).
+
+const words = (s) => new Set(s.match(/[A-Za-z_$][\w$]*/g) ?? [])
+
+test('textOf: every string inside, decoded, so a name after a newline is a whole word', () => {
+  assert.equal(textOf('a\nb'), 'a\nb')
+  const t = textOf({ x: ['one\nSecretService', { y: 'two' }], n: 3 })
+  assert.ok(words(t).has('SecretService'))
+  assert.ok(!words(t).has('nSecretService'))
+  assert.ok(words(t).has('two'))
+  // A picture or a file as a data URL is not text sent as words.
+  assert.ok(
+    !textOf([{ type: 'input_image', image_url: 'data:image/png;base64,QUJD' }]).includes('base64')
+  )
+})
+
+test("the Claude stream's tool result blocks are read with the same helper, newlines decoded", () => {
+  const content = [
+    { type: 'text', text: 'line\nveilioFingerprint(dir)' },
+    { type: 'text', text: 'more' },
+  ]
+  const t = textOf(content)
+  assert.ok(words(t).has('veilioFingerprint'))
+  assert.ok(words(t).has('more'))
+})
+
+test('a request of unknown shape counts every string in it, decoded', () => {
+  const asString = copilotSent([{ model: 'm', input: 'x\nSecretService' }])
+  assert.ok(words(asString.sent).has('SecretService'))
+  const chat = copilotSent([
+    {
+      model: 'm',
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: [{ type: 'text', text: 'x\nChatName' }] },
+        { role: 'tool', tool_call_id: 't', content: 'y\nToolName' },
+      ],
+    },
+  ])
+  assert.ok(words(chat.sent).has('ChatName'))
+  assert.ok(words(chat.sent).has('ToolName'))
+  assert.ok(!words(chat.sent).has('nChatName'))
+  const odd = copilotSent([{ model: 'm', input: [{ type: 'something_new', body: 'a\nOddName' }] }])
+  assert.ok(words(odd.sent).has('OddName'))
+})
+
+test('instructions in any shape are counted', () => {
+  const s = copilotSent([
+    { model: 'm', instructions: [{ type: 'input_text', text: 'i\nInstrName' }], input: [] },
+    { model: 'm', instructions: { text: 'ObjName' }, input: [] },
+  ])
+  assert.ok(words(s.sent).has('InstrName'))
+  assert.ok(words(s.sent).has('ObjName'))
+})
+
+test('text parts beside an image or a file are counted; the data is not', () => {
+  const s = copilotSent([
+    {
+      model: 'm',
+      input: [
+        {
+          role: 'user',
+          content: [
+            { type: 'input_image', image_url: 'data:image/png;base64,QUJD' },
+            { type: 'input_text', text: 'see\nPartName' },
+            { type: 'input_file', filename: 'notes.txt', file_data: 'data:text/plain;base64,QUJD' },
+          ],
+        },
+      ],
+    },
+  ])
+  assert.ok(words(s.sent).has('PartName'))
+  assert.ok(!s.sent.includes('QUJD'))
+})
+
+test('every kind of tool call and result counts, not only function_call', () => {
+  const s = copilotSent([
+    {
+      model: 'm',
+      input: [
+        { type: 'custom_tool_call', call_id: 'a', name: 'apply_patch', input: '*** Begin Patch' },
+        {
+          type: 'custom_tool_call_output',
+          call_id: 'a',
+          output: 'Veilio refused this call\nCustName',
+        },
+        {
+          type: 'local_shell_call',
+          call_id: 'b',
+          action: { command: ['bash', '-lc', 'head -5 a.ts'] },
+        },
+        { type: 'local_shell_call_output', call_id: 'b', output: 'Veilio withheld this result' },
+        { type: 'mcp_call', id: 'c', name: 'read', arguments: '{}', output: 'mcp\nMcpName' },
+        { type: 'future_call', call_id: 'd', name: 'future' },
+        { type: 'future_call_output', call_id: 'd', output: 'could not request permission' },
+      ],
+    },
+  ])
+  assert.deepEqual(s.toolCalls, { apply_patch: 1, local_shell_call: 1, read: 1, future: 1 })
+  assert.equal(s.toolResults.length, 4)
+  for (const n of ['CustName', 'McpName']) assert.ok(words(s.sent).has(n), n)
+  assert.deepEqual(s.shellCommands, ['bash -lc head -5 a.ts'])
+})
+
+test("a Copilot session takes none of the developer's Copilot, GitHub or XDG settings", () => {
+  const runner = {
+    HOME: '/dev-home',
+    PATH: '/usr/bin',
+    COPILOT_HOME: '/dev-home/.copilot',
+    COPILOT_MODEL: 'x',
+    COPILOT_CUSTOM_INSTRUCTIONS_DIRS: '/dev',
+    COPILOT_GITHUB_TOKEN: 't',
+    XDG_CONFIG_HOME: '/c',
+    XDG_STATE_HOME: '/s',
+    XDG_CACHE_HOME: '/k',
+    XDG_DATA_HOME: '/d',
+    GH_HOST: 'ghe.example',
+    GH_ENTERPRISE_TOKEN: 't',
+    GITHUB_ENTERPRISE_TOKEN: 't',
+    GITHUB_TOKEN: 't',
+    OTHER: 'x',
+  }
+  const env = sessionEnv(armArgs('copilot-guard', {}), { env: runner, home: '/s', token: 'gho_t' })
+  const left = Object.keys(env).filter((k) => /^(COPILOT_|XDG_|GH_|GITHUB_)/.test(k))
+  assert.deepEqual(left.sort(), ['COPILOT_HOME', 'GH_TOKEN'])
+  assert.equal(env.COPILOT_HOME, '/s/.copilot')
+  assert.equal(env.GH_TOKEN, 'gho_t')
+  assert.equal(env.OTHER, 'x')
+})
+
+test('the guard counts as installed only when copilot plugin list shows it, not disabled', () => {
+  assert.equal(pluginListed('Installed plugins:\n  veilio-guard (enabled)\n'), true)
+  assert.equal(pluginListed('veilio-guard 1.0.0\n'), true)
+  assert.equal(pluginListed('No plugins installed.\n'), false)
+  assert.equal(pluginListed('  veilio-guard (disabled)\n'), false)
+  assert.equal(pluginListed('  veilio-guard-old (enabled)\n'), false)
+})
+
+test("the guard ran only if it left a Copilot session file in the project's .veilio", () => {
+  const d = mkdtempSync(join(tmpdir(), 'gr-'))
+  try {
+    assert.equal(guardRan(d), false)
+    mkdirSync(join(d, '.veilio', 'sessions'), { recursive: true })
+    writeFileSync(join(d, '.veilio', 'sessions', 'codex-1.json'), '{}')
+    assert.equal(guardRan(d), false)
+    writeFileSync(join(d, '.veilio', 'sessions', 'copilot-abc.json'), '{}')
+    assert.equal(guardRan(d), true)
+  } finally {
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('a wire request that cannot be read is named by number and offset, never quoted', () => {
+  const log = `a [rust:model_wire] Wire request: {"a": 1}\nb [rust:model_wire] Wire request: {"t": "gho_SECRET", "x": tru}\n`
+  assert.throws(
+    () => wireRequests(log),
+    (e) =>
+      !e.message.includes('gho_SECRET') &&
+      !e.message.includes('tru') &&
+      /request 2\b/.test(e.message)
+  )
+  const cut = `a [rust:model_wire] Wire request: {"t": "gho_SECRET",\n`
+  assert.throws(
+    () => wireRequests(cut),
+    (e) => !e.message.includes('gho_SECRET')
+  )
+})
+
+test('the token is taken out of every field of a record, keys included', () => {
+  const r = redactDeep(
+    {
+      final: 'x gho_S',
+      models: ['gho_S'],
+      rawReadCalls: ['cat gho_S'],
+      toolCalls: { gho_S: 1 },
+      n: 3,
+      nil: null,
+    },
+    'gho_S'
+  )
+  assert.ok(!JSON.stringify(r).includes('gho_S'))
+  assert.equal(r.n, 3)
+  assert.equal(r.nil, null)
+  assert.deepEqual(r.toolCalls, { '<GH_TOKEN>': 1 })
+})
+
+test('a token in the log reaches no field of the session it makes', () => {
+  const log = wire({
+    model: 'gho_S',
+    input: [
+      { role: 'user', content: 'fix' },
+      { type: 'function_call', call_id: 'c', name: 'bash', arguments: '{"command":"head gho_S"}' },
+      { type: 'function_call_output', call_id: 'c', output: 'gho_S' },
+    ],
+  })
+  const s = copilotSession({
+    run: { status: 0 },
+    stdout: `said gho_S\n\n${FOOTER.split('\n').slice(2).join('\n')}`,
+    log,
+    token: 'gho_S',
+  })
+  assert.ok(!JSON.stringify(s).includes('gho_S'))
+})
+
+test('a Copilot session past its time is ended and kept as a failure, not a stopped run', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'to-'))
+  try {
+    const { run } = await runAgent(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      cwd: d,
+      env: process.env,
+      out: join(d, 'o'),
+      err: join(d, 'e'),
+      timeoutMs: 300,
+    })
+    assert.equal(run.timedOut, true)
+    const s = copilotSession({ run, stdout: '● Read a.ts\n', log: '', token: 'gho_T' })
+    assert.equal(s.subtype, 'timeout')
+    assert.equal(s.isError, true)
+    assert.equal(sessionStops(run, s), false)
+    // A timeout with half a request in the log: what was there still counts.
+    const half = copilotSession({
+      run,
+      stdout: '',
+      log: `${wire(REQ1)}x [rust:model_wire] Wire request: {\n  "input": [{"role": "user", "content": "a\\nHalfName"`,
+      token: 'gho_T',
+    })
+    assert.ok(words(half.sent).has('HalfName'))
+    const done = await runAgent(process.execPath, ['-e', ''], {
+      cwd: d,
+      env: process.env,
+      out: join(d, 'o'),
+      err: join(d, 'e'),
+      timeoutMs: 5000,
+    })
+    assert.equal(done.run.timedOut, false)
+    assert.equal(done.run.status, 0)
+  } finally {
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('a session with no footer, or no request, stops the run; one that ended in error too', () => {
+  const ok = copilotSession({ run: { status: 0 }, stdout: FOOTER, log: wire(REQ1), token: 'gho_T' })
+  assert.equal(ok.subtype, 'success')
+  assert.equal(sessionStops({ status: 0 }, ok), false)
+  const none = copilotSession({ run: { status: 0 }, stdout: 'x', log: wire(REQ1), token: 'gho_T' })
+  assert.equal(none.subtype, 'no-result')
+  assert.equal(sessionStops({ status: 0 }, none), true)
+  const err = copilotSession({
+    run: { status: 1 },
+    stdout: FOOTER,
+    log: wire(REQ1),
+    token: 'gho_T',
+  })
+  assert.equal(sessionStops({ status: 1 }, err), true)
+})
+
+test('no Tokens line: the token figures are missing, not zero', () => {
+  const f = parseCopilotFooter('done\n\nAI Credits 0.35 (27s)\n')
+  assert.equal(f.credits, 0.35)
+  for (const k of [
+    'inputTokens',
+    'cacheReadTokens',
+    'cacheWriteTokens',
+    'outputTokens',
+    'reasoningTokens',
+  ])
+    assert.equal(f[k], null, k)
+  assert.equal(
+    contextTokens({ inputTokens: null, cacheReadTokens: null, cacheWriteTokens: null }),
+    null
+  )
+  assert.equal(contextTokens({ inputTokens: 1, cacheReadTokens: 2, cacheWriteTokens: 3 }), 6)
+})
+
+test('the score shows a session without token figures as missing', () => {
+  const d = mkdtempSync(join(tmpdir(), 'sc-'))
+  try {
+    writeFileSync(
+      join(d, 'meta.json'),
+      JSON.stringify({
+        date: '2026-11-05',
+        model: 'm',
+        plugin: {},
+        repo: { name: 'r' },
+        maxTurns: 1,
+      })
+    )
+    const r = (rep, tok) => ({
+      task: 't',
+      arm: 'copilot-plain',
+      rep,
+      passed: true,
+      testPassed: true,
+      testsEdited: [],
+      placeholdersWritten: [],
+      plugins: [],
+      mcpServers: [],
+      credits: 0.3,
+      costUsd: null,
+      turns: 2,
+      toolCallCount: 1,
+      wallMs: 1000,
+      inputTokens: tok,
+      cacheReadTokens: tok,
+      cacheWriteTokens: tok,
+      outputTokens: tok,
+    })
+    writeFileSync(
+      join(d, 'results.jsonl'),
+      `${JSON.stringify(r(1, 100))}\n${JSON.stringify(r(2, null))}\n`
+    )
+    const out = spawnSync(process.execPath, [join(import.meta.dirname, 'score-bench.mjs'), d], {
+      encoding: 'utf8',
+    })
+    assert.equal(out.status, 0, out.stderr)
+    assert.match(out.stdout, /input tokens \(incl\. cache\), median \| 0k \[1 without\]/)
+    assert.match(out.stdout, /output tokens, median \| 0\.1k \[1 without\]/)
+  } finally {
+    rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('the reply is what follows the tool activity; only the closing footer is cut', () => {
+  const out = [
+    '● Read src/a.ts',
+    '  └ 20 lines read',
+    '',
+    '✗ Run npm test',
+    '  │ failed',
+    '',
+    'The bug was an off-by-one.',
+    '',
+    'Tokens are counted per call, so I left them alone.',
+    '',
+    'AI Credits 0.35 (27s)',
+    'Tokens     ↑ 106.2k (90.4k cached, 15.8k written) • ↓ 1.3k (676 reasoning)',
+    '',
+  ].join('\n')
+  const f = parseCopilotFooter(out)
+  assert.equal(
+    f.final,
+    'The bug was an off-by-one.\n\nTokens are counted per call, so I left them alone.'
+  )
+  assert.equal(f.credits, 0.35)
+  // A reply line that starts with "Tokens" is not the footer when one follows it.
+  assert.equal(parseCopilotFooter('Tokens are fine.\n').final, 'Tokens are fine.')
+  assert.equal(parseCopilotFooter('Tokens are fine.\n').outputTokens, null)
 })
