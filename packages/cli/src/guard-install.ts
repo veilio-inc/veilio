@@ -75,7 +75,8 @@ const COVERAGE = [
   'What it cannot hold:',
   '- a hook Copilot kills, or one that runs past its time limit, fails open: Copilot lets the raw result through;',
   '- while an edit runs, the files it changes hold placeholders on disk (a watcher may see them); if the tool never runs, until the turn ends;',
-  '- a tool call that fails: its error text reaches the model unmasked (not handled yet);',
+  '- a tool call that fails: its error text reaches the model unmasked (Copilot does not let a hook replace it);',
+  '- a search for a masked name finds nothing: the files on disk hold the real name;',
   '- a tool the guard does not know has its result withheld, never passed on.',
 ].join('\n')
 
