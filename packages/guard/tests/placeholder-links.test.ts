@@ -157,6 +157,23 @@ describe('placeholder-named links (R13)', () => {
       'cat $(echo src/__PKG__16.ts)',
       'cd src && cat __PKG__16.ts',
       'rm src/__PKG__16.ts',
+      // Security review: flags of allowed commands that write or run, and
+      // control operators the chain split does not see.
+      'find src -name __PKG__16.ts -fprint out.txt',
+      'find src -fls out.txt -name __PKG__16.ts',
+      'rg --pre ./run x src/__PKG__16.ts',
+      'rg --pre-glob "*.ts" x src/__PKG__16.ts',
+      'rg -z x src/__PKG__16.ts',
+      'git --output=out.txt diff src/__PKG__16.ts',
+      'git diff --output=out.txt src/__PKG__16.ts',
+      'git diff --ext-diff src/__PKG__16.ts',
+      'git log --textconv src/__PKG__16.ts',
+      'git -c diff.external=./run diff src/__PKG__16.ts',
+      'cat src/__PKG__16.ts\nrm -rf src',
+      'cat src/__PKG__16.ts & rm -rf src',
+      '(cat src/__PKG__16.ts)',
+      'cat <(cat src/__PKG__16.ts)',
+      'cat <<EOF src/__PKG__16.ts',
     ]
     for (const command of refused) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')
@@ -166,6 +183,8 @@ describe('placeholder-named links (R13)', () => {
       'cat src/__PKG__16.ts | wc -l',
       'grep -n class src/__PKG__16.ts && git diff src/__PKG__16.ts',
       'head -5 src/__PKG__16.ts; ls src',
+      'node --test src/__PKG__16.ts',
+      'npx vitest run src/__PKG__16.ts 2>&1 | tail -20',
     ])
       expect((await pre('bash', { command })).kind, command).toBe('allow')
   })

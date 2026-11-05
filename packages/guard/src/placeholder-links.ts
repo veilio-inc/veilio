@@ -45,7 +45,14 @@ const READS_OR_TESTS = [
   /^rake test\b/,
   /^(cat|head|tail|wc|ls|grep|rg|find)\b/,
   /^git (diff|status|log|show)\b/,
+  /^node --test\b/,
 ]
+// Flags of those commands that write a file or run a program (security
+// review), and shell syntax the chain split below does not see: a newline,
+// a lone &, a subshell, process substitution, a heredoc.
+const UNSAFE_FLAGS =
+  /\s-(fprint\w*|fls)\b|\s(--pre|--pre-glob|--search-zip|-z)\b|\s--(output|ext-diff|textconv)\b|^git\s+-c\b|\s-c\s/
+const CONTROL = /\n|\r|(^|[^&])&([^&]|$)|[(){}]|<</
 // Anything that could write, run code or rewrite the command line.
 const WRITES_OR_RUNS =
   /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(sed|awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
@@ -54,7 +61,9 @@ const WRITES_OR_RUNS =
  *  when it only reads or tests. `2>&1` is not a write. */
 export function shellRefusal(command: string): string | null {
   const c = command.replace(/\d?>&\d/g, ' ')
-  if (WRITES_OR_RUNS.test(c))
+  if (CONTROL.test(c))
+    return 'a command that names a file by its placeholder may only read or test it: no subshell, background job, heredoc or second line'
+  if (WRITES_OR_RUNS.test(c) || c.split(/&&|\|\||;|\|/).some((x) => UNSAFE_FLAGS.test(x.trim())))
     return 'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code'
   for (const part of c.split(/&&|\|\||;|\|/)) {
     const cmd = part.trim()
