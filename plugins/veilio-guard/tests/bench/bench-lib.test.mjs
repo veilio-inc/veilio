@@ -16,6 +16,7 @@ import {
   copilotArgs,
   contextTokens,
   copilotSent,
+  leaksOf,
   copilotSession,
   guardRan,
   pluginListed,
@@ -977,7 +978,7 @@ test("score-bench counts names in the agent's own prompt on a row of their own",
         maxTurns: 1,
       })
     )
-    const r = (arm, leakedNames, leakedInAgentPrompt) => ({
+    const r = (arm, leakedNames, leakedOnlyInAgentPrompt) => ({
       task: 't',
       arm,
       rep: 1,
@@ -997,21 +998,30 @@ test("score-bench counts names in the agent's own prompt on a row of their own",
       cacheWriteTokens: 1,
       outputTokens: 1,
       leakedNames,
-      leakedInAgentPrompt,
+      leakedOnlyInAgentPrompt,
     })
     writeFileSync(
       join(d, 'results.jsonl'),
-      `${JSON.stringify(r('copilot-plain', ['GatewayFault'], ['created_at']))}\n${JSON.stringify(r('copilot-guard', [], ['created_at']))}\n`
+      `${JSON.stringify(r('copilot-plain', ['GatewayFault'], []))}\n${JSON.stringify(r('copilot-guard', ['created_at'], ['created_at']))}\n`
     )
     const out = spawnSync(process.execPath, [join(import.meta.dirname, 'score-bench.mjs'), d], {
       encoding: 'utf8',
     })
     assert.equal(out.status, 0, out.stderr)
-    assert.match(out.stdout, /\| a project name reached the model \| 1 \| 0 \|/)
-    assert.match(out.stdout, /\| a project name was only in the agent's own prompt \| 1 \| 1 \|/)
+    assert.match(out.stdout, /\| a project name reached the model \| 1 \| 1 \|/)
+    assert.match(out.stdout, /\| …of which only in the agent's own prompt \| 0 \| 1 \|/)
   } finally {
     rmSync(d, { recursive: true, force: true })
   }
+})
+
+// Code review: a name in the agent's own prompt (AGENTS.md, Copilot's
+// instructions) did reach the model; it is counted, and marked as such.
+test("every source counts as a leak; names only in the agent's own prompt are marked", () => {
+  const ref = new Set(['GatewayFault', 'created_at', 'haulierId'])
+  const r = leaksOf('class GatewayFault; haulierId', 'todos: created_at; haulierId', ref)
+  assert.deepEqual(r.leakedNames.sort(), ['GatewayFault', 'created_at', 'haulierId'])
+  assert.deepEqual(r.leakedOnlyInAgentPrompt, ['created_at'])
 })
 
 test('the reply is what follows the tool activity; only the closing footer is cut', () => {

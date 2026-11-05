@@ -78,6 +78,7 @@ import {
   guardRan,
   isCopilotArm,
   isTeamArm,
+  leaksOf,
   loadTeam,
   pluginListed,
   redact,
@@ -557,11 +558,7 @@ async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs 
   ]
   // FR-011: what of the project reached the model, and which keywords did not.
   const { sent, agentPrompt = '', ...stream } = s
-  const tokens = new Set(sent.match(/[A-Za-z_$][\w$]*/g) ?? [])
-  const leakedNames = [...reference].filter((n) => tokens.has(n))
-  // Names only in the agent's own prompt (Copilot's system prompt), apart.
-  const ownTokens = new Set(agentPrompt.match(/[A-Za-z_$][\w$]*/g) ?? [])
-  const leakedInAgentPrompt = [...reference].filter((n) => ownTokens.has(n) && !tokens.has(n))
+  const { leakedNames, leakedOnlyInAgentPrompt } = leaksOf(sent, agentPrompt, reference)
   const finalMap = readMap(join(repo, '.veilio/map.json'))
   const maskedKeywords = [
     ...new Set(
@@ -587,7 +584,7 @@ async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs 
     arm,
     rep,
     leakedNames,
-    leakedInAgentPrompt,
+    leakedOnlyInAgentPrompt,
     placeholdersSent: new Set(sent.match(/__[A-Z]+__\d+/g) ?? []).size,
     maskedKeywords,
     askedAgain,

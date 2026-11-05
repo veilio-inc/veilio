@@ -301,6 +301,20 @@ export function copilotSent(requests) {
   }
 }
 
+/** The project names (`reference`) that reached the model: in what it was
+ *  sent from any source, the agent's own prompt included (project text the
+ *  agent puts there, such as AGENTS.md, is a leak too); and, of those, the
+ *  ones only in the agent's own prompt (the T022 pilot's created_at). */
+export function leaksOf(sent, agentPrompt, reference) {
+  const words = (t) => new Set(t.match(/[A-Za-z_$][\w$]*/g) ?? [])
+  const inSent = words(sent)
+  const inOwn = words(agentPrompt)
+  return {
+    leakedNames: [...reference].filter((n) => inSent.has(n) || inOwn.has(n)),
+    leakedOnlyInAgentPrompt: [...reference].filter((n) => inOwn.has(n) && !inSent.has(n)),
+  }
+}
+
 /** The GitHub token out of anything the bench writes. */
 export function redact(text, token) {
   if (!token) throw new Error('no token to redact')

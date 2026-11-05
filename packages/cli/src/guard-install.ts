@@ -76,7 +76,9 @@ const COVERAGE = [
   '- a hook Copilot kills, or one that runs past its time limit, fails open: Copilot lets the raw result through;',
   '- while an edit runs, the files it changes hold placeholders on disk (a watcher may see them); if the tool never runs, until the turn ends;',
   '- a tool call that fails: its error text reaches the model unmasked (Copilot does not let a hook replace it);',
-  '- a search of file contents for a masked name finds nothing: the files hold the real name (a masked file name is reached through a link the guard makes; the links are on disk until the session ends);',
+  '- a search of file contents for a masked name finds nothing: the files hold the real name;',
+  '- a file with a masked name is reached through a link the guard makes beside it (hidden from git, removed when the session ends); a shell command may name it only to read or test it, and a patch may not delete or rename it;',
+  '- what Copilot puts in its own prompt (AGENTS.md, .github/copilot-instructions.md) reaches the model unmasked: no hook sees it;',
   '- a tool the guard does not know has its result withheld, never passed on.',
 ].join('\n')
 
