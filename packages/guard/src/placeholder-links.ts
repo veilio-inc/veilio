@@ -2,14 +2,17 @@
 //
 // On Copilot the guard cannot put a real name into a tool's arguments: they
 // are written back into the conversation history (R11). A file whose name is
-// masked could not be opened, run or edited. So, before the tool runs, each
-// masked segment of a path gets a link under its placeholder name, beside the
-// real file or folder, pointing at it; the tool works on the placeholder path
-// and the real name never enters its arguments. The links made are recorded
-// outside the project (under ~/.veilio/stash), one file each, so that parallel
-// hooks never lose one, and are removed only while still links to their
-// recorded target.
-import { randomBytes, createHash } from 'node:crypto'
+// masked could not be opened, run or edited. So, once every other check has
+// passed, each masked segment of a path the tool names gets a link under its
+// placeholder name, in the folder that path leads through, pointing at the
+// real entry beside it; the tool works on the placeholder path and the real
+// name never enters its arguments. The links made are recorded outside the
+// project (under ~/.veilio/stash), one file each, so that parallel hooks never
+// lose one; they are kept out of git while they exist (a marked block in
+// .git/info/exclude) and are removed only while still links to their target.
+import { spawnSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import {
   lstat,
   mkdir,
@@ -23,12 +26,105 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
 export const PLACEHOLDER = /__[A-Z][A-Z0-9_]*__\d+/
 
-/** One link: where it is, and the name it points at (beside it). */
+// The commands that may name a file by its placeholder (code review): test
+// runners and read-only commands, as the start of every command in a chain.
+const READS_OR_TESTS = [
+  /^npx vitest\b/,
+  /^npm (run )?test\b/,
+  /^(pnpm|yarn)( run)? test\b/,
+  /^python3? -m (unittest|pytest)\b/,
+  /^pytest\b/,
+  /^go test\b/,
+  /^cargo test\b/,
+  /^mvn( -\S+)* test\b/,
+  /^ruby -Itest\b/,
+  /^rake test\b/,
+  /^(cat|head|tail|wc|ls|grep|rg|find)\b/,
+  /^git (diff|status|log|show)\b/,
+]
+// Anything that could write, run code or rewrite the command line.
+const WRITES_OR_RUNS =
+  /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(sed|awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
+
+/** Why a shell command naming a file by its placeholder may not run, or null
+ *  when it only reads or tests. `2>&1` is not a write. */
+export function shellRefusal(command: string): string | null {
+  const c = command.replace(/\d?>&\d/g, ' ')
+  if (WRITES_OR_RUNS.test(c))
+    return 'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code'
+  for (const part of c.split(/&&|\|\||;|\|/)) {
+    const cmd = part.trim()
+    if (cmd && !READS_OR_TESTS.some((r) => r.test(cmd)))
+      return `a command that names a file by its placeholder may only read or test it, and ${cmd.split(/\s+/)[0]} is not one of those`
+  }
+  return null
+}
+
+/** Whether a patch deletes or renames a file by its placeholder name. */
+export function patchMovesPlaceholder(patch: string): boolean {
+  const headers = patch
+    .split('\n')
+    .filter((l) => /^\s*\*\*\* (Add|Update|Delete) File:|^\s*\*\*\* Move to:/.test(l))
+  const moves = headers.some((h) => /Delete File:|Move to:/.test(h))
+  return moves && headers.some((h) => PLACEHOLDER.test(h))
+}
+
+/** One link: where it is, the name it points at (beside it), who made it. */
 export type Link = { owner: number; link: string; target: string }
+/** A link to make: where, and the real name beside it. */
+export type Plan = { link: string; target: string }
+
+/** Whether `path` lies inside `realRoot` by its real path (an entry that does
+ *  not exist yet is judged by its folder's). */
+export async function insideProject(realRoot: string, path: string): Promise<boolean> {
+  const real = await realpath(path).catch(() =>
+    realpath(dirname(path)).then(
+      (d) => join(d, basename(path)),
+      () => path
+    )
+  )
+  const r = relative(realRoot, real)
+  return r !== '' && !r.startsWith('..') && !isAbsolute(r)
+}
+
+/**
+ * Follows `word` (a path as the tool names it) from `cwd`, segment by
+ * segment. A placeholder segment's real name comes from `restore` (null for
+ * one the map does not know) and must exist in the folder reached so far; the
+ * walk then goes on through the real entry. Returns the real path and the
+ * links it needs - none is made here.
+ */
+export async function resolvePlaceholders(
+  word: string,
+  cwd: string,
+  restore: (segment: string) => string | null
+): Promise<{ real: string; plan: Plan[] } | { deny: string }> {
+  let at = isAbsolute(word) ? '/' : cwd
+  const plan: Plan[] = []
+  for (const seg of word.split('/')) {
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') {
+      at = dirname(at)
+      continue
+    }
+    if (!PLACEHOLDER.test(seg)) {
+      at = join(at, seg)
+      continue
+    }
+    const real = restore(seg)
+    if (real === null || real === seg || real.includes('/'))
+      return { deny: `${seg} is not a name Veilio can put back` }
+    if (!(await lstat(join(at, real)).catch(() => null)))
+      return { deny: `nothing named ${seg} is in that folder` }
+    plan.push({ link: join(at, seg), target: real })
+    at = join(at, real)
+  }
+  return { real: at, plan }
+}
 
 const entryFile = (dir: string, link: string) =>
   join(dir, `${createHash('sha256').update(link).digest('hex').slice(0, 24)}.json`)
@@ -40,7 +136,7 @@ async function record(dir: string, entry: Link): Promise<void> {
   await rename(temp, entryFile(dir, entry.link))
 }
 
-/** The links recorded in `dir`. */
+/** The links recorded in `dir`; [] when there are none. */
 export async function readLinks(dir: string): Promise<Link[]> {
   const out: Link[] = []
   for (const name of await readdir(dir).catch(() => [] as string[])) {
@@ -61,92 +157,139 @@ export async function readLinks(dir: string): Promise<Link[]> {
   return out
 }
 
+const isOurLink = async (link: string, target: string) =>
+  (await lstat(link).catch(() => null))?.isSymbolicLink() === true &&
+  (await readlink(link).catch(() => null)) === target
+
 /**
- * Links every placeholder segment of `words` (paths, as a tool's arguments
- * hold them) beside each project entry with that segment's real name. A
- * segment's real name comes from `restore`, which returns null for one the
- * map does not know. Refused: an unknown placeholder, a name no tracked file
- * or folder has, a target outside the project, anything already under the
- * placeholder name that is not this same link.
+ * Makes the links of `plans`. Every one is checked first (a target inside the
+ * project, nothing else under the placeholder name), so a refusal makes none.
+ * A link already there to the same target is reused; one another hook made in
+ * the same moment (EEXIST) too.
  */
-export async function linkPlaceholders(
-  words: readonly string[],
-  o: {
-    root: string
-    files: readonly string[]
-    restore: (segment: string) => string | null
-    dir: string
-    owner?: number
-  }
-): Promise<{ ok: true } | { deny: string }> {
+export async function makeLinks(
+  plans: readonly Plan[],
+  o: { root: string; dir: string; owner?: number }
+): Promise<{ made: Plan[] } | { deny: string }> {
   const realRoot = await realpath(o.root).catch(() => o.root)
-  const segments = new Map<string, string>()
-  for (const word of words)
-    for (const seg of word.split('/'))
-      if (PLACEHOLDER.test(seg) && !segments.has(seg)) {
-        const real = o.restore(seg)
-        if (real === null || real === seg || real.includes('/'))
-          return { deny: `${seg} is not a name Veilio can put back` }
-        segments.set(seg, real)
-      }
-  for (const [seg, real] of segments) {
-    // Every folder that holds an entry under the real name.
-    const dirs = new Set<string>()
-    for (const file of o.files) {
-      const parts = file.split('/')
-      parts.forEach((part, i) => part === real && dirs.add(parts.slice(0, i).join('/')))
-    }
-    if (dirs.size === 0) return { deny: `no file or folder in the project is named ${seg}` }
-    // shortcut: a name held by many entries is refused, not linked everywhere; raise if real projects hit it.
-    if (dirs.size > 50) return { deny: `too many files in the project are named ${seg}` }
-    for (const d of dirs) {
-      const link = join(o.root, d, seg)
-      const target = join(o.root, d, real)
-      const r = relative(realRoot, await realpath(target).catch(() => '/'))
-      if (r === '' || r.startsWith('..') || isAbsolute(r))
-        return { deny: `${seg} leads outside the project` }
-      const there = await lstat(link).catch(() => null)
-      if (there) {
-        if (there.isSymbolicLink() && (await readlink(link)) === real) continue
-        return { deny: `something already exists under the name ${seg}, so it is not linked` }
-      }
-      // Recorded first: a link made is never one nobody knows of.
-      await record(o.dir, { owner: o.owner ?? process.ppid, link, target: real })
-      await symlink(real, link)
+  const todo: Plan[] = []
+  for (const p of new Map(plans.map((p) => [p.link, p])).values()) {
+    const name = basename(p.link)
+    if (!(await insideProject(realRoot, join(dirname(p.link), p.target))))
+      return { deny: `${name} leads outside the project` }
+    const there = await lstat(p.link).catch(() => null)
+    if (!there) todo.push(p)
+    else if (!(await isOurLink(p.link, p.target)))
+      return { deny: `something already exists under the name ${name}, so it is not linked` }
+  }
+  const made: Plan[] = []
+  for (const p of todo) {
+    // Recorded first: a link made is never one nobody knows of.
+    await record(o.dir, { owner: o.owner ?? process.ppid, link: p.link, target: p.target })
+    try {
+      await symlink(p.target, p.link)
+      made.push(p)
+    } catch (err) {
+      if ((err as { code?: string }).code === 'EEXIST' && (await isOurLink(p.link, p.target)))
+        continue
+      await unmakeLinks(made, o)
+      await rm(entryFile(o.dir, p.link), { force: true })
+      return { deny: `${basename(p.link)} could not be linked` }
     }
   }
-  return { ok: true }
+  if (made.length) syncExclude(o.root, o.dir, await readLinks(o.dir))
+  return { made }
+}
+
+/** Removes links this call made, for a call refused after they were made. */
+export async function unmakeLinks(
+  made: readonly Plan[],
+  o: { root: string; dir: string }
+): Promise<void> {
+  for (const p of made) {
+    if (await isOurLink(p.link, p.target)) await rm(p.link)
+    await rm(entryFile(o.dir, p.link), { force: true })
+  }
+  if (made.length) syncExclude(o.root, o.dir, await readLinks(o.dir))
+}
+
+/**
+ * The session's links, written into .git/info/exclude inside a block of its
+ * own, so `git status` lists none and `git add` refuses them; only that block
+ * is ever touched, and it goes when the session has no link left.
+ */
+function syncExclude(root: string, dir: string, links: readonly Link[]): void {
+  const git = spawnSync('git', ['rev-parse', '--show-toplevel', '--git-path', 'info/exclude'], {
+    cwd: root,
+    encoding: 'utf8',
+  })
+  if (git.status !== 0) return
+  const [top, path] = git.stdout.trim().split('\n')
+  if (!top || !path) return
+  const file = isAbsolute(path) ? path : join(root, path)
+  const begin = `# veilio-guard links (session ${basename(dir)})`
+  const end = `# end veilio-guard links (session ${basename(dir)})`
+  let text = ''
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    // No exclude file yet.
+  }
+  const start = text.indexOf(`${begin}\n`)
+  if (start !== -1) {
+    const stop = text.indexOf(`${end}\n`, start)
+    if (stop === -1) return // a block someone edited: left as it is
+    text = text.slice(0, start) + text.slice(stop + end.length + 1)
+  }
+  if (links.length) {
+    const lines = links.map((l) => `/${relative(top, l.link).split('\\').join('/')}`)
+    text += `${text === '' || text.endsWith('\n') ? '' : '\n'}${begin}\n${lines.join('\n')}\n${end}\n`
+  }
+  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`
+  writeFileSync(temp, text)
+  renameSync(temp, file)
 }
 
 /** A link a tool replaced with a file of its own (it wrote a new file and
- *  renamed it over the link): its content goes onto the real file, and the
- *  link comes back, so the restore after the tool acts on the real file. */
-export async function relinkReplaced(dir: string): Promise<void> {
-  for (const e of await readLinks(dir)) {
+ *  renamed it over the link): that file's text goes onto the real file only
+ *  through `check` (the strict restore), and the link comes back. Refused, the
+ *  text is not written: the real file keeps what it held, and the restore
+ *  after the tool puts it back. */
+export async function relinkReplaced(
+  links: readonly Link[],
+  check: (text: string) => Promise<{ text: string } | { deny: string }>
+): Promise<{ path: string; reason: string }[]> {
+  const refused: { path: string; reason: string }[] = []
+  for (const e of links) {
     const st = await lstat(e.link).catch(() => null)
     if (!st || st.isSymbolicLink() || !st.isFile()) continue
-    const target = join(dirname(e.link), e.target)
-    await writeFile(target, await readFile(e.link))
+    const r = await check(await readFile(e.link, 'utf8'))
+    if ('deny' in r) refused.push({ path: e.link, reason: r.deny })
+    else await writeFile(join(dirname(e.link), e.target), r.text)
     await rm(e.link)
     await symlink(e.target, e.link)
   }
+  return refused
 }
 
 /** Removes the links of `dir` whose owner `owns` accepts, each only while it
  *  is still a link to its recorded target; anything else there is left. */
-export async function removeLinks(dir: string, owns: (owner: number) => boolean): Promise<void> {
-  for (const e of await readLinks(dir)) {
+export async function removeLinks(
+  dir: string,
+  owns: (owner: number) => boolean,
+  root: string
+): Promise<void> {
+  const links = await readLinks(dir)
+  if (!links.length) return
+  for (const e of links) {
     if (!owns(e.owner)) continue
-    const st = await lstat(e.link).catch(() => null)
-    if (st?.isSymbolicLink() && (await readlink(e.link)) === e.target) await rm(e.link)
+    if (await isOurLink(e.link, e.target)) await rm(e.link)
     await rm(entryFile(dir, e.link), { force: true })
   }
+  syncExclude(root, dir, await readLinks(dir))
   await rmdir(dir).catch(() => undefined) // only when empty
 }
 
-/** The links of `dir`, as absolute link path → absolute real path. */
-export async function linkMap(dir: string): Promise<Map<string, string>> {
-  return new Map(
-    (await readLinks(dir)).map((e) => [resolve(e.link), join(dirname(e.link), e.target)])
-  )
-}
+/** The links, as link path → real path. */
+export const linkMap = (links: readonly Link[]): Map<string, string> =>
+  new Map(links.map((e) => [e.link, join(dirname(e.link), e.target)]))

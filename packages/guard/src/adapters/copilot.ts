@@ -9,10 +9,9 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
 import type { Answer, Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
@@ -29,7 +28,20 @@ import {
   type Stash,
 } from '../restore-on-disk.ts'
 import { hasDestroyed, loadSession, startSession, updateSession } from '../session-state.ts'
-import { linkMap, linkPlaceholders, relinkReplaced, removeLinks } from '../placeholder-links.ts'
+import {
+  PLACEHOLDER,
+  insideProject,
+  linkMap,
+  makeLinks,
+  patchMovesPlaceholder,
+  readLinks,
+  relinkReplaced,
+  removeLinks,
+  resolvePlaceholders,
+  shellRefusal,
+  unmakeLinks,
+  type Plan,
+} from '../placeholder-links.ts'
 
 export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
   'session-start': ['allow'],
@@ -128,7 +140,6 @@ export function format(answer: Answer, payload: unknown): unknown {
   }
 }
 
-const PLACEHOLDER = /__[A-Z][A-Z0-9_]*__\d+/
 // The tools mapped below; any other one's result is withheld.
 const KNOWN = new Set(['view', 'rg', 'glob', 'bash', 'edit', 'create', 'apply_patch'])
 
@@ -247,18 +258,9 @@ export async function run(payload: unknown): Promise<Answer> {
   // written: judged on real paths, so a symlinked folder that leads out of the
   // project is outside it (code review).
   const realRoot = await realpath(g.root).catch(() => g.root)
-  const real = async (path: string) =>
-    realpath(path).catch(() =>
-      realpath(dirname(path)).then(
-        (d) => join(d, basename(path)),
-        () => resolve(path)
-      )
-    )
   const inProject = async (before: Stash) => {
-    for (const path of before.keys()) {
-      const r = relative(realRoot, await real(resolve(path)))
-      if (r === '' || r.startsWith('..') || isAbsolute(r)) return false
-    }
+    for (const path of before.keys())
+      if (!(await insideProject(realRoot, resolve(path)))) return false
     return true
   }
   // The check a written file passes before its real names go back (R11): the
@@ -295,7 +297,7 @@ export async function run(payload: unknown): Promise<Answer> {
   if (at === 'turn-end') {
     await sweepStashes(stashDir, checkFor, mine, inProject, { temps: true })
     // The model uses the links across turns: they go when the session ends.
-    if ('reason' in p) await removeLinks(linksDir, (owner) => mine(owner))
+    if ('reason' in p) await removeLinks(linksDir, (owner) => mine(owner), g.root)
     return { kind: 'allow' }
   }
 
@@ -312,7 +314,7 @@ export async function run(payload: unknown): Promise<Answer> {
     for (const name of await readdir(stashes).catch(() => [] as string[]))
       if (name.endsWith('.stash'))
         await sweepStashes(join(stashes, name), checkFor, dead, inProject)
-      else if (name.endsWith('.links')) await removeLinks(join(stashes, name), dead)
+      else if (name.endsWith('.links')) await removeLinks(join(stashes, name), dead, g.root)
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -372,29 +374,32 @@ export async function run(payload: unknown): Promise<Answer> {
     // What this session destroyed counts in the checks below (a placeholder
     // standing for it is never put back).
     recall([typeof args === 'string' ? args : JSON.stringify(args ?? null)])
-    // A path holding placeholders gets its links first (R13), so every check
-    // below judges the real file the links lead to.
+    // A path holding placeholders is followed to its real file (R13); the
+    // links it needs are made only once every check below has passed.
     const named = placeholderPaths(tool, args, cwd)
-    if (named.length) {
-      const files = await nodeIO.list?.(g.root)
-      if (!files)
-        return {
-          kind: 'refuse',
-          reason:
-            "Veilio refused this: it names a masked file, and the project's files cannot be listed.",
-        }
-      const linked = await linkPlaceholders(named, {
-        root: g.root,
-        files,
-        dir: linksDir,
-        restore: (seg) => {
-          const r = g.restoreWritten(seg, '')
-          return 'deny' in r ? null : r.text
-        },
+    const plans: Plan[] = []
+    for (const word of named) {
+      const walk = await resolvePlaceholders(word, cwd, (seg) => {
+        const r = g.restoreWritten(seg, '')
+        return 'deny' in r ? null : r.text
       })
-      if ('deny' in linked)
-        return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
+      if ('deny' in walk) return { kind: 'refuse', reason: `Veilio refused this: ${walk.deny}.` }
+      // Raw-only is judged by the core check below, on the restored path's real file.
+      plans.push(...walk.plan)
     }
+    if (named.length && tool === 'bash') {
+      const why = shellRefusal(String((args as Payload | null)?.command ?? ''))
+      if (why)
+        return { kind: 'refuse', reason: `Veilio refused this: ${why}. Ask the user to run it.` }
+    }
+    if (tool === 'apply_patch' && typeof args === 'string' && patchMovesPlaceholder(args))
+      return {
+        kind: 'refuse',
+        reason:
+          'Veilio cannot delete or rename a file by its placeholder name; ask the user to do it.',
+      }
+    const link = async (): Promise<{ made: Plan[] } | { deny: string }> =>
+      plans.length ? makeLinks(plans, { root: g.root, dir: linksDir }) : { made: [] }
     const events = eventsOf(tool, args, cwd)
     if (events === null)
       return {
@@ -425,16 +430,12 @@ export async function run(payload: unknown): Promise<Answer> {
           reason:
             'Veilio refused this: it holds a placeholder, and on Copilot the real name cannot be put into a command or a tool it cannot follow. Ask the user to run it.',
         }
+      const linked = await link()
+      if ('deny' in linked)
+        return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
       return { kind: 'allow' }
     }
     if (writes.length > 0) {
-      // A placeholder path that leads to no file (R13 links only what exists).
-      if (writes.some((path) => PLACEHOLDER.test(path) && !existsSync(path)))
-        return {
-          kind: 'refuse',
-          reason:
-            'Veilio refused this: a path it writes holds a placeholder, which would become a file under that name. Use the path as it is shown in the project.',
-        }
       // Only a file in the project is masked and restored (code review).
       if (!(await inProject(new Map(writes.map((w) => [w, { original: null, baseline: null }])))))
         return {
@@ -442,6 +443,11 @@ export async function run(payload: unknown): Promise<Answer> {
           reason:
             'Veilio refused this edit: it writes a file outside the project, which Veilio cannot restore.',
         }
+      // Every check passed: the links (R13), then the files masked for the tool.
+      const linked = await link()
+      if ('deny' in linked)
+        return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
+      const made = linked.made
       // The edit's text matches the file as the model saw it: masked (R11).
       let stashed: Awaited<ReturnType<typeof stashBefore>>
       try {
@@ -450,6 +456,7 @@ export async function run(payload: unknown): Promise<Answer> {
         )
       } catch (err) {
         // stashBefore undoes its own work when cut short (security review).
+        await unmakeLinks(made, { root: g.root, dir: linksDir })
         return {
           kind: 'refuse',
           reason: `Veilio refused this edit: ${err instanceof Error ? err.message : 'its files could not be prepared'}.`,
@@ -461,12 +468,16 @@ export async function run(payload: unknown): Promise<Answer> {
         // Refused, so the tool will not run: its files go back now.
         await restoreOnDisk(stashed, putBack)
         await dropStash(stash)
+        await unmakeLinks(made, { root: g.root, dir: linksDir })
         return {
           kind: 'refuse',
           reason: 'Veilio could not save what this session must keep redacted.',
         }
       }
+      return { kind: 'allow' }
     }
+    const linked = await link()
+    if ('deny' in linked) return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
     return { kind: 'allow' }
   }
 
@@ -475,9 +486,16 @@ export async function run(payload: unknown): Promise<Answer> {
   const text = result.textResultForLlm
   if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
   const writes = writtenPaths(tool, args, cwd)
-  // A tool that replaced a link with its own file: back onto the real file.
-  await relinkReplaced(linksDir)
-  let notes: string[] = []
+  // The session's links, read once ([] when the folder is absent). A tool
+  // that replaced one with its own file: back onto the real file, only
+  // through the strict restore.
+  const links = await readLinks(linksDir)
+  const relinked = links.length
+    ? await relinkReplaced(links, (t) => restoreCheck(loaded.state)('', t, ''))
+    : []
+  let notes: string[] = relinked.map(
+    (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
+  )
   let restored = false
   if (writes && writes.length > 0) {
     const before = await readStash(stash)
@@ -491,9 +509,12 @@ export async function run(payload: unknown): Promise<Answer> {
     // Only once every file is done: a restore cut short is finished at the turn's end.
     await dropStash(stash)
     restored = true
-    notes = r.putBack.map(
-      (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
-    )
+    notes = [
+      ...notes,
+      ...r.putBack.map(
+        (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
+      ),
+    ]
   }
   recall([text])
   // An rg call whose paths could not be read (refused before it ran, unless
@@ -553,16 +574,23 @@ export async function run(payload: unknown): Promise<Answer> {
       let boundary = true
       // A line listing a link (R13) beside the same line for its real file is
       // the same match twice: the link's is dropped.
-      const links = await linkMap(linksDir)
+      const linkTo = linkMap(links)
       const lines = new Set(text.split('\n'))
       const twin = (line: string) => {
         const path = fileOfLine(line.trim())
-        const real = path === null ? undefined : links.get(abs(path))
+        const real = path === null ? undefined : linkTo.get(abs(path))
         if (real === undefined) return false
         return lines.has(line.replace(path!, isAbsolute(path!) ? real : relative(cwd, real)))
       }
+      // A twin heading (rg heading mode) drops its whole block, to the next blank line.
+      let twinBlock = false
       for (const line of text.split('\n')) {
-        if (twin(line)) continue
+        if (twinBlock && line.trim() !== '') continue
+        twinBlock = false
+        if (twin(line)) {
+          twinBlock = tool === 'rg' && fileOfLine(line.trim()) === line.trim()
+          continue
+        }
         if (Date.now() > deadline)
           return {
             kind: 'withhold',

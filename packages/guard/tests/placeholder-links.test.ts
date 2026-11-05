@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -18,7 +19,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Adapter } from '../src/hook/adapter.ts'
 import { linksDirFor } from '../src/adapters/copilot.ts'
-import { linkPlaceholders } from '../src/placeholder-links.ts'
+import { makeLinks, relinkReplaced, resolvePlaceholders } from '../src/placeholder-links.ts'
 
 // Spec 069 research R13: on Copilot the guard cannot put a real name into a
 // tool's arguments (R11), so a file whose name is masked could not be opened,
@@ -76,6 +77,8 @@ beforeEach(async () => {
         __PKG__9: 'vellumGate',
         __PKG__20: 'brineVault',
         __PKG__21: 'id_rsa',
+        __PKG__30: 'index',
+        __PKG__22: 'creds',
       },
     })
   )
@@ -84,6 +87,8 @@ beforeEach(async () => {
   write('lib/vellumGate/vellumExpiry.ts', `export const gate = new ${CANARY}()\n`)
   write('brineVault/.env', 'API_KEY=AKIAIOSFODNN7EXAMPLE\n')
   write('keys/id_rsa', 'PRIVATE KEY MATERIAL\n')
+  symlinkSync('../keys/id_rsa', join(root, 'src', 'creds.ts'))
+  for (const pkg of ['a', 'b', 'c']) write(`packages/${pkg}/index.ts`, `export const ${pkg} = 1\n`)
   execFileSync('git', ['add', '-A'], { cwd: root })
   execFileSync('git', ['add', '-f', 'brineVault/.env', 'keys/id_rsa'], { cwd: root })
   copilot = (await import('../src/adapters/copilot.ts')) as Adapter
@@ -113,12 +118,56 @@ describe('placeholder-named links (R13)', () => {
     expect(readFileSync(join(root, 'lib', '__PKG__9', '__PKG__16.ts'), 'utf8')).toContain('gate')
   })
 
-  it('a shell command whose placeholders are all file names may run (the pilot test command)', async () => {
+  it('a test run on a file named by its placeholder may run', async () => {
     const a = await pre('bash', {
-      command: 'npx vitest run --root gateway tests/__PKG__16.test.ts',
+      command: 'npx vitest run gateway/tests/__PKG__16.test.ts 2>&1 | tail -20',
     })
     expect(a.kind).toBe('allow')
     expect(isLink(join(root, 'gateway', 'tests', '__PKG__16.test.ts'))).toBe(true)
+  })
+
+  // Code review: links only along the path the tool names, from its own folder.
+  it('a path is linked only where it leads: from its own folder, not beside every file of that name', async () => {
+    // --root moves the folder the test runner reads from; the guard follows
+    // the words as written, so the file is not found and nothing is linked.
+    const a = await pre('bash', {
+      command: 'npx vitest run --root gateway tests/__PKG__16.test.ts',
+    })
+    expect(a.kind).toBe('refuse')
+    expect(existsSync(join(root, 'gateway', 'tests', '__PKG__16.test.ts'))).toBe(false)
+    const b = await pre('view', { path: 'packages/b/__PKG__30.ts' })
+    expect(b.kind).toBe('allow')
+    expect(isLink(join(root, 'packages', 'b', '__PKG__30.ts'))).toBe(true)
+    expect(existsSync(join(root, 'packages', 'a', '__PKG__30.ts'))).toBe(false)
+    expect(existsSync(join(root, 'packages', 'c', '__PKG__30.ts'))).toBe(false)
+  })
+
+  it('a shell command naming a file by its placeholder runs only if it reads or tests', async () => {
+    const refused = [
+      'git commit -m "fix __PKG__16.ts" src/__PKG__16.ts',
+      'cat src/__PKG__16.ts > out.txt',
+      'cat src/__PKG__16.ts >> out.txt',
+      'cat src/__PKG__16.ts | tee out.txt',
+      "sed -i 's/a/b/' src/__PKG__16.ts",
+      'perl -pi -e s/a/b/ src/__PKG__16.ts',
+      'python3 -c \'open("src/__PKG__16.ts")\'',
+      'node -e x src/__PKG__16.ts',
+      'find src -name __PKG__16.ts -delete',
+      'find src/__PKG__16.ts -exec rm {} ;',
+      'cat $(echo src/__PKG__16.ts)',
+      'cd src && cat __PKG__16.ts',
+      'rm src/__PKG__16.ts',
+    ]
+    for (const command of refused) {
+      expect((await pre('bash', { command })).kind, command).toBe('refuse')
+      expect(existsSync(join(root, 'src', '__PKG__16.ts')), command).toBe(false)
+    }
+    for (const command of [
+      'cat src/__PKG__16.ts | wc -l',
+      'grep -n class src/__PKG__16.ts && git diff src/__PKG__16.ts',
+      'head -5 src/__PKG__16.ts; ls src',
+    ])
+      expect((await pre('bash', { command })).kind, command).toBe('allow')
   })
 
   it('a shell command with a placeholder that names no file is still refused', async () => {
@@ -140,6 +189,32 @@ describe('placeholder-named links (R13)', () => {
     const b = await pre('view', { path: 'keys/__PKG__21' })
     expect(b.kind).toBe('refuse')
     expect(reason(b)).toMatch(/keeps|away from the model/)
+    // A refused call makes no link (code review).
+    expect(existsSync(join(root, 'keys', '__PKG__21'))).toBe(false)
+    expect(existsSync(join(root, '__PKG__20'))).toBe(false)
+    expect((await pre('bash', { command: 'cd keys && cat __PKG__21' })).kind).toBe('refuse')
+    expect((await pre('bash', { command: 'cat keys/__PKG__21' })).kind).toBe('refuse')
+    expect(existsSync(join(root, 'keys', '__PKG__21'))).toBe(false)
+  })
+
+  it('a placeholder name for a tracked link to a raw-only file is refused: the walk is judged on where it leads', async () => {
+    const a = await pre('view', { path: 'src/__PKG__22.ts' })
+    expect(a.kind).toBe('refuse')
+    expect(existsSync(join(root, 'src', '__PKG__22.ts'))).toBe(false)
+  })
+
+  it('a replaced link whose text the check refuses: that text is never written to the real file', async () => {
+    const link = join(root, 'src', '__PKG__16.ts')
+    const real = join(root, 'src', 'vellumExpiry.ts')
+    const before = readFileSync(real, 'utf8')
+    writeFileSync(link, 'refused text\n') // a regular file where the link was
+    const refused = await relinkReplaced(
+      [{ owner: process.pid, link, target: 'vellumExpiry.ts' }],
+      async () => ({ deny: 'not in the map' })
+    )
+    expect(refused).toEqual([{ path: link, reason: 'not in the map' }])
+    expect(readFileSync(real, 'utf8')).toBe(before)
+    expect(readlinkSync(link)).toBe('vellumExpiry.ts')
   })
 
   it('a link that would lead outside the project is refused', async () => {
@@ -147,12 +222,11 @@ describe('placeholder-named links (R13)', () => {
     try {
       writeFileSync(join(away, 'vellumExpiry.ts'), 'outside\n')
       symlinkSync(away, join(root, 'vendor'))
-      const r = await linkPlaceholders(['vendor/__PKG__16.ts'], {
-        root,
-        files: ['vendor/vellumExpiry.ts'],
-        dir: linksDirFor(root, 's1'),
-        restore: (seg) => seg.replace('__PKG__16', 'vellumExpiry'),
-      })
+      const walk = await resolvePlaceholders('vendor/__PKG__16.ts', root, (seg) =>
+        seg.replace('__PKG__16', 'vellumExpiry')
+      )
+      if ('deny' in walk) throw new Error(walk.deny)
+      const r = await makeLinks(walk.plan, { root, dir: linksDirFor(root, 's1') })
       expect(r).toEqual({ deny: expect.stringMatching(/outside the project/) })
       expect(existsSync(join(away, '__PKG__16.ts'))).toBe(false)
     } finally {
@@ -171,6 +245,64 @@ describe('placeholder-named links (R13)', () => {
   it('an existing link to the same file is reused', async () => {
     await pre('view', { path: 'src/__PKG__16.ts' })
     expect((await pre('view', { path: 'src/__PKG__16.ts' })).kind).toBe('allow')
+  })
+
+  // Code review: two hooks of one turn link the same path at once.
+  it('two hooks making the same link at once both succeed', async () => {
+    const walk = await resolvePlaceholders('src/__PKG__16.ts', root, (seg) =>
+      seg.replace('__PKG__16', 'vellumExpiry')
+    )
+    if ('deny' in walk) throw new Error(walk.deny)
+    const dir = linksDirFor(root, 's1')
+    const both = await Promise.all([
+      makeLinks(walk.plan, { root, dir }),
+      makeLinks(walk.plan, { root, dir }),
+    ])
+    for (const r of both) expect(r).not.toHaveProperty('deny')
+    expect(readlinkSync(join(root, 'src', '__PKG__16.ts'))).toBe('vellumExpiry.ts')
+  })
+
+  it('an edit refused after its links were made (the session could not be saved) takes them away again', async () => {
+    const sessions = join(root, '.veilio', 'sessions')
+    chmodSync(sessions, 0o555)
+    try {
+      const path = join(root, 'src', '__PKG__16.ts')
+      const a = await pre('edit', { path, old_str: 'export class __CLS__1 {}', new_str: 'x' })
+      expect(a.kind).toBe('refuse')
+      expect(existsSync(path)).toBe(false)
+      expect(readFileSync(join(root, 'src', 'vellumExpiry.ts'), 'utf8')).toContain(CANARY)
+    } finally {
+      chmodSync(sessions, 0o755)
+    }
+  })
+
+  it('a patch that deletes or renames a file by its placeholder name is refused', async () => {
+    for (const patch of [
+      `*** Begin Patch\n*** Delete File: ${root}/src/__PKG__16.ts\n*** End Patch\n`,
+      `*** Begin Patch\n*** Update File: ${root}/src/__PKG__16.ts\n*** Move to: ${root}/src/other.ts\n@@\n-a\n+b\n*** End Patch\n`,
+      `*** Begin Patch\n*** Update File: ${root}/src/vellumExpiry.ts\n*** Move to: ${root}/src/__PKG__16.ts\n@@\n-a\n+b\n*** End Patch\n`,
+    ]) {
+      const a = await pre('apply_patch', patch)
+      expect(a.kind).toBe('refuse')
+      expect(reason(a)).toMatch(/delete or rename a file by its placeholder name/)
+      expect(existsSync(join(root, 'src', '__PKG__16.ts'))).toBe(false)
+    }
+  })
+
+  // Code review: the links are kept out of git while they exist.
+  it('a link is hidden from git while it exists, and the exclude block goes with it', async () => {
+    writeFileSync(join(root, '.git', 'info', 'exclude'), '# mine\n*.log\n')
+    await pre('view', { path: 'src/__PKG__16.ts' })
+    const status = execFileSync('git', ['status', '--porcelain', '-uall'], {
+      cwd: root,
+      encoding: 'utf8',
+    })
+    expect(status).not.toContain('__PKG__16')
+    const add = spawnSync('git', ['add', 'src/__PKG__16.ts'], { cwd: root, encoding: 'utf8' })
+    expect(add.status).not.toBe(0)
+    expect(add.stderr).toMatch(/ignored/)
+    await copilot.run(recorded('sessionEnd'))
+    expect(readFileSync(join(root, '.git', 'info', 'exclude'), 'utf8')).toBe('# mine\n*.log\n')
   })
 
   it('a new file under a placeholder name is still refused', async () => {
@@ -213,6 +345,18 @@ describe('placeholder-named links (R13)', () => {
     expect(readFileSync(join(root, 'src', 'vellumExpiry.ts'), 'utf8')).toBe(
       `export class ${CANARY} { y = 2 }\n`
     )
+    expect(isLink(path)).toBe(true)
+  })
+
+  it('a replaced link whose content cannot be restored puts the real file back, never raw', async () => {
+    const path = join(root, 'src', '__PKG__16.ts')
+    const original = readFileSync(join(root, 'src', 'vellumExpiry.ts'), 'utf8')
+    const args = { path, old_str: 'export class __CLS__1 {}', new_str: 'x' }
+    expect((await pre('edit', args)).kind).toBe('allow')
+    writeFileSync(join(root, 'src', '.tmp-edit'), 'export class __FN__99 {}\n')
+    renameSync(join(root, 'src', '.tmp-edit'), path)
+    await post('edit', args, `Edited ${path}`)
+    expect(readFileSync(join(root, 'src', 'vellumExpiry.ts'), 'utf8')).toBe(original)
     expect(isLink(path)).toBe(true)
   })
 
@@ -266,5 +410,34 @@ describe('placeholder-named links (R13)', () => {
     const only = `${root}/src/__PKG__16.ts:1:export class ${CANARY} {}`
     const b = await post('rg', { ...args, paths: 'src/__PKG__16.ts' }, only)
     expect(JSON.stringify(copilot.format(b, recorded('postToolUse-rg')))).toMatch(/export class/)
+  })
+
+  it('in rg heading mode a link heading beside its real file drops its whole block', async () => {
+    await pre('view', { path: 'src/__PKG__16.ts' })
+    const args = { pattern: 'class', paths: 'src', output_mode: 'content' }
+    const headed = [
+      'src/vellumExpiry.ts',
+      `1:export class ${CANARY} {}`,
+      '',
+      'src/__PKG__16.ts',
+      `1:export class ${CANARY} {}`,
+      '2:twin-block-second-line',
+    ].join('\n')
+    const a = await post('rg', args, headed)
+    const out = JSON.stringify(copilot.format(a, recorded('postToolUse-rg')))
+    expect(out.match(/export class/g)).toHaveLength(1)
+    expect(out).not.toContain('twin-block-second-line')
+  })
+
+  it('in rg heading mode a link heading to a raw-only file drops its block', async () => {
+    write('keys/notes.txt', 'x\n')
+    symlinkSync('id_rsa', join(root, 'keys', '__PKG__21'))
+    const args = { pattern: 'KEY', paths: 'keys', output_mode: 'content' }
+    const a = await post(
+      'rg',
+      args,
+      ['keys/__PKG__21', '1:PRIVATE KEY MATERIAL-raw-line'].join('\n')
+    )
+    expect(JSON.stringify(copilot.format(a, recorded('postToolUse-rg')))).not.toContain('raw-line')
   })
 })
