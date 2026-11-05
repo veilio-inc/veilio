@@ -168,6 +168,27 @@ describe('Copilot: before a tool', () => {
     expect((await answer(payload)).answer.kind).toBe('refuse')
   })
 
+  it('an unknown tool cannot rename itself or hide a path under a reserved key', async () => {
+    for (const toolArgs of [
+      { tool: 'Read', file_path: join(root, '.env') },
+      { tool_use_id: join(root, '.env') },
+      { consent: join(root, '.env') },
+    ]) {
+      const payload = recorded('preToolUse-view', (p) => {
+        p.toolName = 'mystery_reader'
+        p.toolArgs = toolArgs
+      })
+      expect((await answer(payload)).answer.kind, JSON.stringify(toolArgs)).toBe('refuse')
+    }
+  })
+
+  it('a patch whose files cannot be named is refused before it runs', async () => {
+    const payload = recorded('preToolUse-apply_patch', (p) => {
+      p.toolArgs = `*** Begin Patch\n*** update file: ${root}/.env\n+X=1\n*** End Patch\n`
+    })
+    expect((await answer(payload)).answer.kind).toBe('refuse')
+  })
+
   it('a read of .env is refused', async () => {
     const payload = recorded('preToolUse-view', (p) => {
       p.toolArgs = { path: join(root, '.env') }

@@ -140,14 +140,9 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
       // A tool with no mapping is checked as a tool with no policy: any
       // path-like argument naming a raw-only file refuses it (security review).
       // Prefixed so it can never be read as one of Claude Code's own tools.
-      return [
-        {
-          tool: `copilot:${tool}`,
-          ...(args !== null && typeof args === 'object' && !Array.isArray(args)
-            ? (args as Payload)
-            : { input: args }),
-        },
-      ]
+      // The arguments sit under one key, so none can stand in for the
+      // event's own fields (`tool`, or a key the guard skips).
+      return [{ tool: `copilot:${tool}`, input: args }]
   }
 }
 
@@ -264,6 +259,12 @@ export async function run(payload: unknown): Promise<Answer> {
       if ('deny' in checked) return { kind: 'refuse', reason: checked.deny }
     }
     const writes = writtenPaths(tool, args, cwd)
+    // A patch whose files cannot be named was checked against none of them.
+    if (writes === null && tool === 'apply_patch')
+      return {
+        kind: 'refuse',
+        reason: 'Veilio refused this patch: it cannot tell which files it writes.',
+      }
     if (writes === null) {
       // The files it writes cannot be named, so they could not be restored:
       // with a placeholder in it, it would write the placeholder (R11).

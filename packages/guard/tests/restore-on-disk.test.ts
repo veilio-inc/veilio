@@ -58,6 +58,14 @@ describe('writtenPaths: the files a tool call writes', () => {
     expect(
       writtenPaths('apply_patch', '*** Begin Patch\n*** Update File:\n*** End Patch\n', cwd)
     ).toBeNull()
+    // Any case: a header the patch tool may accept is never skipped.
+    expect(
+      writtenPaths(
+        'apply_patch',
+        '*** Begin Patch\n*** update file: src/a.ts\n*** End Patch\n',
+        cwd
+      )
+    ).toBeNull()
   })
 
   it('edit and create: their path, made absolute', () => {

@@ -14,7 +14,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 
 const HEADER = /^\s*\*\*\* (?:Add File|Update File|Delete File|Move to): *(\S.*?)\s*$/
 // A line that mentions a header keyword at all: each one must parse as a header.
-const HEADER_LIKE = /^\s*\*{3}\s*(?:Add|Update|Delete)\s*File\b|^\s*\*{3}\s*Move\s*to\b/
+const HEADER_LIKE = /^\s*\*{3}\s*(?:Add|Update|Delete)\s*File\b|^\s*\*{3}\s*Move\s*to\b/i
 // Tools that read only: nothing to restore after them.
 const READ_ONLY = new Set(['view', 'rg', 'glob', 'grep'])
 
