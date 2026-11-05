@@ -16,6 +16,7 @@ const CORE = [
   'paths',
   'policy',
   'rules',
+  'saved-index',
   'scrub',
   'ui',
 ]
@@ -44,7 +45,7 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 describe('sync-guard-core', () => {
-  it('copies the 12 core files byte for byte and points engine.ts at the vendored engine', () => {
+  it('copies the 13 core files byte for byte and points engine.ts at the vendored engine', () => {
     expect(run()).toBe(0)
     for (const f of CORE)
       expect(readFileSync(join(root, DEST, `${f}.ts`), 'utf8')).toBe(`// ${f}\n`)

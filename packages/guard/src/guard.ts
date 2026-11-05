@@ -22,6 +22,7 @@ import {
 } from './mapfile.ts'
 import { isRawOnly, pathsInCommand } from './paths.ts'
 import { bounded, LATE, ProjectIndex } from './index.ts'
+import { decodeSavedIndex, encodeSavedIndex } from './saved-index.ts'
 import {
   argumentPolicy,
   isSourcePath,
@@ -94,6 +95,11 @@ function rewriteKeyed(
 export interface GuardConfig {
   rawOnly: readonly string[]
   mcpRestore: readonly string[]
+  /** Spec 069 R2: the hook programs, started anew per event, save the project
+   *  index to .veilio/index.json and load it. `stamp` names the engine and
+   *  guard builds; an index saved by another is not used. Absent - the Claude
+   *  Code plugin, which keeps the index in memory - nothing is saved or read. */
+  savedIndex?: { hash: (text: string) => string; stamp: string }
 }
 
 /** A part of a text held as one mark while the rest is masked. */
@@ -314,6 +320,7 @@ export class Guard {
         read: (rel) => this.io.read(join(this.root, rel)),
         now: () => Date.now(),
         wait: this.io.sleep ? (ms) => this.io.sleep!(ms) : undefined,
+        hash: this.config.savedIndex?.hash,
       },
       async (rel, text, language) => {
         const { additions, outside, rulesStopped } = scrubSource(
@@ -333,6 +340,59 @@ export class Guard {
       },
       (rel) => isRawOnly(join(this.root, rel), this.extraRawOnly)
     )
+    await this.adoptSavedIndex()
+  }
+
+  // ── saved index (spec 069 R2) ─────────────────────────────────────────────
+
+  get indexPath(): string {
+    return join(this.root, '.veilio', 'index.json')
+  }
+
+  /** The fingerprint of the custom rules the index was built under. */
+  private rulesStamp(hash: (text: string) => string): string {
+    return hash(JSON.stringify(this.rules.rules))
+  }
+
+  /** Takes over the saved index when it is this build's, under these rules,
+   *  and the map still holds every name it recorded. Anything else - missing,
+   *  unreadable, another build, a map that lost a name - leaves the index cold. */
+  private async adoptSavedIndex(): Promise<void> {
+    const opts = this.config.savedIndex
+    if (!opts || !this.index || this.state === 'stopped') return
+    try {
+      if (!(await this.io.exists(this.indexPath))) return
+      const saved = decodeSavedIndex(
+        await this.io.read(this.indexPath),
+        { stamp: opts.stamp, rules: this.rulesStamp(opts.hash) },
+        new Set(Object.values(this.stored.map))
+      )
+      if (!saved) return
+      await this.index.start()
+      await this.index.adopt(saved)
+    } catch {
+      // Unreadable: the index stays cold, and what it cannot mask is withheld.
+    }
+  }
+
+  /** Saves what is indexed, after its names were saved to the map. A failed
+   *  write leaves the last index, whose names the map still holds. */
+  private async saveIndex(): Promise<void> {
+    const opts = this.config.savedIndex
+    const snapshot = opts && this.index?.snapshot()
+    if (!opts || !snapshot || Object.keys(snapshot.files).length === 0) return
+    try {
+      await this.io.write(
+        this.indexPath,
+        encodeSavedIndex(snapshot, {
+          stamp: opts.stamp,
+          rules: this.rulesStamp(opts.hash),
+          identifiers: Object.values(this.stored.map),
+        })
+      )
+    } catch {
+      // The index is a saving of time, never of safety.
+    }
   }
 
   // ── project index (spec 050) ──────────────────────────────────────────────
@@ -387,7 +447,10 @@ export class Guard {
       this.unsaved = ownedMap()
       this.batch = []
       const missed = await work()
-      if (Object.keys(this.unsaved).length === 0) return missed
+      if (Object.keys(this.unsaved).length === 0) {
+        await this.saveIndex()
+        return missed
+      }
       let saved: 'saved' | 'conflict'
       let quarantined: number
       try {
@@ -402,7 +465,12 @@ export class Guard {
       // Files whose names went to the quarantine are indexed again later, so
       // nothing of theirs is taken as saved.
       if (quarantined > 0) for (const rel of this.batch) this.index.forget(rel)
-      if (saved === 'saved') return missed
+      if (saved === 'saved') {
+        // Only now are this batch's names in the map: the index may claim them.
+        // A quarantined batch was forgotten just above, so it claims none of it.
+        await this.saveIndex()
+        return missed
+      }
       // Another program changed the map: this batch's numbers may clash with
       // its, so the batch is indexed again from the map as it is now.
       for (const rel of this.batch) this.index.forget(rel)
@@ -599,9 +667,14 @@ export class Guard {
     if (listed === null) return null
     const files = new Set(listed.map((f) => f.toLowerCase()))
     if (files.has('.veilio')) return ['.veilio']
-    return ['.veilio/map.json', '.veilio/aliases.json', '.veilio/guard.json'].filter((f) =>
-      files.has(f)
-    )
+    return [
+      '.veilio/map.json',
+      '.veilio/aliases.json',
+      '.veilio/guard.json',
+      // Spec 069 R2: a committed index could claim the project's own names
+      // imported, and so exempt them.
+      '.veilio/index.json',
+    ].filter((f) => files.has(f))
   }
 
   stop(reason: string): void {

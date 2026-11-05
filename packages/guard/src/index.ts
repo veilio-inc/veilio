@@ -20,6 +20,19 @@ export type IndexIO = {
   /** Resolves after `ms`; bounds a read that hangs. Absent: nothing is bounded,
    *  which only a test with no deadline may rely on. */
   wait?: (ms: number) => Promise<void>
+  /** A content fingerprint (spec 069 R2). Absent - the Claude Code plugin, which
+   *  keeps its index in memory - there is no snapshot to save. */
+  hash?: (text: string) => string
+}
+
+/** What a saved index carries (spec 069 R2): the files indexed, by content
+ *  fingerprint, and what they declare and import. Never a state: that is
+ *  worked out from the live listing every time it is adopted. */
+export type IndexSnapshot = {
+  files: Record<string, string>
+  declared: string[]
+  imported: Record<string, string[]>
+  languages: string[]
 }
 
 /** What `bounded` answers when the deadline came first. */
@@ -74,6 +87,8 @@ export class ProjectIndex {
   private shape: ProjectShape = {}
   private tracked: string[] = []
   private starting: Promise<void> | null = null
+  /** Content fingerprint of each indexed file, when there is a hash function. */
+  private readonly hashes = new Map<string, string>()
 
   // Plain fields, not parameter properties: see guard.ts.
   private readonly io: IndexIO
@@ -231,6 +246,7 @@ export class ProjectIndex {
   /** Marks `rel` as not indexed, so it is indexed again: its map entries were
    *  not saved. What it declared and imported is kept; that only masks more. */
   forget(rel: string): void {
+    this.hashes.delete(rel)
     if (this.indexed.delete(rel) && !this.pending.includes(rel)) this.pending.unshift(rel)
     if (this.state === 'complete') this.state = 'indexing'
   }
@@ -269,7 +285,54 @@ export class ProjectIndex {
     await this.onFile(rel, text, language)
     this.indexed.add(rel)
     this.failed.delete(rel)
+    if (this.io.hash) this.hashes.set(rel, this.io.hash(text))
     return true
+  }
+
+  /** The indexed files and what they taught, to be saved; null without a hash function. */
+  snapshot(): IndexSnapshot | null {
+    if (!this.io.hash) return null
+    const files: Record<string, string> = {}
+    for (const rel of this.indexed) {
+      const h = this.hashes.get(rel)
+      if (h !== undefined) files[rel] = h
+    }
+    return {
+      files,
+      declared: [...this.declared],
+      imported: Object.fromEntries([...this.imported].map(([l, names]) => [l, [...names]])),
+      languages: [...this.languages],
+    }
+  }
+
+  /** Takes over a saved index after `start()`: a file the project still lists,
+   *  whose content hashes as it did, counts as indexed without being scrubbed
+   *  again. Everything else stays pending. What was declared and imported is
+   *  kept whole, as `forget` keeps it: that only masks more. */
+  async adopt(saved: IndexSnapshot): Promise<void> {
+    if (!this.io.hash) return
+    for (const name of saved.declared) this.declared.add(name)
+    for (const [language, names] of Object.entries(saved.imported)) {
+      const into = this.imported.get(language as Language) ?? new Set<string>()
+      for (const name of names) into.add(name)
+      this.imported.set(language as Language, into)
+    }
+    for (const language of saved.languages) this.languages.add(language as Language)
+    for (const rel of this.pending) {
+      const was = saved.files[rel]
+      if (was === undefined || this.indexed.has(rel)) continue
+      let text: string
+      try {
+        text = await this.io.read(rel)
+      } catch {
+        continue // read again, and indexed, when it is reached
+      }
+      const now = this.io.hash(text)
+      if (now !== was) continue
+      this.indexed.add(rel)
+      this.hashes.set(rel, now)
+    }
+    this.settle()
   }
 
   private settle(): void {

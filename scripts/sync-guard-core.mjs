@@ -31,6 +31,8 @@ const CORE = [
   'paths.ts',
   'policy.ts',
   'rules.ts',
+  // Spec 069 R2: guard.ts imports it; the plugin never sets savedIndex, so it is never used there.
+  'saved-index.ts',
   'scrub.ts',
   'ui.ts',
 ]
