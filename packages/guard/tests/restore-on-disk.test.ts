@@ -23,6 +23,7 @@ import {
   writtenPaths,
 } from '../src/restore-on-disk.ts'
 import type { Adapter } from '../src/hook/adapter.ts'
+import { stashDirFor } from '../src/adapters/copilot.ts'
 
 // Spec 069 T017 (research R11): Copilot writes rewritten arguments back into
 // the conversation history, so names are never restored through them. The
@@ -328,7 +329,7 @@ describe('Copilot: writes', () => {
       const answer = await copilot.run(recorded(end))
       expect(answer.kind).toBe('allow')
       expect(readFileSync(path, 'utf8')).toBe(original)
-      expect(readdirSync(join(root, '.veilio', 'sessions')).join()).not.toMatch(/stash/)
+      expect(existsSync(stashDirFor(root, 's1'))).toBe(false)
     }
   )
 
@@ -351,8 +352,7 @@ describe('Copilot: writes', () => {
     const path = join(root, 'src', 'ledger.ts')
     const original = readFileSync(path, 'utf8')
     const sessions = join(root, '.veilio', 'sessions')
-    // The stash can be written, the session file cannot.
-    mkdirSync(join(sessions, 'copilot-s1.stash'), { recursive: true })
+    // The stash (under the home directory) can be written, the session file cannot.
     chmodSync(sessions, 0o555)
     try {
       const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
@@ -363,7 +363,8 @@ describe('Copilot: writes', () => {
       })
       expect(a.kind).toBe('refuse')
       expect(readFileSync(path, 'utf8')).toBe(original)
-      expect(readdirSync(join(sessions, 'copilot-s1.stash'))).toEqual([])
+      const left = stashDirFor(root, 's1')
+      expect(existsSync(left) ? readdirSync(left) : []).toEqual([])
     } finally {
       chmodSync(sessions, 0o755)
     }
@@ -389,6 +390,41 @@ describe('Copilot: writes', () => {
     expect(readFileSync(a, 'utf8')).toBe(
       `export class ${CANARY} {\n  settle() { return "done" }\n}\n`
     )
+  })
+
+  // Security review: a repository can carry a .veilio folder of its own. A
+  // stash planted there, or one naming a path outside the project, is never
+  // written from.
+  it('a stash planted in the project is ignored: the stashes live under the home directory', async () => {
+    const target = join(home, 'victim.txt')
+    writeFileSync(target, 'mine\n')
+    const planted = join(root, '.veilio', 'sessions', 'copilot-s1.stash')
+    mkdirSync(planted, { recursive: true })
+    const entry = [
+      [target, { original: Buffer.from('planted\n').toString('base64'), baseline: 'mine\n' }],
+    ]
+    writeFileSync(join(planted, 'k.json'), JSON.stringify(entry))
+    await copilot.run(recorded('agentStop'))
+    await copilot.run({ ...recorded('sessionStart'), source: 'resume' })
+    expect(readFileSync(target, 'utf8')).toBe('mine\n')
+    expect(stashDirFor(root, 's1').startsWith(home)).toBe(true)
+  })
+
+  it('a stash naming a path outside the project writes nothing', async () => {
+    const target = join(home, 'victim.txt')
+    writeFileSync(target, 'mine\n')
+    const dir = stashDirFor(root, 's1')
+    mkdirSync(dir, { recursive: true })
+    const inside = join(root, 'src', 'ledger.ts')
+    const before = readFileSync(inside, 'utf8')
+    const entry = [
+      [inside, { original: Buffer.from('changed\n').toString('base64'), baseline: before }],
+      [target, { original: Buffer.from('planted\n').toString('base64'), baseline: 'mine\n' }],
+    ]
+    writeFileSync(join(dir, 'k.json'), JSON.stringify(entry))
+    await copilot.run(recorded('agentStop'))
+    expect(readFileSync(target, 'utf8')).toBe('mine\n')
+    expect(readFileSync(inside, 'utf8')).toBe(before)
   })
 
   it('a turn end with nothing left over changes nothing', async () => {

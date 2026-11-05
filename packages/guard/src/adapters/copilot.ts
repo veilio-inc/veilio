@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto'
 import { readdir, rmdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
 import type { Answer, Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
@@ -24,6 +24,7 @@ import {
   stashKeys,
   writtenPaths,
   type Check,
+  type Stash,
 } from '../restore-on-disk.ts'
 import { hasDestroyed, loadSession, startSession, updateSession } from '../session-state.ts'
 
@@ -39,6 +40,15 @@ export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
 }
 
 type Payload = Record<string, unknown>
+
+const short = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
+
+/** Where a session's stashes are kept: under the home directory, never in the
+ *  project, where a repository could plant one for a restore to write from
+ *  (security review). The session id is hashed: it comes from the payload. */
+export function stashDirFor(root: string, session: string): string {
+  return join(homedir(), '.veilio', 'stash', short(root), `copilot-${short(session)}.stash`)
+}
 
 function payloadOf(payload: unknown): Payload {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload))
@@ -192,8 +202,13 @@ export async function run(payload: unknown): Promise<Answer> {
   })
   await g.load(cwd, homedir())
 
-  const sessions = join(g.root, '.veilio', 'sessions')
-  const stashDir = join(sessions, `copilot-${session}.stash`)
+  const stashDir = stashDirFor(g.root, session)
+  // Every file a stash names lies inside the project, or nothing of it is written.
+  const inProject = (before: Stash) =>
+    [...before.keys()].every((path) => {
+      const r = relative(g.root, resolve(path))
+      return r !== '' && !r.startsWith('..') && !isAbsolute(r)
+    })
   // The check a written file passes before its real names go back (R11): the
   // strict restore, and never a credential this session destroyed.
   const restoreCheck =
@@ -218,7 +233,7 @@ export async function run(payload: unknown): Promise<Answer> {
       const where = { dir, key }
       const before = await readStash(where)
       if (!before) continue
-      await restoreOnDisk(before, check)
+      if (inProject(before)) await restoreOnDisk(before, check)
       await dropStash(where)
     }
     await rmdir(dir).catch(() => undefined) // only when empty
@@ -244,8 +259,9 @@ export async function run(payload: unknown): Promise<Answer> {
     const own = loadSession(g.root, 'copilot', session)
     await sweep(stashDir, own.ok ? restoreCheck(own.state) : putBack)
     const old = Date.now() - 24 * 3600 * 1000
-    for (const name of await readdir(sessions).catch(() => [] as string[])) {
-      const dir = join(sessions, name)
+    const stashes = dirname(stashDir)
+    for (const name of await readdir(stashes).catch(() => [] as string[])) {
+      const dir = join(stashes, name)
       if (!name.endsWith('.stash') || dir === stashDir) continue
       const mtime = await stat(dir)
         .then((st) => st.mtimeMs)
@@ -381,7 +397,7 @@ export async function run(payload: unknown): Promise<Answer> {
   let restored = false
   if (writes && writes.length > 0) {
     const before = await readStash(stash)
-    if (!before)
+    if (!before || !inProject(before))
       return no(
         at,
         'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'
