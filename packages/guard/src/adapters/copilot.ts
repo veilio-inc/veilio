@@ -9,7 +9,7 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { readFile, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
@@ -451,9 +451,11 @@ export async function run(payload: unknown): Promise<Answer> {
         // Written at each of its session's events: a day untouched, like the
         // session file itself (session-state.ts), and its session is over. A
         // write cut short left a `.tmp` beside it, removed the same way.
-        const st = await stat(join(stashes, name)).catch(() => null)
-        if (st && Date.now() - st.mtimeMs > 24 * 3600_000)
-          await rm(join(stashes, name), { force: true })
+        // Only a regular file, and one that cannot be removed does not stop
+        // the sweep (T022z4).
+        const st = await lstat(join(stashes, name)).catch(() => null)
+        if (st?.isFile() && Date.now() - st.mtimeMs > 24 * 3600_000)
+          await rm(join(stashes, name), { force: true }).catch(() => undefined)
       }
     return { kind: 'allow' }
   }

@@ -399,6 +399,23 @@ describe('Copilot: the credentials a session removed, kept for its next events (
     // The session's own is kept, whatever its age: its hashes still need it.
     expect(existsSync(file())).toBe(true)
   })
+
+  // T022z4: only a regular file is removed, and one entry that cannot be
+  // does not stop the sweep.
+  it('a folder named like such a file is left, and the sweep goes on past it', async () => {
+    await remove()
+    const folder = removedFileFor(root, 'folder')
+    const old = removedFileFor(root, 'gone')
+    mkdirSync(folder)
+    writeFileSync(old, '["x"]', { mode: 0o600 })
+    const twoDaysAgo = new Date(Date.now() - 48 * 3600_000)
+    for (const f of [folder, old]) utimesSync(f, twoDaysAgo, twoDaysAgo)
+    expect(await copilot.run(recorded('sessionStart', (p) => (p.source = 'resume')))).toEqual({
+      kind: 'allow',
+    })
+    expect(existsSync(folder)).toBe(true)
+    expect(existsSync(old)).toBe(false)
+  })
 })
 
 describe('Copilot: session start and resume (code review of T018)', () => {

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -262,6 +263,31 @@ describe('session state file', () => {
     expect(r.ok).toBe(false)
     const loaded = load('s1')
     expect(loaded.ok && loaded.state.minted).toEqual(['__THEIRS__1'])
+  })
+
+  // T022z4: an update that loses writes nothing, the removed values included.
+  it.each([
+    ['its lock was taken over', (path: string) => writeFileSync(`${path}.lock`, 'the-new-holder')],
+    ['the file changed under it', (path: string) => writeFileSync(path, '{}', { mode: 0o600 })],
+  ])('an update that fails because %s leaves the removed values unwritten', (_, lose) => {
+    start('s1')
+    const removed = join(root, 'removed.json')
+    const r = updateSession(
+      root,
+      'copilot',
+      's1',
+      (_s, mark) => {
+        mark(KEY)
+        lose(sessionPath(root, 'copilot', 's1'))
+      },
+      NOW,
+      removed
+    )
+    expect(r.ok).toBe(false)
+    expect(existsSync(removed)).toBe(false)
+    expect(
+      readdirSync(join(root, '.veilio', 'sessions')).filter((n) => n.endsWith('.tmp'))
+    ).toEqual([])
   })
 
   it('a lock younger than any hook can live is never taken over', () => {

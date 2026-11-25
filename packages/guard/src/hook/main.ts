@@ -124,7 +124,9 @@ if (isMain) {
   const agent = process.argv[2] ?? ''
   const url = ADAPTERS[agent]
   if (!url) {
-    process.stderr.write(`veilio-guard: unknown agent "${agent}"\n`)
+    await new Promise((done) =>
+      process.stderr.write(`veilio-guard: unknown agent "${agent}"\n`, done)
+    )
     process.exit(2)
   }
   const chunks: Buffer[] = []
@@ -135,7 +137,7 @@ if (isMain) {
     deadlineMs: DEADLINE_MS[agent as keyof typeof DEADLINE_MS],
   })
   // The exit waits for the answer: on a pipe a write is not finished when it
-  // returns, and an exit then cuts an answer over 64 KiB (T022y1).
-  process.stderr.write(r.stderr)
-  process.stdout.write(r.stdout, () => process.exit(r.code))
+  // returns, and an exit then cuts an answer over 64 KiB (T022y1); stderr
+  // likewise (T022z4).
+  process.stderr.write(r.stderr, () => process.stdout.write(r.stdout, () => process.exit(r.code)))
 }
