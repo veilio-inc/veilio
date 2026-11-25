@@ -21,7 +21,6 @@ import { STAMP, hash } from '../src/hook/stamp.ts'
 // adapter as Copilot gives it, comes back as the same masked text and leaves
 // the same map. The Claude side is written by hand here, not through the
 // adapter's own mapping, or the two could only agree.
-// The shell's result joins these with the second half of T022j.
 
 const FIXTURES = join(import.meta.dirname, 'fixtures', 'copilot', '1.0.105')
 const CANARY = 'ZorblaxQuintLedger'
@@ -143,6 +142,38 @@ it.each<[string, string, Record<string, unknown>, Record<string, unknown>]>([
   const text = (claude.result as { content: string }).content
   expect(text).not.toMatch(/qx7mkplzrvnwtyb|xq9mk2plzrvnw7/)
   expect(text).not.toContain(CANARY)
+  expect(viaCopilot.text).toBe(text)
+  expect(viaCopilot.map).toEqual(claude.map)
+})
+
+// The shell's output: one plain `grep` or `rg` is read as its files' text
+// too (research R5); any other command's lines are masked one by one. Each
+// result ends with the line Copilot's shell adds.
+const DONE = '<shellId: 0 completed with exit code 0>'
+it.each<[string, string, string]>([
+  [
+    'a key on one line, its value on the next',
+    'grep -rn -A1 DB_PASSWORD deploy',
+    `deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb\n${DONE}`,
+  ],
+  ['one secret file searched', 'grep -n x secrets/db_password', `1:xq9mk2plzrvnw7\n${DONE}`],
+  [
+    'rg over the project',
+    'rg -n x',
+    `secrets/db_password:1:xq9mk2plzrvnw7\nsrc/ledger.ts:1:export class ${CANARY} {\n${DONE}`,
+  ],
+  ['not a search', 'cat src/ledger.ts', `${SOURCE}${DONE}`],
+])('bash, %s: the same masked text and the same map', async (_, command, stdout) => {
+  const claude = await throughClaude(
+    'Bash',
+    { tool: 'Bash', command },
+    { stdout, stderr: '', interrupted: false }
+  )
+  const viaCopilot = await throughCopilot('postToolUse-bash', { command, description: 'x' }, stdout)
+  const text = (claude.result as { stdout: string }).stdout
+  expect(text).not.toMatch(/qx7mkplzrvnwtyb|xq9mk2plzrvnw7/)
+  expect(text).not.toContain(CANARY)
+  expect(text).toContain('completed with exit code 0>')
   expect(viaCopilot.text).toBe(text)
   expect(viaCopilot.map).toEqual(claude.map)
 })

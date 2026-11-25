@@ -544,6 +544,80 @@ describe('Copilot: rg content read as its files (T022j)', () => {
   })
 })
 
+// Spec 069 T022j, the shell half: the output of one plain `grep` or `rg` is
+// read as its files' text too (research R5), while the shell is where the
+// session started. On Copilot that is every call: a cd does not outlive its
+// own call (live/copilot.md, 2026-11-25), and each event is a new guard.
+describe('Copilot: shell search output read as its files (T022j)', () => {
+  const DONE = '<shellId: 0 completed with exit code 0>'
+  const VALUE = 'qx7mkplzrvnwtyb'
+  const bash = (command: string, text: string) =>
+    recorded('postToolUse-bash', (p) => {
+      p.toolArgs = { command, description: 'x' }
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = `${text}\n${DONE}`
+    })
+  beforeEach(() => {
+    mkdirSync(join(root, 'deploy'))
+    writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+  })
+
+  it('grep in the shell, a key on one line and its value on the next: the value is redacted', async () => {
+    const { answer: a, out } = await answer(
+      bash(
+        'grep -rn -A1 DB_PASSWORD deploy',
+        `deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: ${VALUE}`
+      )
+    )
+    expect(a.kind).toBe('replace-result')
+    expect(out).not.toContain(VALUE)
+    expect(out).toContain('deploy/k8s.yaml-3-    value: ')
+    // Copilot's own last line is still there.
+    expect(out).toContain('completed with exit code 0>')
+  })
+
+  it('grep of one file, no path on its lines: read as that file', async () => {
+    const { out } = await answer(
+      bash(
+        'grep -n -A1 DB_PASSWORD deploy/k8s.yaml',
+        `2:  - name: DB_PASSWORD\n3-    value: ${VALUE}`
+      )
+    )
+    expect(out).not.toContain(VALUE)
+    expect(out).toContain('3-    value: ')
+  })
+
+  // The core's rule (guard.ts shellMoved): after a cd the lines name files
+  // from another folder, so they are not read as files; each is masked alone.
+  it('a cd before the grep in the same call: its lines are not read as files', async () => {
+    const { answer: a, out } = await answer(
+      bash(
+        'cd deploy && grep -n -A1 DB_PASSWORD k8s.yaml',
+        `2:  - name: DB_PASSWORD\n3-    value: ${VALUE}`
+      )
+    )
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain(`3-    value: ${VALUE}`)
+  })
+
+  it('a cd in one call, the grep in the next: read as files, the shell is back in the project', async () => {
+    await answer(recorded('postToolUse-bash-cd'))
+    const { out } = await answer(
+      bash(
+        'grep -n -A1 DB_PASSWORD deploy/k8s.yaml',
+        `2:  - name: DB_PASSWORD\n3-    value: ${VALUE}`
+      )
+    )
+    expect(out).not.toContain(VALUE)
+  })
+
+  it('a command that is not a search is masked as before', async () => {
+    const { answer: a, out } = await answer(bash('cat src/ledger.ts', `export class ${CANARY} {`))
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain('export class __CLS__')
+    expect(out).not.toContain(CANARY)
+  })
+})
+
 describe('Copilot: parallel events in one batch', () => {
   it('two results at once are both masked, with one placeholder for the same name', async () => {
     // Copilot runs one turn's tools at once, so their hooks run in parallel.

@@ -673,15 +673,22 @@ export async function run(payload: unknown): Promise<Answer> {
     // One path is the event's; several are none, or the first would be read
     // as the one file searched.
     const content = tool === 'rg' && event.output_mode === 'content'
+    // The shell's output likewise, as the Bash tool's stdout: one plain grep
+    // or rg is read as its files' text unless its own command moved the shell
+    // first. No earlier call has: a cd does not outlive its call on Copilot
+    // (live/copilot.md, 2026-11-25), and each event is a new guard.
+    const field = content ? 'content' : tool === 'bash' ? 'stdout' : null
     const out = await g.afterTool(
       event.tool,
       content && events.length > 1 ? { ...event, path: undefined } : event,
-      { result: content ? { mode: 'content', content: shown } : shown },
+      {
+        result: content ? { mode: 'content', content: shown } : field ? { [field]: shown } : shown,
+      },
       deadline,
       budget
     )
     if ('deny' in out) return { kind: 'withhold', reason: out.deny }
-    masked = String(content ? (out.result as { content?: unknown }).content : out.result)
+    masked = String(field ? (out.result as Record<string, unknown>)[field] : out.result)
   } else {
     return {
       kind: 'withhold',
