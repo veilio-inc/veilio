@@ -73,7 +73,7 @@ Each section below is one row of the vendor table checked on 2026-11-01. Under i
 
 ## Admin-enforced hooks
 
-- **Not offered:** the install is personal, a Copilot plugin under your home directory. You, or anyone using your account on the machine, can disable or remove it. Copilot's policy hooks (`/etc/github-copilot/policy.d`) are not used.
+- **Not offered:** the install is personal, a hooks file under your home directory (`~/.copilot/hooks/veilio-guard.json`). You, or anyone using your account on the machine, can disable or remove it. Copilot's policy hooks (`/etc/github-copilot/policy.d`) are not used.
 
 ## Tools that skip hooks
 

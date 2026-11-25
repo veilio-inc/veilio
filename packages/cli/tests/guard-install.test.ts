@@ -94,18 +94,26 @@ function deps(
   }
 }
 
+// Where an install before T022z5 put the guard, as a plugin.
 const pluginDir = () => join(home, '.veilio', 'agents', 'copilot', 'veilio-guard')
+// Where it goes now: Copilot's own folder of user hooks (T022z5).
+const hooksFile = () => join(home, '.copilot', 'hooks', 'veilio-guard.json')
+const earlierPlugin = () => {
+  mkdirSync(pluginDir(), { recursive: true })
+  writeFileSync(join(pluginDir(), 'plugin.json'), '{"name":"veilio-guard","hooks":"hooks.json"}')
+  writeFileSync(join(pluginDir(), 'hooks.json'), '{}')
+}
 const all = () => [...out, ...err].join('')
 
 describe('veilio guard install --agent copilot', () => {
-  it('builds the index, writes the plugin, installs it with copilot, and says what it covers', async () => {
+  it('builds the index, writes the hooks file where Copilot loads it, and says what it covers', async () => {
     expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
       0
     )
     expect(built).toEqual([cwd])
-    const plugin = JSON.parse(readFileSync(join(pluginDir(), 'plugin.json'), 'utf8'))
-    expect(plugin).toMatchObject({ name: 'veilio-guard', hooks: 'hooks.json' })
-    const hooks = JSON.parse(readFileSync(join(pluginDir(), 'hooks.json'), 'utf8'))
+    // No plugin: Copilot 1.0.116 does not load a local plugin's hooks.
+    expect(existsSync(pluginDir())).toBe(false)
+    const hooks = JSON.parse(readFileSync(hooksFile(), 'utf8'))
     expect(hooks.version).toBe(1)
     expect(Object.keys(hooks.hooks).sort()).toEqual([
       'agentStop',
@@ -130,7 +138,6 @@ describe('veilio guard install --agent copilot', () => {
     expect(calls).toEqual([
       ['copilot', '--version'],
       ['/usr/bin/env', 'node', '--version'],
-      ['copilot', 'plugin', 'install', pluginDir()],
     ])
     // The coverage statement: what holds, and what does not.
     expect(all()).toMatch(/12 files indexed/)
@@ -148,7 +155,7 @@ describe('veilio guard install --agent copilot', () => {
       )
     ).toBe(1)
     expect(all()).toMatch(/1\.1\.0.*1\.0\.105|--accept-unverified/)
-    expect(existsSync(pluginDir())).toBe(false)
+    expect(existsSync(hooksFile())).toBe(false)
     expect(calls).toEqual([['copilot', '--version']])
   })
 
@@ -160,7 +167,7 @@ describe('veilio guard install --agent copilot', () => {
         deps({ version: '1.1.0' })
       )
     ).toBe(0)
-    expect(existsSync(join(pluginDir(), 'hooks.json'))).toBe(true)
+    expect(existsSync(hooksFile())).toBe(true)
     expect(all()).toMatch(/not verified|may not hold/i)
   })
 
@@ -173,7 +180,7 @@ describe('veilio guard install --agent copilot', () => {
       )
     ).toBe(1)
     expect(all()).toMatch(/copilot.*not found|could not run copilot/i)
-    expect(existsSync(pluginDir())).toBe(false)
+    expect(existsSync(hooksFile())).toBe(false)
   })
 
   it('a project where the guard is stopped (a committed map): refused before anything is installed', async () => {
@@ -185,20 +192,33 @@ describe('veilio guard install --agent copilot', () => {
       )
     ).toBe(1)
     expect(all()).toMatch(/tracked by git/)
-    expect(existsSync(pluginDir())).toBe(false)
+    expect(existsSync(hooksFile())).toBe(false)
     expect(calls.some((c) => c[1] === 'plugin')).toBe(false)
   })
 
-  it('copilot plugin install fails: the folder it was given is removed again', async () => {
+  it('the hooks file cannot be written: it says so and fails, and nothing is left', async () => {
+    // A file where Copilot's hooks folder would be.
+    mkdirSync(join(home, '.copilot'))
+    writeFileSync(join(home, '.copilot', 'hooks'), '')
+    expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
+      1
+    )
+    expect(err.join('')).toContain(hooksFile())
+    expect(err.join('')).toMatch(/Nothing was left installed/)
+    expect(out.join('')).not.toMatch(/Installed/)
+  })
+
+  it('COPILOT_HOME set: the hooks file goes there, and uninstall finds it there', async () => {
+    const copilotHome = join(home, 'elsewhere')
+    const file = join(copilotHome, 'hooks', 'veilio-guard.json')
+    const withHome = { ...deps(), copilotHome }
     expect(
-      await runGuardInstall(
-        { agent: 'copilot', acceptUnverified: false },
-        io(),
-        deps({ install: 1 })
-      )
-    ).toBe(1)
-    expect(all()).toMatch(/install failed/)
-    expect(existsSync(pluginDir())).toBe(false)
+      await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), withHome)
+    ).toBe(0)
+    expect(existsSync(file)).toBe(true)
+    expect(existsSync(hooksFile())).toBe(false)
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), withHome)).toBe(0)
+    expect(existsSync(file)).toBe(false)
   })
 
   it('a CLI run from the npx cache is refused: the cache may be cleared under the hooks', async () => {
@@ -207,7 +227,7 @@ describe('veilio guard install --agent copilot', () => {
       await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps({ program }))
     ).toBe(1)
     expect(all()).toMatch(/npx/)
-    expect(existsSync(pluginDir())).toBe(false)
+    expect(existsSync(hooksFile())).toBe(false)
     expect(calls.some((c) => c[1] === 'plugin')).toBe(false)
   })
 
@@ -220,19 +240,43 @@ describe('veilio guard install --agent copilot', () => {
       )
     ).toBe(1)
     expect(all()).toMatch(/v20\.19\.0.*24|24.*v20\.19\.0/)
-    expect(existsSync(pluginDir())).toBe(false)
+    expect(existsSync(hooksFile())).toBe(false)
   })
 
-  it('installing again replaces the earlier install: uninstall first, then install', async () => {
+  it('installing again writes the hooks file again, and nothing else', async () => {
     await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
     calls = []
     expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
       0
     )
+    expect(calls.some((c) => c[1] === 'plugin')).toBe(false)
+    expect(readdirSync(join(home, '.copilot', 'hooks'))).toEqual(['veilio-guard.json'])
+  })
+
+  // An install from before T022z5 left a plugin: on a Copilot that loads its
+  // hooks, every event would run the guard twice.
+  it('an earlier install as a plugin is removed first', async () => {
+    earlierPlugin()
+    expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
+      0
+    )
     expect(calls.filter((c) => c[1] === 'plugin')).toEqual([
       ['copilot', 'plugin', 'uninstall', 'veilio-guard'],
-      ['copilot', 'plugin', 'install', pluginDir()],
     ])
+    expect(existsSync(pluginDir())).toBe(false)
+    expect(existsSync(hooksFile())).toBe(true)
+  })
+
+  it('an earlier plugin that cannot be removed: nothing is installed beside it', async () => {
+    earlierPlugin()
+    expect(
+      await runGuardInstall(
+        { agent: 'copilot', acceptUnverified: false },
+        io(),
+        deps({ uninstall: 1 })
+      )
+    ).toBe(1)
+    expect(existsSync(hooksFile())).toBe(false)
   })
 
   it('an index that was not saved: installed, and the reader is told the hooks will be slower', async () => {
@@ -246,25 +290,19 @@ describe('veilio guard install --agent copilot', () => {
     expect(all()).toMatch(/not saved|slower/i)
   })
 
-  // T022y4 (security audit): hooks.json names the program every hook runs, so
-  // only the user may write it, whatever the umask and whatever was there.
+  // T022y4 (security audit): the hooks file names the program every hook
+  // runs, so only the user may write it, whatever the umask and whatever was there.
   it.skipIf(process.platform === 'win32')(
-    'the plugin folder and its two files are owner-only, on a first install and over a looser folder left behind',
+    'the hooks file is owner-only, and so is the folder made for it, on a first install and over a looser file left behind',
     async () => {
-      const modes = () =>
-        [pluginDir(), join(pluginDir(), 'plugin.json'), join(pluginDir(), 'hooks.json')].map((f) =>
-          (statSync(f).mode & 0o777).toString(8)
-        )
+      const mode = (f: string) => (statSync(f).mode & 0o777).toString(8)
       const umask = process.umask(0o002)
       try {
         await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
-        expect(modes()).toEqual(['700', '600', '600'])
-        // A looser folder left behind (no plugin.json, so nothing is uninstalled first).
-        chmodSync(pluginDir(), 0o775)
-        rmSync(join(pluginDir(), 'plugin.json'))
-        chmodSync(join(pluginDir(), 'hooks.json'), 0o664)
+        expect([mode(join(hooksFile(), '..')), mode(hooksFile())]).toEqual(['700', '600'])
+        chmodSync(hooksFile(), 0o664)
         await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
-        expect(modes()).toEqual(['700', '600', '600'])
+        expect(mode(hooksFile())).toBe('600')
       } finally {
         process.umask(umask)
       }
@@ -283,25 +321,41 @@ describe('veilio guard install --agent copilot', () => {
 describe('the time limit the install gives each hook', () => {
   it('is well above the deadline the guard answers within, so only a hung hook reaches it', async () => {
     await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
-    const hooks = JSON.parse(readFileSync(join(pluginDir(), 'hooks.json'), 'utf8'))
+    const hooks = JSON.parse(readFileSync(hooksFile(), 'utf8'))
     for (const entries of Object.values(hooks.hooks) as { timeoutSec: number }[][])
       expect(entries[0]!.timeoutSec * 1000).toBeGreaterThanOrEqual(DEADLINE_MS.copilot * 5)
   })
 })
 
 describe('veilio guard uninstall --agent copilot', () => {
-  it('removes exactly what install wrote, and leaves the rest of ~/.veilio and the project alone', async () => {
+  it('removes exactly what install wrote, and leaves the rest of ~/.copilot, ~/.veilio and the project alone', async () => {
     mkdirSync(join(home, '.veilio'), { recursive: true })
     writeFileSync(join(home, '.veilio', 'credential.json'), '{}')
+    mkdirSync(join(home, '.copilot', 'hooks'), { recursive: true })
+    writeFileSync(join(home, '.copilot', 'hooks', 'mine.json'), '{}')
     mkdirSync(join(cwd, '.veilio'))
     writeFileSync(join(cwd, '.veilio', 'map.json'), '{"version":1,"map":{}}')
     await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
     calls = []
     expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(0)
-    expect(calls).toEqual([['copilot', 'plugin', 'uninstall', 'veilio-guard']])
-    expect(existsSync(pluginDir())).toBe(false)
+    expect(calls).toEqual([])
+    expect(readdirSync(join(home, '.copilot', 'hooks'))).toEqual(['mine.json'])
     expect(readdirSync(join(home, '.veilio')).sort()).toEqual(['credential.json'])
     expect(existsSync(join(cwd, '.veilio', 'map.json'))).toBe(true)
+  })
+
+  it('the folders install made go with the file, when nothing else is in them', async () => {
+    await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(0)
+    expect(existsSync(join(home, '.copilot'))).toBe(false)
+  })
+
+  it('an earlier install as a plugin is removed too', async () => {
+    earlierPlugin()
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(0)
+    expect(calls).toEqual([['copilot', 'plugin', 'uninstall', 'veilio-guard']])
+    expect(existsSync(pluginDir())).toBe(false)
+    expect(all()).toMatch(/Removed/)
   })
 
   it('a plugin.json that is not JSON is left alone, and nothing is run', async () => {
