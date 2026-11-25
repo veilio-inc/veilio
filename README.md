@@ -8,7 +8,13 @@
 
 Two-way code anonymizer for AI. Strip real identifiers (`UserAuthService.validateSessionToken`) before you paste code into an LLM, then restore them on the way back ([what it hides, and what it does not](packages/engine/README.md#what-it-hides-and-what-it-does-not)). Source code never leaves your machine: the web app runs the engine in your browser, and the terminal and agent surfaces run it in your own process.
 
-> **With a coding agent, use the guard.** Inside an agent, only veilio-guard keeps your names from the model: it masks everything the agent reads. Today that means Claude Code; other agents are in progress. The MCP server and the CLI mask only what passes through them - use them for pasting into a chat, for scanning in CI, or with an agent whose own file and shell tools are turned off.
+> **Veilio is a set: install the guard, the CLI and the MCP server together.** Each does one job, and all three share one map (`.veilio/map.json`).
+>
+> - **[veilio-guard](plugins/veilio-guard/README.md)** keeps your names from the model while a coding agent works: it masks everything the agent reads - files, command output, search results and your prompts. Claude Code today; other agents are in progress.
+> - **[The CLI](packages/cli/README.md) (`@veilio-inc/cli`)** does what the guard cannot, because the guard makes no network call: `veilio scrub` builds the map before the first session, `veilio maps pull` brings in your team's map and its numbers, `veilio rules pull` your custom rules, `veilio restore` brings back the names in an answer, and `veilio scan` stops a live key in a commit or in CI.
+> - **[The MCP server](packages/mcp/README.md) (`@veilio-inc/mcp`)** gives the agent tools of its own: read a file masked, restore an answer (opt-in), scan for secrets. In an agent the guard does not cover yet, it is the way in - with the agent's own file and shell tools turned off.
+>
+> **Without the guard, the CLI and the MCP server protect only what passes through them.** An agent that reads files and test output with its own tools sends them to the model as written: in our benchmark (spec 067, run 3), project names reached the model in 93-95 of 96 sessions with the MCP server or the CLI alone, and in 0 of 96 with the guard.
 
 **This is the self-hostable Community Edition.** For the hosted Cloud edition with accounts, cross-device sync, and team features, see [veilio.dev](https://veilio.dev).
 
@@ -17,7 +23,7 @@ Two-way code anonymizer for AI. Strip real identifiers (`UserAuthService.validat
 Claude Code reads your files and runs commands itself, so code you would never paste into a chat reaches the model anyway. **[veilio-guard](plugins/veilio-guard/README.md)** closes that gap. It is a Claude Code plugin that sits between Claude Code's tools and the model:
 
 - Files, command output, search results and your prompts reach the model with identifiers as placeholders (`__CLS__1`) and credentials removed.
-- Edits and commands get the real names back before they run, so your code changes as usual.
+- Edits, and commands that only read files or run tests, get the real names back before they run, so your code changes as usual. Any other command that names a placeholder is refused before it runs, and nothing is restored into it.
 - `.env`, private keys and `.veilio/` are refused before Claude reads them.
 - You still see the real names on your screen. The model and the stored transcript keep the placeholders.
 - If the guard can't check something, it fails closed: nothing unchecked is sent.
@@ -33,12 +39,52 @@ It needs Claude Code 2.1.287 or later, uses the same map as the CLI, and makes n
 
 - Two-way anonymize / restore in-browser via `@veilio-inc/engine`
 - Restore names every placeholder it could not put back — invented by the AI, re-cased (`__fn__1`), or disputed between maps — never guesses; `veilio restore --strict` and the MCP's `strict` refuse instead
-- The same engine in a terminal (`@veilio-inc/cli`) and in coding agents (`@veilio-inc/mcp`)
+- One set: the guard for Claude Code, the CLI (`@veilio-inc/cli`) for the map, your team and CI, the MCP server (`@veilio-inc/mcp`) for agents the guard does not cover yet
 - A Claude Code plugin (`veilio-guard`) that masks everything Claude Code reads and restores what it writes
 - Bank account (IBAN), payment card and PESEL numbers found by checksum and masked reversibly, so the round trip returns them; a live credential is destroyed instead and never enters the map
 - Maps saved to browser localStorage for convenience
 - Export / import encrypted `.veilio` files (AES-256-GCM, passphrase-protected) for durable, portable storage
 - Zero backend. Zero database. Zero secrets to manage.
+
+## Use Veilio with an AI agent
+
+Pick the package that matches the tool your team already uses; all three mask identifiers on your machine.
+
+| Agent or tool                                             | Package                                                 | What it does                                                                        |
+| --------------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Claude Code                                               | [`veilio-guard`](plugins/veilio-guard/README.md) plugin | Masks what Claude Code reads and restores what it writes; refuses `.env` and keys   |
+| Cursor, VS Code, Claude Desktop, Xcode, other MCP clients | [`@veilio-inc/mcp`](packages/mcp/README.md)             | Path-based tools: the agent gets masked text and never sees the real names          |
+| Shell agents and CI                                       | [`@veilio-inc/cli`](packages/cli/README.md)             | `veilio scrub`, `restore` and `scan` in a terminal, a pipe, a pre-commit hook or CI |
+
+```text
+/plugin marketplace add veilio-inc/veilio
+/plugin install veilio-guard@veilio
+```
+
+```jsonc
+{
+  "mcpServers": {
+    "veilio": {
+      "command": "npx",
+      "args": ["-y", "@veilio-inc/mcp", "--root", "."],
+    },
+  },
+}
+```
+
+```bash
+npm install -g @veilio-inc/cli     # or run it without installing:
+npx @veilio-inc/cli scrub src/billing.ts
+```
+
+Using it safely:
+
+- Give the agent file paths, not pasted code. The MCP server reads the file itself and returns only the masked text.
+- Restore in a terminal (`veilio restore`), not through the agent: `restore_text` puts the real names back into the agent's context.
+- One session per client, opened from that repository's root. `--root` guards the files, not the conversation, so a session keeps what it has already read.
+- Rotate any secret an agent saw before you installed Veilio.
+
+A Veilio Cloud subscription adds saved maps synced across devices, your team's shared placeholder numbering and custom rules; the CLI and MCP also work offline without an account. Setup for each tool: [docs/USING-THE-CLI-AND-MCP.md](docs/USING-THE-CLI-AND-MCP.md).
 
 ## What is in this repository
 
@@ -61,7 +107,7 @@ npm install -g @veilio-inc/cli
 npx @veilio-inc/mcp   # or add to your agent's MCP config
 ```
 
-`scrub`, `restore`, `scan` and `map` need no account and make no network call.
+Signed out, `scrub`, `restore`, `scan` and `map` need no account and make no network call. Signed in to a team, `scrub` and `restore` also read the team's maps, so a teammate's placeholders mean the same thing in your terminal; `scan` and `map` stay offline either way. To keep a signed-in `scrub` offline, run `veilio logout` first.
 The Cloud commands (`login`, `whoami`, `maps`, `team`, `vault`, `projects`,
 `rules pull`), the MCP server's map, team and project tools, and its team
 namespace are released. This file is not the authority on what the registry
@@ -86,11 +132,11 @@ Open `http://localhost:8080`.
 Images are built for `linux/amd64` and `linux/arm64` and pushed on every merge to
 `main`:
 
-| Tag            | Points at                          |
-| -------------- | ---------------------------------- |
-| `latest`       | the current `main` build           |
-| `sha-<short>`  | one exact commit — use this to pin |
-| `1.2.3`, `1.2` | a tagged release, once one is cut  |
+| Tag            | Points at                                                                      |
+| -------------- | ------------------------------------------------------------------------------ |
+| `latest`       | the current `main` build; never moved by a tag or by a run from another branch |
+| `sha-<short>`  | one exact commit — use this to pin                                             |
+| `1.2.3`, `1.2` | a tagged release, once one is cut                                              |
 
 > **Tags beginning `sha256-` are not images.** The package listing also shows
 > tags like `sha256-f4788394…`, which are the provenance attestations and SBOMs

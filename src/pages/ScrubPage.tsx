@@ -128,9 +128,10 @@ export default function ScrubPage() {
       setSelection('')
       showToast(`Masked “${previewTerm(term)}”`)
     } catch (e) {
-      // The engine refuses for more than one reason - a credential, or an
-      // existing placeholder - and it words each refusal itself. Repeating one
-      // of them here meant the other refusal showed the wrong explanation.
+      // A mark is refused for more than one reason - a credential, an existing
+      // placeholder, a selection across lines - and each refusal is worded
+      // where it is raised. Repeating one of them here meant the other refusals
+      // showed the wrong explanation.
       showToast(
         e instanceof ManualMaskError ? e.message : 'Could not mask that selection.',
         'error'
@@ -395,8 +396,8 @@ export default function ScrubPage() {
         {mode === 'send' && <SecretPanel findings={secretFindings} />}
         {mode === 'send' && <LanguageFallbackNotice show={languageFallback} />}
 
-        {/* Comment prose is not masked, and the anonymized panel gives no sign
-            of it. Same placement and the same reason: above the copy action. */}
+        {/* Comment text is left as written, apart from names the map holds, and
+            the anonymized panel gives no sign of it. Same placement and the same reason: above the copy action. */}
         {mode === 'send' && <CommentNotice exposure={commentExposure} />}
 
         {/* Main panels */}

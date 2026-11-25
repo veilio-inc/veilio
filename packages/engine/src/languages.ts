@@ -1668,6 +1668,16 @@ export interface CommentSyntax {
    * strings are bounded like this is the `//` of a URL read as code.
    */
   lineBounded: readonly string[]
+  /** `/…/` regex literals exist, so masking reads one holding `//` or `/*` as
+   *  code, not as a comment opener (spec 085 L7). */
+  regexLiterals?: true
+  /** Text that starts with a line opener and is code: PHP 8's `#[` attribute. */
+  notLineOpener?: readonly string[]
+  /** Block delimiters count only at the start of a line: Ruby's `=begin`/`=end`. */
+  blockAtLineStart?: true
+  /** Heredocs (and Ruby's %-literals), read as strings so a `#` or `//` in one
+   *  opens no comment (spec 085 R2-11). */
+  heredoc?: 'ruby' | 'php'
 }
 
 const C_STYLE: CommentSyntax = {
@@ -1685,7 +1695,7 @@ const C_STYLE: CommentSyntax = {
 const C_STYLE_LINE_BOUNDED: CommentSyntax = { ...C_STYLE, lineBounded: ['"', "'"] }
 
 const COMMENT_SYNTAX: Record<Language, CommentSyntax> = {
-  typescript: C_STYLE_LINE_BOUNDED,
+  typescript: { ...C_STYLE_LINE_BOUNDED, regexLiterals: true },
   go: C_STYLE_LINE_BOUNDED,
   java: C_STYLE,
   csharp: C_STYLE,
@@ -1704,6 +1714,11 @@ const COMMENT_SYNTAX: Record<Language, CommentSyntax> = {
     docstring: [],
     quotes: ['"', "'"],
     lineBounded: [],
+    blockAtLineStart: true,
+    // Spec 085 R2-11: a regex literal holding `#` is code, and heredocs and
+    // %-literals are strings.
+    regexLiterals: true,
+    heredoc: 'ruby',
   },
   php: {
     line: ['//', '#'],
@@ -1711,6 +1726,8 @@ const COMMENT_SYNTAX: Record<Language, CommentSyntax> = {
     docstring: [],
     quotes: ['"', "'"],
     lineBounded: [],
+    notLineOpener: ['#['],
+    heredoc: 'php',
   },
   sql: {
     line: ['--'],
@@ -1840,7 +1857,7 @@ const MARKERS: Record<Language, Marker[]> = {
     { re: /\bnamespace\s+[\w\\]+;/g, weight: 2 },
   ],
   c: [
-    { re: /^\s*#include\s*[<"]/gm, weight: 3 },
+    { re: /^[ \t]*#include\s*[<"]/gm, weight: 3 },
     { re: /\bint\s+main\s*\(/g, weight: 3 },
     { re: /\bprintf\s*\(|\bfprintf\s*\(/g, weight: 3 },
     { re: /\bstd::\w+/g, weight: 3 },
@@ -1848,7 +1865,7 @@ const MARKERS: Record<Language, Marker[]> = {
     { re: /\btypedef\s+struct\b/g, weight: 3 },
     { re: /\bvoid\s*\*|\bchar\s*\*/g, weight: 2 },
     { re: /\b(?:size_t|uint\d+_t|int\d+_t)\b/g, weight: 2 },
-    { re: /^\s*#(?:define|ifndef|pragma)\b/gm, weight: 3 },
+    { re: /^[ \t]*#(?:define|ifndef|pragma)\b/gm, weight: 3 },
     { re: /\bcout\s*<<|\bstd::endl\b/g, weight: 3 },
   ],
   sql: [

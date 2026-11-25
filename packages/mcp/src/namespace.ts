@@ -20,6 +20,7 @@
 import './identity.js'
 import { resolveTeamNamespace, type TeamNamespaceResult } from '@veilio-inc/cli/team-namespace'
 import { readCredential, readTeamRecord } from '@veilio-inc/cli/credential'
+import { retryWait } from '@veilio-inc/cli/cloud'
 import { readTeamUnlock } from '@veilio-inc/cli/team-unlock'
 import { projectOverride, resolveOverride, type Env } from '@veilio-inc/cli/client'
 type PrimeOptions = { retryDelayMs?: number; env?: Env }
@@ -57,9 +58,6 @@ export interface ResolvedNamespace {
   /** What the CLI's resolver found - including why it is 'local' when the team
    *  exists but its maps were not read (locked, unavailable). Never silent. */
   found: TeamNamespaceResult
-  /** False for an older instance's server-merged namespace: usable to anonymize,
-   *  never to restore - it cannot tell a disputed placeholder (spec 028). */
-  conflictDetection: boolean
   /** Spec 066: whose `reserved.json` this checkout numbers from - the signed-in
    *  account in a team, its maps read or not (FR-001). `teamId` null: in a team
    *  whose id is unknown here. Null where no team numbering applies. */
@@ -77,7 +75,6 @@ function localFrom(
     conflicts: {},
     highest: {},
     found,
-    conflictDetection: true,
     owner,
   }
 }
@@ -114,10 +111,9 @@ async function fetchNamespace(
     )
   }
   if (found.status !== 'team') return localFrom(found)
-  const owner =
-    credential && found.teamId
-      ? { instance: credential.instance, account: credential.account, teamId: found.teamId }
-      : null
+  const owner = credential
+    ? { instance: credential.instance, account: credential.account, teamId: found.teamId }
+    : null
   const { namespace, aliases, conflicts, highest } = found.analysis
   // A team with no maps yet has no namespace to share: 'local', as before. (A
   // team whose maps exist but none opened is 'unavailable', from the resolver.)
@@ -132,7 +128,6 @@ async function fetchNamespace(
     conflicts,
     highest,
     found,
-    conflictDetection: found.conflictDetection,
     owner,
   }
 }
@@ -192,6 +187,13 @@ let primeGeneration = 0
 const STARTUP_DEADLINE_MS = 10_000
 /** How often an 'unavailable' team is asked again, from a tool call. */
 const UNAVAILABLE_RECHECK_MS = 30_000
+/** A rate-limited one is asked again after the wait its refusal names: the
+ *  seconds Cloud gave, or a minute. Each recheck spends the same limit (e85
+ *  review). Null when the team is not rate-limited. */
+const rateLimitedRecheckMs = (): number | null =>
+  current.found.status === 'unavailable' && current.found.refusal !== undefined
+    ? retryWait(current.found.retryAfter).seconds * 1000
+    : null
 
 let primedWith: { home?: string; opts: PrimeOptions } = { opts: {} }
 let lastAttemptAt = 0
@@ -270,7 +272,7 @@ export function refreshNamespaceIfStale(): 'unlocked' | 'retrying' | 'changed' |
           { instance: credential.instance, account: credential.account },
           primedWith.home
         ) !== null
-      : now - lastAttemptAt >= UNAVAILABLE_RECHECK_MS
+      : now - lastAttemptAt >= (rateLimitedRecheckMs() ?? UNAVAILABLE_RECHECK_MS)
   if (!due) return null
   priming = null
   void primeNamespace(primedWith.home, primedWith.opts)
@@ -282,9 +284,13 @@ let settledFlag = true
  *  another project, and numbering with it - even once - would put that
  *  project's placeholders into this one's store (FR-013). */
 function reloadForAnotherProject(): Promise<ResolvedNamespace> {
+  // A rate limit is per account, not per project: it still refuses until the
+  // new project's answer arrives (e85 review).
+  const limited = current.found.status === 'unavailable' ? current.found.refusal : undefined
   current = localFrom({
     status: 'unavailable',
     reason: "the team's maps for the project now in use are still loading",
+    ...(limited ? { refusal: limited } : {}),
   })
   invalidated = false
   priming = null

@@ -12,8 +12,17 @@ import {
   type GuardIO,
   type ToolEvent,
 } from '../vendor/guard/guard.ts'
-import { bandText, MODEL_NOTE, statusText } from '../vendor/guard/ui.ts'
+import { bandText, MODEL_NOTE, statusText, stillStopped } from '../vendor/guard/ui.ts'
 import { deepRewrite } from '../vendor/guard/fields.ts'
+import {
+  attachedNotice,
+  COMMAND_LINE_REFUSED,
+  KNOWN_COMMAND_FIELDS,
+  maskedNames,
+  unknownFieldRefusal,
+  unknownTextField,
+  unseenPromptRefusal,
+} from '../vendor/guard/prompt-fields.ts'
 import {
   commandRows,
   configDirOf,
@@ -36,6 +45,8 @@ const MASK_RESERVE_MS = 2_000
 // its own, well inside the hook's budget. Past it, or on any failure, the
 // listing goes fully masked; it is never left out.
 const LISTING_MS = 300
+// What /veilio takes (its handler below): anything else is a status request.
+const VEILIO_SWITCHES: ReadonlySet<string> = new Set(['', 'on', 'off'])
 
 function deadline<K extends HookEvent>(next: Next<K>, cap = Infinity): number {
   const left = Number(next?.budget?.remainingMs ?? 8_000) - MASK_RESERVE_MS
@@ -55,6 +66,21 @@ const offers = new Map<string, AgentOfferInput>()
 let pinned: PublicMarketplace[] = []
 let ignored: string[] = []
 let saidIgnored = false
+// Spec 083 (strings.md #5): attachments are named once a session.
+let saidAttached = false
+// Spec 078 (bench only): when VEILIO_GUARD_TIMING names a file, the guard's
+// time per afterTool call is written there, one `after\t<ms>` line each. Read
+// once; unset, nothing is kept or written.
+let timingFile: Promise<string | undefined> | null = null
+const timings: string[] = []
+async function recordTiming($: Host, ms: number): Promise<void> {
+  timingFile ??= $.env.get('VEILIO_GUARD_TIMING').catch(() => undefined)
+  const file = await timingFile
+  if (!file) return
+  timings.push(`after\t${ms}`)
+  await $.fs.write(file, `${timings.join('\n')}\n`).catch(() => undefined)
+}
+
 // What was read of the plugin cache, by file and mtime, for the session.
 const listingCache = new ListingCache()
 
@@ -91,11 +117,33 @@ async function listingEntries($: Host, kind: 'skills' | 'agents'): Promise<strin
   return Promise.race([work, late]).catch((): string[] => [])
 }
 
+/** `git ls-files -z` in `root`, or null. Review round 1 #2: the repository's
+ *  config cannot start a program (core.fsmonitor). Cut short by the host
+ *  (4 MiB, a large repository; round 3 #3): the whole listing keeps what
+ *  came, less the last entry, which may be cut; a pathspec listing is none. */
+function gitList($: Host, root: string, pathspec: readonly string[]): Promise<string[] | null> {
+  return $.process
+    .run(['git', '-c', 'core.fsmonitor=false', 'ls-files', '-z', ...pathspec], { cwd: root })
+    .then(
+      (r) => {
+        if (r.exitCode !== 0) return null
+        const files = r.stdout.split('\0').filter(Boolean)
+        if (!r.isStdoutTruncated) return files
+        return pathspec.length > 0 ? null : files.slice(0, -1)
+      },
+      () => null
+    )
+}
+
 // The guard is loaded by whichever event comes first: the first prompt's
 // context can arrive before session.start has finished.
 async function ready($: Host): Promise<Guard> {
   if (guard) return guard
   if (!loading) {
+    const windows = $.env.get('OS').then(
+      (os) => os === 'Windows_NT',
+      () => false
+    )
     const io: GuardIO = {
       read: (path) => $.fs.read(path),
       write: (path, text) => $.fs.write(path, text),
@@ -105,15 +153,64 @@ async function ready($: Host): Promise<Guard> {
           (s) => s.realPath,
           () => undefined
         ),
+      // Review round 1 #5: the path itself, not where it leads (a link that
+      // leads nowhere yet included).
+      isLink: (path) =>
+        $.fs.stat(path).then(
+          (s) => s.isLink === true,
+          () => false
+        ),
+      // Spec 074: a search's line is cut at a path only when it is a file.
+      isFile: (path) =>
+        $.fs.stat(path, { resolve: true }).then(
+          (s) => s.kind === 'file',
+          () => false
+        ),
+      fileSize: (path) =>
+        $.fs.stat(path, { resolve: true }).then(
+          (s) => s.size,
+          () => undefined
+        ),
       // Spec 050: the tracked files, so the index can mask a result by what it
       // contains. Not a git checkout, or git missing: only the files a result
       // names are indexed.
       sleep: (ms) => $.clock.sleep(ms),
-      list: (root) =>
-        $.process.run(['git', 'ls-files', '-z'], { cwd: root }).then(
-          (r) => (r.exitCode === 0 ? r.stdout.split('\0').filter(Boolean) : null),
-          () => null
-        ),
+      // Spec 078 R6: the host's write takes no mode (T020), so a created
+      // file is made owner-only by chmod, and checked with stat (macOS, then
+      // GNU). Windows: neither (ACLs, as the CLI).
+      chmod: async (path) => {
+        if (await windows) return
+        const r = await $.process.run(['chmod', '600', path])
+        if (r.exitCode !== 0) throw new Error(`chmod failed: ${r.stderr ?? ''}`)
+      },
+      mode: async (path) => {
+        if (await windows) return 0o600
+        for (const argv of [
+          ['stat', '-f', '%Lp', path],
+          ['stat', '-c', '%a', path],
+        ]) {
+          const r = await $.process.run(argv).catch(() => null)
+          if (r?.exitCode === 0 && /^[0-7]{3,4}\s*$/.test(r.stdout)) return parseInt(r.stdout, 8)
+        }
+        return undefined
+      },
+      // A leftover of an older version's off switch (retireLegacyOffRecord).
+      remove: async (path) => {
+        // The host has no file delete. No shell parses the path: argv only,
+        // and on Windows a literal path (`del` would read `/.veilio` as a switch).
+        const r = (await windows)
+          ? await $.process.run([
+              'powershell',
+              '-NoProfile',
+              '-Command',
+              `Remove-Item -LiteralPath '${path.replace(/\//g, '\\').replace(/'/g, "''")}' -Force`,
+            ])
+          : await $.process.run(['rm', '-f', path])
+        if (r.exitCode !== 0) throw new Error('not removed')
+      },
+      windows: async () => windows,
+      list: (root) => gitList($, root, []),
+      listVeilio: (root) => gitList($, root, ['--', ':(icase).veilio']),
     }
     const g = new Guard(io, config)
     // Where the CLI keeps its rules cache (spec 065); none known, no rules.
@@ -124,9 +221,16 @@ async function ready($: Host): Promise<Guard> {
         () => undefined
       )
     loading = $.session.cwd().then(async (cwd) => {
+      // Spec 086: CDPATH as Claude Code's environment has it, for a bare cd;
+      // one the host cannot answer is unknown, and a bare cd is refused.
+      g.cdpath = await Promise.resolve()
+        .then(() => $.env.get('CDPATH'))
+        .then(
+          (v) => (typeof v === 'string' && v ? { value: v } : ('unset' as const)),
+          () => 'unknown' as const
+        )
       await g.load(cwd, await home)
-      // The organisation's guard ignores a project's own off switch.
-      if (g.state === 'off' && (await isManaged($))) g.state = 'on'
+      for (const text of g.notices.splice(0)) $.ui.log(text)
       guard = g
       return g
     })
@@ -142,8 +246,15 @@ async function ready($: Host): Promise<Guard> {
 // Run by the organisation: managed settings list this plugin in
 // prependPlugins, so it runs before every mod a user installs, and a user's
 // own settings cannot switch it off (spec 033 US3).
-async function isManaged($: Host): Promise<boolean> {
-  const policy: unknown = await $.settings.read({ source: 'policy' }).catch(() => ({}))
+async function isManaged($: Host): Promise<boolean | 'unknown'> {
+  // Spec 085 R2-19: a policy that cannot be read is not "not managed":
+  // /veilio off must not switch off the organisation's guard.
+  let policy: unknown
+  try {
+    policy = await $.settings.read({ source: 'policy' })
+  } catch {
+    return 'unknown'
+  }
   const prepend =
     policy && typeof policy === 'object'
       ? (policy as { prependPlugins?: unknown }).prependPlugins
@@ -153,6 +264,10 @@ async function isManaged($: Host): Promise<boolean> {
     prepend.some((id) => typeof id === 'string' && id.startsWith('veilio-guard@'))
   )
 }
+
+/** strings.md #65 (spec 085 R2-19, approved 2026-11-08). */
+const POLICY_UNREAD =
+  "Veilio couldn't read your organisation's managed settings, so it stays on. It can't be switched off here until they can be read."
 
 function isTexts(v: unknown): v is readonly string[] {
   return Array.isArray(v) && v.every((c) => typeof c === 'string')
@@ -171,6 +286,7 @@ export function register(on: On, options: Options = {}) {
     Array.isArray(options.publicMarketplaces) ? options.publicMarketplaces : []
   ))
   saidIgnored = false
+  saidAttached = false
 
   on('session.start', async ($, e, next) => {
     const g = await ready($)
@@ -198,10 +314,19 @@ export function register(on: On, options: Options = {}) {
     $.ui.invalidate('ui.render')
     await $.command.register({
       name: 'veilio',
-      description: 'Veilio guard: status, and switch it on or off for this project',
+      description: 'Veilio guard: status, and switch it on or off until this session ends',
       argumentHint: '[on|off]',
       immediate: true,
     })
+    return next(e)
+  })
+
+  // Spec 083 (strings.md #5): a /clear ends the session with no session.start
+  // after it, so attachments are named again from here.
+  on('session.end', async ($, e, next) => {
+    saidAttached = false
+    // /veilio off lasts until the session ends, a /clear included.
+    if (guard?.state === 'off') await guard.setEnabled(true).catch(() => undefined)
     return next(e)
   })
 
@@ -212,14 +337,19 @@ export function register(on: On, options: Options = {}) {
     if (g.state === 'off') return next(e)
     if (g.state === 'stopped')
       return { deny: `Veilio refused this call: ${g.stoppedReason}. Run /veilio.` }
+    // Spec 086 FR-011: where Claude Code says the shell is as this call starts.
+    if (e.tool === 'Bash' || e.tool === 'PowerShell') g.atHost(await $.session.cwd())
     const before = await g.beforeTool(e, budget)
+    for (const text of g.notices.splice(0)) $.ui.log(text)
     if ('deny' in before) {
       $.ui.log(before.deny)
       $.ui.invalidate('ui.render')
       return before
     }
     const outcome = await next(before.args)
+    const startedAt = Date.now()
     const after = await g.afterTool(e.tool, before.args, outcome, deadline(next), budget)
+    await recordTiming($, Date.now() - startedAt)
     if ('deny' in after && after.deny.startsWith('Veilio withheld')) $.ui.log(after.deny)
     $.ui.invalidate('ui.render')
     return after
@@ -232,6 +362,9 @@ export function register(on: On, options: Options = {}) {
     if (g.state === 'off') return next(e)
     if (g.state === 'stopped')
       return { drop: `Veilio guard stopped: ${g.stoppedReason}. Run /veilio.` }
+    // Spec 083: a field the guard does not know, holding text, is not sent.
+    const unknown = unknownTextField(e)
+    if (unknown !== undefined) return { drop: unknownFieldRefusal(unknown) }
     // What you type is masked with every name the index knows: give it the
     // budget to reach a few more files first (spec 050).
     const state = g.index?.state
@@ -246,10 +379,27 @@ export function register(on: On, options: Options = {}) {
     const given = raw ?? []
     const [scan, ...scans] = g.learnTogether([e.text, ...given])
     await g.learnRuleNames([e.text, ...given], budget)
+    // Spec 083: a slash command's line is masked at command.run and the host
+    // applies no rewrite of it here, so it goes only when masking would not
+    // change it (its name too: a skill can be named after a project name).
     const text = g.applyText(e.text, 'prompt', scan, budget)
+    if (e.command && text !== e.text) return { drop: COMMAND_LINE_REFUSED }
     const context =
       raw !== undefined ? given.map((c, i) => g.applyContext(c, scans[i], budget)) : undefined
-    if (text !== e.text) $.ui.toast('Veilio masked names in your prompt before sending it.')
+    const changed = text !== e.text || (context ?? []).some((c, i) => c !== given[i])
+    // An unseen prompt that starts a turn takes no rewrite: one that needs
+    // masking is not sent.
+    if (changed && e.isMeta && e.turnId === undefined)
+      return {
+        drop: unseenPromptRefusal(maskedNames([e.text, ...given], [text, ...(context ?? [])])),
+      }
+    if (Array.isArray(e.attachments) && e.attachments.length > 0 && !saidAttached) {
+      saidAttached = true
+      const notice = attachedNotice(e.attachments.length)
+      $.ui.toast(notice)
+      $.ui.log(notice)
+    }
+    if (changed) $.ui.toast('Veilio masked names in your prompt before sending it.')
     return next({ ...e, text, ...(context ? { context } : {}) })
   }).catch(async () => ({ drop: PROMPT_FAILED }))
 
@@ -272,7 +422,8 @@ export function register(on: On, options: Options = {}) {
       : listing
         ? g.applyListing(r.text, await listingEntries($, listing), budget)
         : g.applyText(r.text, 'result', undefined, budget)
-    return { ...r, text }
+    // Spec 083 FR-005: the masked text, and no other field.
+    return { text }
   }).catch(async () => ({ text: null }))
 
   // Recorded, never changed: the provenance of the agent listing's entries.
@@ -319,12 +470,16 @@ export function register(on: On, options: Options = {}) {
 
   // What the developer sees: the real names, drawn on this machine only. The
   // stored transcript keeps the placeholders.
-  on('ui.render', { component: ['AssistantMessage', 'UserMessage'] }, async ($, e, next) => {
-    const g = guard
-    const text = e.props?.text
-    if (!g || g.state !== 'on' || typeof text !== 'string') return next(e)
-    return next({ ...e, props: { ...e.props, text: g.displayText(text) } })
-  })
+  on(
+    'ui.render',
+    { component: ['AssistantMessage', 'UserMessage', 'CommandOutput'] },
+    async ($, e, next) => {
+      const g = guard
+      const text = e.props?.text
+      if (!g || g.state !== 'on' || typeof text !== 'string') return next(e)
+      return next({ ...e, props: { ...e.props, text: g.displayText(text) } })
+    }
+  )
 
   // A row's input, and its result: an edit's diff, a command's output. Only
   // placeholders change, so the result still fits the tool's schema.
@@ -355,10 +510,61 @@ export function register(on: On, options: Options = {}) {
     return below ? Box({ flexDirection: 'column', children: [line, below] }) : line
   })
 
+  // Spec 083: a command's arguments are masked, a built-in's too: nothing says
+  // its line stays out of the model's requests (second review).
+  on('command.run', async ($, e, next) => {
+    const g = await ready($)
+    // One rule budget per hook invocation, threaded through its calls (security review).
+    const budget = g.invocation()
+    if (g.state === 'off') return next(e)
+    const unknown = unknownTextField(e, KNOWN_COMMAND_FIELDS)
+    if (unknown !== undefined) return { text: unknownFieldRefusal(unknown) }
+    const args = String(e.args ?? '')
+    // /veilio's switch runs as typed, stopped too; any other argument of it is
+    // masked like any command's (security review of 43b6227).
+    const own = e.command === 'veilio' && VEILIO_SWITCHES.has(args.trim())
+    const asTyped = own || args.trim() === ''
+    // Stopped: nothing can be masked, and what a command records for the model
+    // cannot be held back once it ran, so only /veilio's switch runs.
+    const stopped = () => `Veilio guard stopped: ${g.stoppedReason}. Run /veilio.`
+    if (g.state === 'stopped') return own ? next(e) : { text: stopped() }
+    let masked = args
+    if (!asTyped) {
+      const state = g.index?.state
+      if (state === 'new' || state === 'indexing')
+        await g.indexProject(deadline(next), budget).catch(() => undefined)
+      const [scan] = g.learnTogether([args])
+      await g.learnRuleNames([args], budget)
+      masked = g.applyText(args, 'prompt', scan, budget)
+      if (masked !== args) $.ui.toast('Veilio masked names in your prompt before sending it.')
+    }
+    // What the command records for the model is passed as it is: the host
+    // refuses a hook that changes an entry next gave it (COVERAGE.md). Its
+    // printed text goes in the model's requests too, from a plugin not bundled
+    // with Claude Code (CommandRunResult): masked, and the row is drawn with
+    // the real names.
+    const r = await next({ ...e, args: masked })
+    // Read again: the run may have switched the guard (/veilio) or stopped it.
+    const now = g.state as Guard['state']
+    if (typeof r.text !== 'string' || now === 'off') return r
+    // Stopped while it ran (another writer's map): its text is withheld.
+    if (now === 'stopped') return own ? r : { ...r, text: stopped() }
+    await g.learnRuleNames([r.text], budget)
+    // /veilio's status is the guard's own prose, which the secret scan misreads
+    // ("secrets removed."): only the project's path in it can hold a name.
+    if (own) {
+      const root = g.root && g.applyText(g.root, 'prompt', undefined, budget)
+      return root ? { ...r, text: r.text.split(g.root).join(root) } : r
+    }
+    return { ...r, text: g.applyText(r.text, 'result', undefined, budget) }
+  }).catch(async () => ({ text: PROMPT_FAILED }))
+
   on('command.run', { command: 'veilio' }, async ($, e) => {
     const g = await ready($)
-    const managed = await isManaged($)
+    const known = await isManaged($)
+    const managed = known === true
     const arg = String(e.args ?? '').trim()
+    if (arg === 'off' && known === 'unknown') return { text: POLICY_UNREAD }
     if (arg === 'off' && managed) {
       return {
         text: "Veilio guard is set up by your organisation's managed settings, so it can't be switched off here.",
@@ -366,8 +572,15 @@ export function register(on: On, options: Options = {}) {
     }
     if (arg === 'off' || arg === 'on') {
       await g.setEnabled(arg === 'on')
+      for (const text of g.notices.splice(0)) $.ui.log(text)
       $.ui.invalidate('ui.render')
     }
-    return { text: statusText(g, managed) }
+    const text = statusText(g, managed)
+    // Spec 085 L14 (strings.md #8): on does not lift a stop, and says so.
+    if (arg === 'on' && g.state === 'stopped') {
+      const [, ...rest] = text.split('\n')
+      return { text: [stillStopped(g.stoppedReason), ...rest].join('\n') }
+    }
+    return { text }
   })
 }

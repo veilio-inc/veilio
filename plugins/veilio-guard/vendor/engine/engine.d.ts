@@ -1,4 +1,5 @@
 import type { ValueSpan } from './ordinaryWords.js';
+import { type RuleBudget } from './rule-pattern.js';
 import type { AnonymizeOptions, AnonymizeResult, CommentExposure, IdentifierRole, RestoreOptions, RestoreResult, StrippedItemType, SymbolMap } from './types.js';
 import { type Language, type LanguageOption } from './languages.js';
 import type { ScanOptions, SecretFinding, SecretType } from './secrets.js';
@@ -17,13 +18,14 @@ export declare function withAiPreamble(anonymized: string, map?: SymbolMap): str
 /**
  * How much comment prose this source would send unmasked.
  *
- * `anonymize` returns the same measurement for the text it produced, which is
- * the number to prefer. This entry point exists for the moments after that,
+ * Reads the text as given, with no map: a name `anonymize` would replace in a
+ * comment is counted here. `anonymize` returns the measurement for the text it
+ * produced, which is the number to prefer. This entry point exists for the moments after that,
  * when a manual mark has just moved a name out of a comment — or an unmark has
  * put one back — and the figure on screen would otherwise describe the previous
  * version of the text.
  */
-export declare function measureCommentExposure(code: string, language?: LanguageOption): CommentExposure;
+export declare function measureCommentExposure(code: string, language?: LanguageOption, where?: Pick<AnonymizeOptions, 'fileKind' | 'path'>): CommentExposure;
 /** Base for spans the author marked by hand. Not an IdentifierRole: a manual
  *  mark is frequently not an identifier at all — a surname in a comment, a bare
  *  account number — which is the entire reason the feature exists. */
@@ -72,13 +74,17 @@ export declare function classifyIdentifiers(code: string, language?: Language): 
  *  `__proto__`, `constructor` and `prototype`, so a map validated with this
  *  cannot carry a prototype-pollution key. */
 export declare function isPlaceholder(token: string): boolean;
-/**
- * Extract qualifying identifiers from source code, sorted longest-first.
- * Filters out keywords, ALL_CAPS constants, placeholder-shaped tokens, and names ≤ 2 chars.
- * `language` selects the keyword set; it defaults to TypeScript so standalone
- * callers keep prior behavior.
- */
 export declare function extractIdentifiers(code: string, language?: Language): string[];
+/**
+ * Whether a custom rule's `pattern` matches `name`, on the engine's linear
+ * matcher, compile work and matching charged to `budget`, at most MAX_RULES
+ * patterns per budget. Exported so the guard matches exactly as anonymize does
+ * (spec 085 R2-17).
+ */
+export declare function safeMatch(pattern: string, name: string, budget: RuleBudget): boolean;
+/** A whole identifier as the engine extracts one (spec 085 R2-6: what a map
+ *  may hold under an identifier kind). ASCII until spec 082 widens it. */
+export declare const IDENTIFIER: RegExp;
 /** Where `code` holds values, as `anonymize` reads them (security review,
  *  round 3): an ordinary word there is masked, and a value under a
  *  credential key is redacted. */

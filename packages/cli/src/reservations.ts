@@ -7,10 +7,18 @@
 // it does not know. Nothing else writes these two files, and only the CLI and
 // the MCP server write them; the guard only reads `reserved.json`.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomInt } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
-import { refuseLinks } from './store.js'
+import {
+  isName,
+  openStoreFile,
+  prepareStoreWrite,
+  recordWritten,
+  storeIsOurs,
+  refuseNonNames,
+  StoreRefusal,
+  writeStoreFile,
+} from './store.js'
 import {
   highestPerKind,
   isLocalTag,
@@ -70,19 +78,18 @@ const reservedPath = (mapPath: string) => join(dirname(mapPath), RESERVED_FILE)
 const aliasesPath = (mapPath: string) => join(dirname(mapPath), ALIASES_FILE)
 
 function writePrivate(path: string, value: unknown): void {
-  refuseLinks(basename(path), dirname(path), path)
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
-  chmodSync(path, 0o600)
+  prepareStoreWrite(basename(path), path)
+  writeStoreFile(basename(path), path, `${JSON.stringify(value, null, 2)}\n`)
 }
 
 /** The member's blocks, or null before any was reserved. A malformed file is refused, never numbered from. */
 export function loadReserved(mapPath: string): ReservedFile | null {
   const path = reservedPath(mapPath)
-  if (!existsSync(path)) return null
+  const text = openStoreFile(RESERVED_FILE, path)
+  if (text === null) return null
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'))
+    parsed = JSON.parse(text)
   } catch {
     throw new ReservedFileError(path, 'it is not valid JSON')
   }
@@ -142,7 +149,9 @@ export function teamNumbering(
   let retired: string[] = []
   try {
     retired = Object.keys(loadAliases(mapPath))
-  } catch {
+  } catch (err) {
+    // A refused store is not unreadable (spec 085 R2-16 review).
+    if (err instanceof StoreRefusal) throw err
     // unreadable: numbering is still floored by the map itself
   }
   const own = sessionTag
@@ -150,7 +159,8 @@ export function teamNumbering(
   let held: ReservedFile | null = null
   try {
     held = loadReserved(mapPath)
-  } catch {
+  } catch (err) {
+    if (err instanceof StoreRefusal) throw err
     // malformed: no blocks, and never its tag
   }
   const tag = () => (sessionTag ??= drawTag())
@@ -187,7 +197,10 @@ export function localNumbering(
   let held: ReservedFile | null = null
   try {
     held = loadReserved(mapPath)
-  } catch {
+  } catch (err) {
+    // A refused store (tracked, a link, another user's) is not malformed: it
+    // is never replaced (spec 085 R2-16).
+    if (err instanceof StoreRefusal) throw err
     // malformed: replaced below when allowed, never numbered from
   }
   if (
@@ -246,11 +259,28 @@ export function localDroppedNote(n: number): string {
 
 /**
  * A server's words, safe for a terminal: control characters and Unicode format
- * characters (bidi overrides, zero-width) become `?` (code review of spec 066).
+ * characters (bidi overrides, zero-width) and the line and paragraph separators
+ * become `?` (code review of spec 066; spec 080 review).
  */
 export function printable(text: string): string {
   // eslint-disable-next-line no-control-regex -- matching them is the point
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, '?')
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/gu, '?')
+}
+
+/**
+ * A value about to be shown, every string in it made `printable` (spec 093
+ * item 9): what a Cloud call answered holds a teammate's words - a map's name,
+ * an id, a project's or a team's name. Applied where an answer is turned into
+ * text - the CLI's commands, the MCP server's results, a refusal's wording -
+ * never to the value a caller goes on working with.
+ */
+export function printableAll<T>(value: T): T {
+  if (typeof value === 'string') return printable(value) as T
+  if (Array.isArray(value)) return value.map(printableAll) as T
+  // Only plain records: a key, a date or a byte array is handed back as it is.
+  if (typeof value !== 'object' || value === null) return value
+  if (Object.getPrototypeOf(value) !== Object.prototype) return value
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, printableAll(v)])) as T
 }
 
 /** HH:MM on this machine's clock. */
@@ -317,15 +347,15 @@ export function loadAliases(mapPath: string): SymbolMap {
 
 /** Bounds on aliases.json, far above any real one. */
 const MAX_ALIASES = 1_000_000
-const MAX_NAME = 100_000
 
 /**
  * aliases.json, checked like map.json (security audit), and never thrown on
  * (security review of round 1: one bad entry cost teamNumbering every
- * retired placeholder). An entry whose name is not a string of 1 to 100000
- * characters, whose key is not a placeholder, or past the entry bound is
+ * retired placeholder). An entry whose name is not a name (isName: 1 to 200000
+ * characters, no control or line separator), whose key is not a placeholder, or past the entry bound is
  * dropped and counted in `ignored`; the rest are kept. A file that is not an
- * object of aliases is `unreadable`: no aliases, and never written over.
+ * object of aliases is `unreadable`: no aliases, and never written over. The
+ * one throw is the store's refusal of a link or a tracked file (spec 085).
  */
 export function readAliases(mapPath: string): {
   aliases: SymbolMap
@@ -334,10 +364,12 @@ export function readAliases(mapPath: string): {
 } {
   const path = aliasesPath(mapPath)
   const none = { aliases: {}, ignored: 0, unreadable: true as const }
-  if (!existsSync(path)) return { aliases: {}, ignored: 0 }
+  // A link or a tracked store is refused, not read as unreadable (spec 085 R1).
+  const text = openStoreFile(ALIASES_FILE, path)
+  if (text === null) return { aliases: {}, ignored: 0 }
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'))
+    parsed = JSON.parse(text)
   } catch {
     return none
   }
@@ -348,13 +380,7 @@ export function readAliases(mapPath: string): {
   let kept = 0
   const aliases: SymbolMap = {}
   for (const [p, name] of Object.entries(raw)) {
-    if (
-      kept < MAX_ALIASES &&
-      typeof name === 'string' &&
-      name.length > 0 &&
-      name.length <= MAX_NAME &&
-      isPlaceholder(p)
-    ) {
+    if (kept < MAX_ALIASES && isName(name) && isPlaceholder(p)) {
       aliases[p] = name
       kept++
     } else ignored++
@@ -364,17 +390,20 @@ export function readAliases(mapPath: string): {
 
 /** Remember renumbered placeholders' old meanings. One old placeholder never gets a second meaning. */
 export function addAliases(mapPath: string, entries: SymbolMap): void {
+  refuseNonNames(ALIASES_FILE, entries)
   const read = readAliases(mapPath)
   // Written over, an unreadable file would lose every old meaning it holds.
   if (read.unreadable)
     throw new Error(`${ALIASES_FILE} is not a readable aliases file; nothing was changed`)
   const aliases = read.aliases
+  const ours = storeIsOurs(mapPath)
   for (const [p, name] of Object.entries(entries))
     if (p in aliases && aliases[p] !== name)
       throw new Error(
         `${p} already stands for another name in ${ALIASES_FILE}; nothing was changed`
       )
   writePrivate(aliasesPath(mapPath), { version: 1, aliases: { ...aliases, ...entries } })
+  recordWritten(mapPath, ours)
 }
 
 /** How the CLI and the MCP name a placeholder left because its number was another member's. */
@@ -410,9 +439,10 @@ export function ownWithAliases(
   return { own, contested, ignored }
 }
 
-/** Said by restore (CLI and MCP) when map.json or aliases.json held keys that are not placeholders. */
+/** Said by restore (CLI and MCP) when aliases.json held keys that are not
+ *  placeholders. (A map.json holding one is refused whole by the store.) */
 export function ignoredKeysNote(n: number): string {
-  return `ignored ${n} ${n === 1 ? 'entry' : 'entries'} in map.json or ${ALIASES_FILE} whose key is not a placeholder.`
+  return `ignored ${n} ${n === 1 ? 'entry' : 'entries'} in ${ALIASES_FILE} whose key is not a placeholder.`
 }
 
 export function contestedNote(placeholders: readonly string[]): string {

@@ -15,9 +15,13 @@ const CORE = [
   'mapfile',
   'paths',
   'policy',
+  'prompt-fields',
+  'reading',
   'rules',
   'saved-index',
   'scrub',
+  'search',
+  'shell',
   'ui',
 ]
 const DEST = 'plugins/veilio-guard/vendor/guard'
@@ -45,7 +49,7 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 describe('sync-guard-core', () => {
-  it('copies the 13 core files byte for byte and points engine.ts at the vendored engine', () => {
+  it('copies the 17 core files byte for byte and points engine.ts at the vendored engine', () => {
     expect(run()).toBe(0)
     for (const f of CORE)
       expect(readFileSync(join(root, DEST, `${f}.ts`), 'utf8')).toBe(`// ${f}\n`)

@@ -1,10 +1,19 @@
 {
   "name": "veilio",
-  "owner": { "name": "Veilio", "url": "https://veilio.dev" },
+  "owner": {
+    "name": "Veilio",
+    "url": "https://veilio.dev"
+  },
   "plugins": [
     {
       "name": "veilio-guard",
-      "source": "./plugins/veilio-guard",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/veilio-inc/veilio.git",
+        "path": "plugins/veilio-guard",
+        "ref": "veilio-guard@0.11.3",
+        "sha": "044f21eaa53e85d8b8b1acdef5d5ac0e1834d444"
+      },
       "description": "Keeps your real identifiers and secrets away from the model in Claude Code."
     }
   ]

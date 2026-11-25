@@ -1,5 +1,140 @@
 # @veilio-inc/mcp
 
+## 0.11.4
+
+### Patch Changes
+
+- [#264](https://github.com/veilio-inc/veilio/pull/264) [`884e6c3`](https://github.com/veilio-inc/veilio/commit/884e6c3aadd56c0f86f42717fe248ec445dd2a60) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Follows the CLI: a map over a limit is refused before it is sent, a rate limit is reported in one sentence with the time to wait, and a map file holding a key that is not a placeholder is refused.
+- Updated dependencies [[`884e6c3`](https://github.com/veilio-inc/veilio/commit/884e6c3aadd56c0f86f42717fe248ec445dd2a60)]:
+  - @veilio-inc/cli@0.13.4
+
+## 0.11.3
+
+### Patch Changes
+
+- [#259](https://github.com/veilio-inc/veilio/pull/259) [`cd7ea7a`](https://github.com/veilio-inc/veilio/commit/cd7ea7a0c5d4a0e9c2ccca9eab20cfeb090c2824) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Redacts more provider keys, passwords under non-English names, multi-line values and login-command passwords. Update, then rotate any such secret masked with an earlier version.
+- Updated dependencies [[`cd7ea7a`](https://github.com/veilio-inc/veilio/commit/cd7ea7a0c5d4a0e9c2ccca9eab20cfeb090c2824)]:
+  - @veilio-inc/cli@0.13.3
+
+## 0.11.2
+
+### Patch Changes
+
+- [#255](https://github.com/veilio-inc/veilio/pull/255) [`1157c67`](https://github.com/veilio-inc/veilio/commit/1157c674482176624b7f773670117cd1be9a6efb) Thanks [@DlgSHi](https://github.com/DlgSHi)! - The restore and destructive switches are ignored when a project file names them in any JSON spelling or cannot be parsed. Shell scripts, Dockerfiles, YAML, `.env`, INI and text files are masked without reading `//` or `/*` as comments, and the values of a Kubernetes Secret are redacted, with engine 1.19.2.
+- Updated dependencies [[`1157c67`](https://github.com/veilio-inc/veilio/commit/1157c674482176624b7f773670117cd1be9a6efb)]:
+  - @veilio-inc/cli@0.13.2
+
+## 0.11.1
+
+### Patch Changes
+
+- [#248](https://github.com/veilio-inc/veilio/pull/248) [`2d34816`](https://github.com/veilio-inc/veilio/commit/2d34816b9d0af342e2ac5abf0d31844510fd9043) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio scrub` and the MCP server's anonymize tools now stop and say so when the saved custom rules cannot be read, where before they masked without them. The MCP server ignores `VEILIO_MCP_RESTORE` and `VEILIO_MCP_DESTRUCTIVE` when the project's own `.mcp.json` sets them, and map ids and names from Cloud are shown without control characters. Two runs saving one project's map at once can no longer leave a placeholder standing for two names, and the GitHub Action's message for other events names the `paths` input.
+- Updated dependencies [[`2d34816`](https://github.com/veilio-inc/veilio/commit/2d34816b9d0af342e2ac5abf0d31844510fd9043)]:
+  - @veilio-inc/cli@0.13.1
+
+## 0.11.0
+
+### Minor Changes
+
+- [#238](https://github.com/veilio-inc/veilio/pull/238) [`760b541`](https://github.com/veilio-inc/veilio/commit/760b5412abb29135e186395db3538ec875efc3e4) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `anonymize_file` and `anonymize_text` mask a name the map holds wherever it stands in a comment. The tool description no longer says real identifiers never enter the model's context: it says what is masked and what is left as written.
+
+### Patch Changes
+
+- [#238](https://github.com/veilio-inc/veilio/pull/238) [`241f0a7`](https://github.com/veilio-inc/veilio/commit/241f0a7dd6fb0af17b2bc00458f35865d9ba5dc9) Thanks [@DlgSHi](https://github.com/DlgSHi)! - The custom-rules line of a result says when team rules wait for a key confirmation.
+
+- [#238](https://github.com/veilio-inc/veilio/pull/238) [`3ee41fe`](https://github.com/veilio-inc/veilio/commit/3ee41fe056c4e8e6d9318578f6ede8cf0309b541) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Depends on the CLI release that refuses a key-derivation cost from Cloud below 600,000 or above 4,000,000 iterations.
+- Updated dependencies [[`760b541`](https://github.com/veilio-inc/veilio/commit/760b5412abb29135e186395db3538ec875efc3e4), [`241f0a7`](https://github.com/veilio-inc/veilio/commit/241f0a7dd6fb0af17b2bc00458f35865d9ba5dc9), [`8db279a`](https://github.com/veilio-inc/veilio/commit/8db279a74c78218d6946d0f9f5c5acf65edaa7f1)]:
+  - @veilio-inc/cli@0.13.0
+
+## 0.10.1
+
+### Patch Changes
+
+- [#236](https://github.com/veilio-inc/veilio/pull/236) [`2c8aa28`](https://github.com/veilio-inc/veilio/commit/2c8aa2862928b25d90530bae41f67ef4a3bec1a7) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `anonymize_text` and `anonymize_file` refuse when Cloud rate-limits the read of the team's maps (429) and the machine knows the account's team, saying to run the command again in a minute, instead of masking from the local namespace. The other fallbacks (team key locked, Cloud unreachable or failing) are unchanged.
+- Updated dependencies [[`2c8aa28`](https://github.com/veilio-inc/veilio/commit/2c8aa2862928b25d90530bae41f67ef4a3bec1a7)]:
+  - @veilio-inc/cli@0.12.1
+
+## 0.10.0
+
+### Minor Changes
+
+- [#228](https://github.com/veilio-inc/veilio/pull/228) [`a88f5db`](https://github.com/veilio-inc/veilio/commit/a88f5dba1590a8750d76c73dcda1750f465115d0) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Security audit run-2 (spec 085 part 3): `anonymize_file` masks a file in its extension's language and warns when the language asked for differs; team content Cloud serves in plain is never used; team rules apply only under a confirmed team key and a new team whitelist is announced once; a project too large to read whole exempts no import.
+
+### Patch Changes
+
+- Updated dependencies [[`a88f5db`](https://github.com/veilio-inc/veilio/commit/a88f5dba1590a8750d76c73dcda1750f465115d0)]:
+  - @veilio-inc/cli@0.12.0
+
+## 0.9.1
+
+### Patch Changes
+
+- [#221](https://github.com/veilio-inc/veilio/pull/221) [`64662a6`](https://github.com/veilio-inc/veilio/commit/64662a618103f8ef21f511f33bf67ded984b2b62) Thanks [@DlgSHi](https://github.com/DlgSHi)! - A team map write that Cloud refuses because it was sealed under a team-key version this account does not hold now says so, instead of reporting a key change owed. The words come from the CLI dependency, so the MCP tools and the CLI say the same thing.
+- Updated dependencies [[`c1cf7ed`](https://github.com/veilio-inc/veilio/commit/c1cf7ed2a9e8bf101e6fe3851fde23dfae910849)]:
+  - @veilio-inc/cli@0.11.1
+
+## 0.9.0
+
+### Minor Changes
+
+- [#212](https://github.com/veilio-inc/veilio/pull/212) [`b7740d0`](https://github.com/veilio-inc/veilio/commit/b7740d015210ec03f18a5a4368679d287eef4f08) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `restore_text` is off unless you start the server with `VEILIO_MCP_RESTORE=1` in its configuration. When the agent calls it, the restored text - the real names - is in the agent's context from then on, and an instruction hidden in a file the agent reads could ask for it. To restore an answer without that, run `veilio restore` in a terminal. With the variable set, the server says so on start (stderr).
+
+  `anonymize_file` and `scan_secrets` refuse a file on Veilio's raw-only list (.env, private keys, credential stores, .veilio/) - as written, through a link, or under a Windows stream or short name - and the server's own map, aliases and reservations files wherever they live. A credential preview shows only the last four characters and the length (`…vJKx (39 chars)`; `•••• (9 chars)` for 12 characters or fewer).
+
+- [#218](https://github.com/veilio-inc/veilio/pull/218) [`dea80c4`](https://github.com/veilio-inc/veilio/commit/dea80c4054b67bdab8c5cf6ea966845bfa91a54e) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Team maps are written only under a team key whose granter this device confirmed. A newer version that was refused or did not open blocks writing under an older one, kept in `~/.veilio/key-pins.json` so it survives logout and a later answer that leaves it out; `veilio team unlock --forget-refused` lifts it when the team really removed that version. `veilio team unlock` judges each key: one you made, or one from a teammate you confirmed, is used to save maps; one from a teammate not yet confirmed is kept read-only and its fingerprint is printed; one granted by someone no longer an active member reads and never writes; a confirmed teammate's changed key, or a key labelled as yours that is not, is not stored, and `veilio team trust` with its new fingerprint fetches and stores it. New: `veilio team trust <team> <fingerprint>` records the confirmation (in `~/.veilio/key-pins.json`, never sent to Veilio), and `veilio keys fingerprint` shows your own. `maps push --team`, `maps update` and the MCP server's `maps_create` and `maps_update` refuse while the newest team key is not confirmed, and a custom rule's name is never hashed for the server under an unconfirmed key. After upgrading, run `veilio team unlock` once; a teammate's grant needs one `veilio team trust` per device.
+
+### Patch Changes
+
+- Updated dependencies [[`b7740d0`](https://github.com/veilio-inc/veilio/commit/b7740d015210ec03f18a5a4368679d287eef4f08), [`dea80c4`](https://github.com/veilio-inc/veilio/commit/dea80c4054b67bdab8c5cf6ea966845bfa91a54e)]:
+  - @veilio-inc/cli@0.11.0
+
+## 0.8.4
+
+### Patch Changes
+
+- [#209](https://github.com/veilio-inc/veilio/pull/209) [`ac85dda`](https://github.com/veilio-inc/veilio/commit/ac85dda45ae36a011e8c13aefa25478a2f7d6863) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `restore_text`, `symbol_map_summary` and the `anonymize_*` tools refuse a map that git tracks, one reached through a link, or one another user owns (through the CLI's store), and `maps_remove` no longer names the map when `confirmName` does not match.
+- Updated dependencies [[`ac85dda`](https://github.com/veilio-inc/veilio/commit/ac85dda45ae36a011e8c13aefa25478a2f7d6863)]:
+  - @veilio-inc/cli@0.10.0
+
+## 0.8.3
+
+### Patch Changes
+
+- [#201](https://github.com/veilio-inc/veilio/pull/201) [`f0086e1`](https://github.com/veilio-inc/veilio/commit/f0086e143e4d6a21ad31cb796bbd4d9947119f2e) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `restore` strips a JSDoc block only where its `/**` opens in code, not inside a string, a template literal, a regex literal or another comment. `"src/**/*.ts"` no longer loses the rest of its line, `"a/**/b"` no longer takes every line up to the next `*/` with it, and a `/** */` inside a `//` comment stays in that comment (inside a `// TODO` it is stripped once, with the TODO). An empty `/**/` is a plain block comment. JSDoc inside a fenced markdown code block is still stripped.
+
+  What counts as code is a lexical reading, not a parse, so a few cases are guesses. Where a guess is wrong, the result is no worse than the old pattern, which stripped from any `/**` to the next `*/`: apart from one shape, `*/**`, where the new reading strips the real JSDoc that follows, it strips nothing the old pattern kept.
+
+  - a `/` is read as a regex literal or a division from the character before it. After `)`, `}` or `<` the guess can be wrong: `if (x) /[/**]/` and `a < /"/.test(s)` read the `/` as a division, so the regex's `/**` or quote counts as code. A misread can hide a JSDoc that should go, or shift where a string or comment starts and strip a `/**` that is not one;
+  - a markdown fence line (three or more backticks or tildes at the start of a line, indented or not) is read as a fence. It ends a backtick left open before it. So a `~~~` line inside a template literal ends that literal for this reading, and that flips which backticks open and close until the next fence line: later code may be read as a template and a later template as code. A JavaScript line starting with `~~~` is read as a fence;
+  - a backtick that never closes is read as prose, but two stray backticks in prose still pair up as a template literal, and a JSDoc between them is kept.
+
+- [#198](https://github.com/veilio-inc/veilio/pull/198) [`3693f2c`](https://github.com/veilio-inc/veilio/commit/3693f2cbffb8c6d5e97a2f6b9d4ed25995f79dae) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `restore` keeps the writer's text as written and removes only the noise it strips. Python's two blank lines between top-level definitions (PEP 8) are no longer squashed to one, and blank lines and whitespace-only lines are no longer rewritten file-wide.
+
+  Each stripped item is removed where it sits:
+
+  - a line that held only stripped items goes, and where removed lines sat among blank lines, the longest stretch of blank lines is kept, counted once;
+  - an item at the start of a line takes the space after it and keeps the line's indent (for code after a multi-line JSDoc, the indent the JSDoc began at), and one at the end takes the spaces before it;
+  - an item inside a line leaves the spacing around it.
+
+  Stripped items report the AI response's own line numbers. A JSDoc and a `//` comment on the same line are both stripped. CRLF text is handled the same way as LF. Restore stays linear on long runs of spaces and on many stripped items.
+
+- Updated dependencies [[`f0086e1`](https://github.com/veilio-inc/veilio/commit/f0086e143e4d6a21ad31cb796bbd4d9947119f2e), [`3693f2c`](https://github.com/veilio-inc/veilio/commit/3693f2cbffb8c6d5e97a2f6b9d4ed25995f79dae), [`65fa5f4`](https://github.com/veilio-inc/veilio/commit/65fa5f41bdd24d9285cf472da4f90a0333359ef9)]:
+  - @veilio-inc/cli@0.9.2
+
+## 0.8.2
+
+### Patch Changes
+
+- [#196](https://github.com/veilio-inc/veilio/pull/196) [`eba612c`](https://github.com/veilio-inc/veilio/commit/eba612c72ed438fd92de8325d30a0e5901772a17) Thanks [@DlgSHi](https://github.com/DlgSHi)! - At startup, without veilio-guard, the server prints one line to stderr and tells the agent the same in its instructions: in Claude Code, to install the guard; in other agents, to turn off the agent's own file and shell tools. `CI` silences it.
+- Updated dependencies [[`eba612c`](https://github.com/veilio-inc/veilio/commit/eba612c72ed438fd92de8325d30a0e5901772a17)]:
+  - @veilio-inc/cli@0.9.1
+
+## 0.8.1
+
+### Patch Changes
+
+- [#192](https://github.com/veilio-inc/veilio/pull/192) [`0cc838f`](https://github.com/veilio-inc/veilio/commit/0cc838f9b1b0834e50054b7be7fad2f1299524f8) Thanks [@DlgSHi](https://github.com/DlgSHi)! - The server's instructions to the agent no longer say real identifiers never enter its context. They say MCP does not stop the agent reading files with its own tools, and that with a coding agent the guard is what keeps the names from the model. The package description says the same.
+
 ## 0.8.0
 
 ### Minor Changes

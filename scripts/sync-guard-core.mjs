@@ -30,10 +30,14 @@ const CORE = [
   'mapfile.ts',
   'paths.ts',
   'policy.ts',
+  'prompt-fields.ts',
+  'reading.ts',
   'rules.ts',
   // Spec 069 R2: guard.ts imports it; the plugin never sets savedIndex, so it is never used there.
   'saved-index.ts',
   'scrub.ts',
+  'search.ts',
+  'shell.ts',
   'ui.ts',
 ]
 const PACKAGE = "'@veilio-inc/engine'"

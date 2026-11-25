@@ -68,7 +68,9 @@ const teamKeys = (o: Record<string, unknown> = {}): string =>
     ...ME,
     teamId: 't1',
     expiresAt: FUTURE,
-    keys: [{ version: 1, key: KEY32 }],
+    // Confirmed (writable), as after a `team unlock` that judged the wrap
+    // trusted: only then are team rules applied (spec 085 R2-8).
+    keys: [{ version: 1, key: KEY32, granter: { id: 'u1', publicKey: 'GRANTER' }, writable: true }],
     ...o,
   })
 
@@ -107,12 +109,17 @@ test("rules load only when the cache's instance and account match the credential
 test('none are loaded when the cache is missing, damaged or from another account', async () => {
   const cred = { [CREDENTIAL]: JSON.stringify({ token: 't', ...ME }) }
   expect((await readGuardRules(files(cred), HOME)).state).toBe('none-pulled')
-  expect((await readGuardRules(files({ ...cred, [RULES]: '{"inst' }), HOME)).state).toBe(
-    'none-pulled'
+  // Spec 093, review round 1: a cache that is there and cannot be read is said
+  // apart from no cache. No rule is applied either way.
+  const truncated = await readGuardRules(files({ ...cred, [RULES]: '{"inst' }), HOME)
+  expect(truncated).toMatchObject({ state: 'unreadable', rules: [] })
+  const unknownKind = await readGuardRules(
+    files({ ...cred, [RULES]: cache([{ type: 'replace' }]) }),
+    HOME
   )
-  expect(
-    (await readGuardRules(files({ ...cred, [RULES]: cache([{ type: 'replace' }]) }), HOME)).state
-  ).toBe('none-pulled')
+  expect(unknownKind).toMatchObject({ state: 'unreadable', rules: [] })
+  // Signed out, a damaged cache is nobody's: nothing to pull again.
+  expect((await readGuardRules(files({ [RULES]: '{"inst' }), HOME)).state).toBe('none-pulled')
   const other = await readGuardRules(
     files(signedIn([PHOENIX], { ...ME, account: 'someone@else.com' })),
     HOME
@@ -139,7 +146,13 @@ test('an unsupported pattern or an engine placeholder in a hand-edited cache is 
   })
   const r = await readGuardRules(read, HOME)
   expect(r.rules.map((x) => x.id)).toEqual(['r1'])
-  expect(r.skipped).toEqual({ vaultLocked: 2, teamLocked: 0, unopenable: 0, refused: 3 })
+  expect(r.skipped).toEqual({
+    vaultLocked: 2,
+    teamLocked: 0,
+    unopenable: 0,
+    refused: 3,
+    teamUnconfirmed: 0,
+  })
 })
 
 // ── only while the key is held (spec 065 FR-006) ───────────────────────────
@@ -180,7 +193,7 @@ const TEAM_TABLE: [string, boolean, string | null][] = [
     teamKeys({
       keys: [
         { version: 1, key: '***' },
-        { version: 2, key: KEY32 },
+        { version: 2, key: KEY32, granter: { id: 'u1', publicKey: 'GRANTER' }, writable: true },
       ],
     }),
   ],
@@ -197,7 +210,7 @@ for (const [name, held, file] of TEAM_TABLE) {
 test('after vault lock a cached personal rule is not applied, and counts as vaultLocked', async ($, on) => {
   home(on)
   // `veilio vault lock` removed the key; the cache still names the rule.
-  project(on, withKey(PMK, null, [PHOENIX]))
+  project(on, withKey(PMK, null, [PHOENIX]), { ownEnv: true })
   const bash = recordedRaw('Bash')
   const r = bash.r as { result: Record<string, unknown> }
   on('tool.call', () => ({ ...r, result: { ...r.result, stdout: 'deploying phoenix' } }))
@@ -210,7 +223,7 @@ test('after vault lock a cached personal rule is not applied, and counts as vaul
 
 test('an expired personal-maps key leaves a cached personal rule unapplied, with no lock command', async ($, on) => {
   home(on)
-  project(on, withKey(PMK, pmk({ expiresAt: PAST }), [PHOENIX]))
+  project(on, withKey(PMK, pmk({ expiresAt: PAST }), [PHOENIX]), { ownEnv: true })
   const bash = recordedRaw('Bash')
   const r = bash.r as { result: Record<string, unknown> }
   on('tool.call', () => ({ ...r, result: { ...r.result, stdout: 'deploying phoenix' } }))
@@ -219,7 +232,11 @@ test('an expired personal-maps key leaves a cached personal rule unapplied, with
 
 test('after team lock a cached team rule is not applied, and counts as teamLocked', async ($, on) => {
   home(on)
-  project(on, { ...withKey(TEAM_KEYS, null, [KEEP_CANARY]), [MAP]: mapFile({ __CLS__1: CANARY }) })
+  project(
+    on,
+    { ...withKey(TEAM_KEYS, null, [KEEP_CANARY]), [MAP]: mapFile({ __CLS__1: CANARY }) },
+    { ownEnv: true }
+  )
   const read = recorded('Read')
   on('tool.call', () => read.r)
   const fromRead: string = res(await $.tool.call(eventOf(read))).file.content
@@ -232,7 +249,7 @@ test('after team lock a cached team rule is not applied, and counts as teamLocke
 
 test('a replace rule masks an ordinary-word codename in a Read', async ($, on) => {
   home(on)
-  const p = project(on, signedIn([PHOENIX]))
+  const p = project(on, signedIn([PHOENIX]), { ownEnv: true })
   on('tool.call', () => ({
     ref: 1,
     result: {
@@ -260,7 +277,7 @@ test('a replace rule masks an ordinary-word codename in a Read', async ($, on) =
 
 test('a replace rule masks the codename in command output, and the placeholder restores in an edit', async ($, on) => {
   home(on)
-  const p = project(on, signedIn([PHOENIX]))
+  const p = project(on, signedIn([PHOENIX]), { ownEnv: true })
   const bash = recordedRaw('Bash')
   const r = bash.r as { result: Record<string, unknown> }
   const edit = recorded('Edit')
@@ -288,7 +305,7 @@ test('a replace rule masks the codename in command output, and the placeholder r
 
 test('a replace rule masks the codename in a typed prompt', async ($, on) => {
   home(on)
-  const p = project(on, signedIn([PHOENIX]))
+  const p = project(on, signedIn([PHOENIX]), { ownEnv: true })
   const sent: Fields[] = []
   on('prompt.submit', (_, e) => {
     sent.push(e)
@@ -299,10 +316,26 @@ test('a replace rule masks the codename in a typed prompt', async ($, on) => {
   expect(JSON.parse(p.files[MAP]!).map.__CODENAME__1).toBe('phoenix')
 })
 
+test("a replace rule masks the codename in a command's arguments and in what it prints", async ($, on) => {
+  home(on)
+  const p = project(on, signedIn([PHOENIX]), { ownEnv: true })
+  const ran: string[] = []
+  on('command.run', (_, e) => {
+    ran.push(e.args)
+    return { text: e.args ? 'done' : 'phoenix is up' }
+  })
+  // What it prints first: the codename is learned from the output itself.
+  const out = await $.command.run({ command: 'status', args: '' })
+  expect(out.text).toBe('__CODENAME__1 is up')
+  await $.command.run({ command: 'review', args: 'why does phoenix fail' })
+  expect(ran[1]).toBe('why does __CODENAME__1 fail')
+  expect(JSON.parse(p.files[MAP]!).map.__CODENAME__1).toBe('phoenix')
+})
+
 test('a rule-made entry the map holds stays masked in the readable view, though an ordinary word', async ($, on) => {
   home(on)
   // The map holds the engine's own entry from before the rule: 064 shows it.
-  project(on, { ...signedIn([PHOENIX]), [MAP]: mapFile({ __STR__3: 'phoenix' }) })
+  project(on, { ...signedIn([PHOENIX]), [MAP]: mapFile({ __STR__3: 'phoenix' }) }, { ownEnv: true })
   const bash = recordedRaw('Bash')
   const r = bash.r as { result: Record<string, unknown> }
   on('tool.call', () => ({ ...r, result: { ...r.result, stdout: 'phoenix is up' } }))
@@ -313,7 +346,11 @@ test('a rule-made entry the map holds stays masked in the readable view, though 
 
 test('a whitelist rule keeps a distinctive name readable in a Read, in output and in a prompt', async ($, on) => {
   home(on)
-  project(on, { ...signedIn([KEEP_CANARY]), [MAP]: mapFile({ __CLS__1: CANARY }) })
+  project(
+    on,
+    { ...signedIn([KEEP_CANARY]), [MAP]: mapFile({ __CLS__1: CANARY }) },
+    { ownEnv: true }
+  )
   const read = recorded('Read')
   const bash = recordedRaw('Bash')
   const r = bash.r as { result: Record<string, unknown> }
@@ -335,7 +372,7 @@ test('a whitelist rule keeps a distinctive name readable in a Read, in output an
 
 test('rules from another account are not applied', async ($, on) => {
   home(on)
-  project(on, signedIn([PHOENIX], { ...ME, account: 'someone@else.com' }))
+  project(on, signedIn([PHOENIX], { ...ME, account: 'someone@else.com' }), { ownEnv: true })
   const bash = recordedRaw('Bash')
   const r = bash.r as { result: Record<string, unknown> }
   on('tool.call', () => ({ ...r, result: { ...r.result, stdout: 'deploying phoenix' } }))
@@ -348,7 +385,7 @@ test("the guard's own keep rule still applies, ahead of the account's rules", as
   home(on)
   // A replace rule that would take the package's name: the keep rule wins.
   const vitest = { ...PHOENIX, id: 'r3', pattern: '^(?:vitest|luhnValid)$' }
-  project(on, { ...COLD_FILES, ...signedIn([vitest]) })
+  project(on, { ...COLD_FILES, ...signedIn([vitest]) }, { ownEnv: true })
   on('session.start', () => ({ cwd: ROOT }))
   const content = COLD_FILES[`${ROOT}/tests/secrets.test.ts`]!
   on('tool.call', () => ({
@@ -375,4 +412,27 @@ test("the guard's own keep rule still applies, ahead of the account's rules", as
   expect(seen).toContain("import { describe, expect, it } from 'vitest'")
   expect(seen).not.toContain('luhnValid')
   expect(seen).toContain('__CODENAME__')
+})
+
+// Spec 085 part 3, R2-7 and R2-8 in the guard: cached team rules are judged
+// again - a team whitelist must be exact names, and a team rule applies only
+// while the team key it came under is confirmed (writable).
+const WIDE = { ...KEEP_CANARY, id: 'wide', name: 'WideOpen', pattern: '[A-Za-z_$][A-Za-z0-9_$]*' }
+
+test('R2-7: a broad team whitelist in the cache is refused, and the name masked', async () => {
+  const r = await readGuardRules(files(signedIn([WIDE])), HOME)
+  expect(r.rules).toEqual([])
+  expect(r.skipped.refused).toBe(1)
+})
+
+test('R2-8: a team rule under a key not confirmed is not applied', async () => {
+  const unconfirmed = teamKeys({ keys: [{ version: 1, key: KEY32 }] })
+  const r = await readGuardRules(files(withKey(TEAM_KEYS, unconfirmed, [KEEP_CANARY])), HOME)
+  expect(r.rules).toEqual([])
+  expect(r.skipped.teamUnconfirmed).toBe(1)
+})
+
+test('R2-7, R2-8: an exact-name team whitelist under a confirmed key applies', async () => {
+  const r = await readGuardRules(files(signedIn([KEEP_CANARY])), HOME)
+  expect(r.rules.map((x) => x.id)).toEqual(['r2'])
 })

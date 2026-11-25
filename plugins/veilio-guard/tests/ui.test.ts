@@ -22,8 +22,15 @@ function drawn(on: TestOn, seen: Fields[]) {
   })
 }
 
-async function loaded($: TestHost, on: TestOn, files: Record<string, string>) {
-  const p = project(on, files)
+async function loaded(
+  $: TestHost,
+  on: TestOn,
+  files: Record<string, string>,
+  opts: Parameters<typeof project>[2] = {}
+) {
+  // The band registers HOME itself (ownEnv); every other test gets the
+  // helper's, where its map is recorded (spec 085 R2-3).
+  const p = project(on, files, opts)
   on('session.start', () => ({ cwd: ROOT }))
   return p
 }
@@ -37,6 +44,22 @@ test("Claude's reply is drawn with the real names", async ($, on) => {
     SITE('AssistantMessage', { text: 'The bug is in __CLS__1.', isFirstOfReply: true })
   )
   expect(await ui.find({ type: 'Text', text: `The bug is in ${CANARY}.` })).toBeDefined()
+})
+
+test("a command's output row is drawn with the real names", async ($, on) => {
+  await loaded($, on, { [`${ROOT}/.veilio/map.json`]: mapFile({ __CLS__1: CANARY }) })
+  const seen: Fields[] = []
+  drawn(on, seen)
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: ROOT })
+  await $.ui.mount(
+    SITE('CommandOutput', {
+      command: 'review',
+      args: '',
+      text: 'Reviewed __CLS__1',
+      isErrored: false,
+    })
+  )
+  expect(seen[0].props.text).toBe(`Reviewed ${CANARY}`)
 })
 
 test('a tool row is drawn with the real names in its input', async ($, on) => {
@@ -121,8 +144,9 @@ test('the band says the guard is on, with what it did', async ($, on) => {
 })
 
 test('the band warns while the guard is off', async ($, on) => {
-  await loaded($, on, { [`${ROOT}/.veilio/guard.json`]: JSON.stringify({ enabled: false }) })
+  await loaded($, on, {}, { home: '/home/dev' })
   drawn(on, [])
+  await $.command.run({ command: 'veilio', args: 'off' })
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: ROOT })
   const ui = await $.ui.mount(
     SITE('AbovePrompt', {
@@ -135,7 +159,7 @@ test('the band warns while the guard is off', async ($, on) => {
     })
   )
   expect(
-    await ui.find({ type: 'Text', text: /OFF for this project: Claude reads raw code/ })
+    await ui.find({ type: 'Text', text: /OFF until this session ends: Claude reads raw code/ })
   ).toBeDefined()
 })
 
@@ -210,18 +234,22 @@ const RULE = {
 }
 
 async function band($: TestHost, on: TestOn, files: Record<string, string>): Promise<string> {
-  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? HOME : undefined }))
-  await loaded($, on, {
-    [`${HOME}/.veilio/credential.json`]: JSON.stringify({ token: 't', ...ME }),
-    // The personal-maps key still held: without it the cached rules are not applied.
-    [`${HOME}/.veilio/personal-maps-key.json`]: JSON.stringify({
-      v: 1,
-      ...ME,
-      expiresAt: '2999-01-01T00:00:00.000Z',
-      key: btoa(String.fromCharCode(...new Uint8Array(32).fill(5))),
-    }),
-    ...files,
-  })
+  await loaded(
+    $,
+    on,
+    {
+      [`${HOME}/.veilio/credential.json`]: JSON.stringify({ token: 't', ...ME }),
+      // The personal-maps key still held: without it the cached rules are not applied.
+      [`${HOME}/.veilio/personal-maps-key.json`]: JSON.stringify({
+        v: 1,
+        ...ME,
+        expiresAt: '2999-01-01T00:00:00.000Z',
+        key: btoa(String.fromCharCode(...new Uint8Array(32).fill(5))),
+      }),
+      ...files,
+    },
+    { home: HOME }
+  )
   const seen: Fields[] = []
   drawn(on, seen)
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: ROOT })
@@ -256,6 +284,13 @@ test('the band counts the custom rules applied', async ($, on) => {
 
 test('the band says when no custom rules are pulled, and how to pull them', async ($, on) => {
   expect(await band($, on, {})).toContain(' · custom rules: none pulled - run `veilio rules pull`')
+})
+
+test('the band says when the rules on this machine cannot be read, apart from none pulled', async ($, on) => {
+  const damaged = { [`${HOME}/.veilio/rules.json`]: '{"instance":' }
+  expect(await band($, on, damaged)).toContain(
+    ' · custom rules: cannot be read - run veilio rules pull · '
+  )
 })
 
 test('the band says when the rules on this machine are for another account', async ($, on) => {
@@ -361,4 +396,47 @@ test('Unicode format characters in a refusal’s detail never reach the band (co
   )
   expect(text).toContain('team numbers refused (server: boom?evil?x?y?)')
   expect(text).not.toMatch(/\p{Cf}/u)
+})
+
+// Spec 085 part 3, R2-18 (security audit run-2): the screen was drawn from the
+// whole map - names beforeTool would not restore, and values with terminal
+// control or format characters. Drawn now only from what would be restored,
+// through printable(); a map value that is not a name refuses the map.
+test('R2-18: a name not yet shown is drawn as its placeholder', async ($, on) => {
+  await loaded(
+    $,
+    on,
+    { [`${ROOT}/.veilio/map.json`]: mapFile({ __CLS__901: 'QuasarLedger' }) },
+    { noGit: true }
+  )
+  const seen: Fields[] = []
+  drawn(on, seen)
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: ROOT })
+  await $.ui.mount(SITE('AssistantMessage', { text: 'see __CLS__901', isFirstOfReply: true }))
+  expect(seen[0]?.props.text).toBe('see __CLS__901')
+})
+
+test('R2-18: a format character in a drawn value is shown as ?', async ($, on) => {
+  await loaded($, on, {
+    [`${ROOT}/.veilio/map.json`]: mapFile({ __CLS__1: 'Payment‮Gateway' }),
+  })
+  const seen: Fields[] = []
+  drawn(on, seen)
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: ROOT })
+  await $.ui.mount(SITE('AssistantMessage', { text: 'see __CLS__1', isFirstOfReply: true }))
+  expect(seen[0]?.props.text).toBe('see Payment?Gateway')
+})
+
+test('R2-18: a map value with a control character refuses the map', async ($, on) => {
+  const p = await loaded($, on, {
+    [`${ROOT}/.veilio/map.json`]: mapFile({ __CLS__900: 'ok\u001b[8m' }),
+  })
+  const seen: Fields[] = []
+  drawn(on, seen)
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: ROOT })
+  await $.ui.mount(SITE('AssistantMessage', { text: 'see __CLS__900', isFirstOfReply: true }))
+  expect(JSON.stringify(seen)).not.toContain('\u001b')
+  const status = await $.command.run({ command: 'veilio', args: '' })
+  expect(status.text).toContain('a map entry is not a name')
+  void p
 })

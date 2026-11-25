@@ -43,6 +43,10 @@ export interface ParsedArgs {
   strict: boolean
   /** Keep JSDoc blocks when restoring. */
   keepDocs: boolean
+  /** `scan --name <path>`: the file name stdin stands for (spec 085 L1). */
+  stdinName: string | null
+  /** `scan --blobs <listing>`: a git raw listing; the blobs come on stdin. */
+  blobsFile: string | null
   /** Allow a map write that would drop entries already on disk. */
   force: boolean
   /**
@@ -79,6 +83,8 @@ export interface ParsedArgs {
    * one word for two opposite directions is how somebody loses the wrong copy.
    */
   allowDrop: boolean
+  /** `maps adopt --yes`: no question (spec 085 R2-3). */
+  yes: boolean
 
   /**
    * `team unlock` / `team lock`.
@@ -94,9 +100,13 @@ export interface ParsedArgs {
    * server above all. `vault`, not `team`: it is the account's own key.
    */
   vaultAction: ActionOf<'vault'> | null
+  /** `keys fingerprint` (spec 080 item 7a). */
+  keysAction: ActionOf<'keys'> | null
   /** `vault unlock --days N`, `team unlock --days N`: how long the unlock
    *  lasts. Null: the default, 7 days. */
   days: number | null
+  /** `team unlock --forget-refused` (spec 080 review). */
+  forgetRefused: boolean
   /** `projects` (or `projects list`) and `projects use <name|id>`. */
   projectsAction: ActionOf<'projects'> | null
   /** `rules pull`. */
@@ -159,6 +169,7 @@ const ACTION_FIELD = {
   maps: 'mapsAction',
   team: 'teamAction',
   vault: 'vaultAction',
+  keys: 'keysAction',
   projects: 'projectsAction',
   rules: 'rulesAction',
   guard: 'guardAction',
@@ -200,16 +211,21 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     clear: false,
     strict: false,
     keepDocs: false,
+    stdinName: null,
+    blobsFile: null,
     force: false,
     team: false,
     device: false,
     instance: null,
     mapsAction: null,
     allowDrop: false,
+    yes: false,
     teamAction: null,
     vaultAction: null,
+    keysAction: null,
     projectsAction: null,
     days: null,
+    forgetRefused: false,
     rulesAction: null,
     guardAction: null,
     agent: null,
@@ -352,6 +368,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       case '--keep-docs':
         parsed.keepDocs = true
         break
+      case '--name':
+        parsed.stdinName = requireValue(arg, argv[++i])
+        break
+      case '--blobs':
+        parsed.blobsFile = requireValue(arg, argv[++i])
+        break
       case '--team':
         parsed.team = true
         break
@@ -372,6 +394,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         parsed.days = Number(value)
         break
       }
+      case '--forget-refused':
+        parsed.forgetRefused = true
+        break
       case '--allow-drop':
         parsed.allowDrop = true
         break
@@ -380,6 +405,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         break
       case '--accept-unverified':
         parsed.acceptUnverified = true
+        break
+      case '--yes':
+        parsed.yes = true
         break
       case '--instance': {
         const value = requireValue(arg, argv[++i])

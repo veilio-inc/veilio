@@ -89,6 +89,8 @@ import {
   sessionStops,
   textOf,
   veilioFingerprint,
+  guardStops,
+  hookTimes,
 } from './bench-lib.mjs'
 import { pathToFileURL } from 'node:url'
 
@@ -357,6 +359,7 @@ function readStream(path) {
     }
   }
   sent.push(...toolResults)
+  const stops = guardStops(lines)
   const u = result.usage ?? {}
   const final = String(result.result ?? '')
   return {
@@ -375,6 +378,8 @@ function readStream(path) {
     guardRefused: toolResults.filter((t) => /Veilio refused this call|away from the model/.test(t))
       .length,
     guardWithheld: toolResults.filter((t) => /Veilio withheld this result/.test(t)).length,
+    // Spec 078: what each refusal and withhold met, to explain them per task.
+    guardStops: stops,
     // A team arm's in-session `veilio scrub` or MCP call that met Cloud's rate
     // limit (300 / 15 min): a cost of the arm, not a product failure.
     rateLimited: toolResults.filter((t) => /Too many requests|\b429\b/.test(t)).length,
@@ -461,7 +466,11 @@ async function runClaude(a, prompt, repo, dir, base) {
     writeFileSync(cfg, JSON.stringify(a.mcpConfig))
     args.push('--mcp-config', cfg)
   }
-  const env = sessionEnv(a, { bin: a.veilioOnPath ? veilioBin(a.home ?? CLI_HOME) : '' })
+  const env = {
+    ...sessionEnv(a, { bin: a.veilioOnPath ? veilioBin(a.home ?? CLI_HOME) : '' }),
+    // Spec 078: the guard writes its time per afterTool call here.
+    ...(a.guard ? { VEILIO_GUARD_TIMING: `${base}.timing` } : {}),
+  }
   const { run, wallMs } = await runAgent('claude', args, {
     cwd: repo,
     env,
@@ -600,6 +609,7 @@ async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs 
     mapBefore,
     mapAfter: mapSize(repo),
     wallMs,
+    guardHookMs: existsSync(`${base}.timing`) ? hookTimes(readFileSync(`${base}.timing`, 'utf8')) : null,
     ...stream,
   }
   // What the team made of it: published or refused, restored or not.

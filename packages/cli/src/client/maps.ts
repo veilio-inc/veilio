@@ -27,9 +27,12 @@ import {
   encryptMapForVault,
   encryptTeamMap,
   importTeamKey,
+  InvalidMapError,
   isEngineBase,
   isSaneBlock,
   parseVaultEnvelope,
+  sealableMap,
+  sealablePlaintext,
   LOCAL_PREFIX,
   MAX_PLACEHOLDER_NUMBER,
   teamBaseOf,
@@ -37,7 +40,13 @@ import {
   type SymbolMap,
   type TeamMapEnvelope,
 } from '@veilio-inc/engine'
-import { servedAs, teamKeyBytes, teamKeyVersion, wireBase } from '../hashed-bases.js'
+import {
+  servedAs,
+  teamKeyBytes,
+  teamKeyUnconfirmed,
+  teamKeyVersion,
+  wireBase,
+} from '../hashed-bases.js'
 import {
   CloudError,
   createMap,
@@ -58,6 +67,7 @@ import {
   drawTag,
   loadAliases,
   loadReserved,
+  printable,
   resetSessionTag,
   saveReserved,
 } from '../reservations.js'
@@ -67,7 +77,7 @@ const NUMBERED = /^(__[A-Z][A-Z0-9_]*__)(\d+)$/
 import { readCredential, type Credential } from '../credential.js'
 import { ensureBlocks, type BlocksOutcome } from './blocks.js'
 import { loadMap, loadRemote, saveMap } from '../store.js'
-import { readTeamUnlock } from '../team-unlock.js'
+import { readTeamUnlock, writeKeyOf } from '../team-unlock.js'
 import { describeMaps, resolveTeamNamespace, vouchNumbers } from '../team-namespace.js'
 import {
   importPersonalMapsKey,
@@ -99,6 +109,9 @@ export interface ClientContext {
    * environment. The MCP server passes its own; tests pass theirs.
    */
   env?: Env
+  /** Wait this many milliseconds (the one wait of `vault unlock`). Undefined:
+   *  a timer. */
+  sleep?: (ms: number) => Promise<void>
 }
 
 const DEFAULT_NAME = 'from the terminal'
@@ -153,9 +166,11 @@ export async function listCloudMaps(ctx: ClientContext): Promise<
   } catch (err) {
     return cloudRefusal(err, credential)
   }
+  // Spec 093 item 9: an id or a name that is not text is not shown as sent.
+  const text = (v: unknown): string => (typeof v === 'string' ? v : '?')
   const shape = (mine: boolean) => (m: CloudMapList['personalMaps'][number]) => ({
-    id: m.id,
-    name: m.name,
+    id: text(m.id),
+    name: text(m.name),
     scope: m.scope,
     count: m.identifier_count,
     mine,
@@ -265,8 +280,12 @@ async function openPersonal(
 interface TeamKeys {
   /** The team these keys were unlocked for. */
   teamId: string
+  /** Its name when the unlock kept one, else its id: for the refusal only. */
+  teamName: string
   all: { version: number; key: CryptoKeyLike }[]
-  newest: { version: number; key: CryptoKeyLike }
+  /** The write key: the newest stored version, and only while it is
+   *  writable (spec 080 item 7a). Null refuses every write. */
+  newest: { version: number; key: CryptoKeyLike } | null
 }
 
 /** The team keys `veilio team unlock` left. Read, never derived: nobody's
@@ -298,7 +317,19 @@ async function teamKeys(credential: Credential, ctx: ClientContext): Promise<Out
       continue
     }
   }
-  return ok({ teamId: unlock.teamId, all, newest: { version: newestStored.version, key: newest } })
+  return ok({
+    teamId: unlock.teamId,
+    teamName: printable(unlock.teamName ?? unlock.teamId),
+    all,
+    // Never an older writable version instead: a write belongs under the
+    // newest key, and an older one may be one a removed member still holds.
+    newest: writeKeyOf(unlock) ? { version: newestStored.version, key: newest } : null,
+  })
+}
+
+/** The key a team map is sealed under, or the refusal to write at all. */
+function writeKey(keys: TeamKeys): Outcome<{ version: number; key: CryptoKeyLike }> {
+  return keys.newest ? ok(keys.newest) : refuse('team_key_unconfirmed', { team: keys.teamName })
 }
 
 async function openTeam(
@@ -639,6 +670,7 @@ async function renumberUnreserved(
       const r = await reservePlaceholders(credential, found.teamId, asked, undefined, {
         keys,
         keyVersion: teamKeyVersion(credential, home, found.teamId),
+        unconfirmed: teamKeyUnconfirmed(credential, home, found.teamId),
         ...(found.reservations ? { reservations: found.reservations } : {}),
       })
       if (r.refused) return refuseNumbers(r.refused.detail)
@@ -730,6 +762,22 @@ function localEntriesRefusal(map: SymbolMap): { ok: false; refusal: Refusal } | 
     : null
 }
 
+/**
+ * The refusal of a map no reader would open again (over a limit, a value its
+ * kind is never made from), or null. Asked before anything is reserved or
+ * sent: a team push reserves numbers before it seals, and the sealing
+ * functions - which run the same check - would refuse too late for that.
+ */
+function unsealableRefusal(map: SymbolMap): { ok: false; refusal: Refusal } | null {
+  try {
+    sealablePlaintext(sealableMap(map))
+    return null
+  } catch (err) {
+    if (!(err instanceof InvalidMapError)) throw err
+    return refuse('map_unsealable', { detail: err.reason })
+  }
+}
+
 function renumberNote(n: number): string[] {
   return n > 0
     ? [
@@ -781,6 +829,8 @@ function teamWriteRefusal(
   label: { id: string; name: string }
 ): { ok: false; refusal: Refusal } {
   if (err instanceof CloudError) {
+    // Before the statuses: Cloud answers it with the rotation's 409 / 423.
+    if (err.body?.keyVersionNotHeld === true) return refuse('key_version_not_held')
     // POST answers an owed rotation with 409; PATCH uses 409 for a stale
     // version and 423 for the rotation (contracts/api.md).
     if (verb === 'create' && err.status === 409) return refuse('rotation_owed')
@@ -827,6 +877,11 @@ export async function createCloudMap(
   if (!stored) return refuse('not_signed_in')
   let map = loadMap(opts.mapPath)
   if (Object.keys(map).length === 0) return refuse('no_local_map', { path: opts.mapPath })
+  // As it will be sealed: a personal map goes up with its old placeholders.
+  const unsealable = unsealableRefusal(
+    opts.scope === 'personal' ? { ...loadAliases(opts.mapPath), ...map } : map
+  )
+  if (unsealable) return unsealable
   // A team map lands in a project; a personal map has none, so only a team
   // push resolves VEILIO_PROJECT (and pays for the listing that takes).
   let credential: ScopedCredential = stored
@@ -841,6 +896,8 @@ export async function createCloudMap(
   if (opts.scope === 'team') {
     const keys = await teamKeys(credential, ctx)
     if (!keys.ok) return keys
+    const write = writeKey(keys.value)
+    if (!write.ok) return write
     // Keys unlocked for a team this account has since left - or another
     // team entirely - must never seal a map for this one: the team could not
     // read it, and whoever holds that other key could. Checked HERE, at the
@@ -870,7 +927,7 @@ export async function createCloudMap(
     if (stuck) return stuck
     keepRenumbering(opts.mapPath, numbered.value)
     // Nothing above this line has sent a map (only the reservation, if any).
-    const envelope = await encryptTeamMap(keys.value.newest.key, map)
+    const envelope = await encryptTeamMap(write.value.key, map)
     let created: { id: string }
     try {
       created = await createMap(credential, {
@@ -878,7 +935,7 @@ export async function createCloudMap(
         map_data: JSON.stringify(envelope),
         identifier_count: count,
         scope: 'team',
-        key_version: keys.value.newest.version,
+        key_version: write.value.version,
       })
     } catch (err) {
       return teamWriteRefusal(err, credential, 'create', { id: '', name })
@@ -982,6 +1039,8 @@ export async function updateCloudMap(
   if (!id) return refuse('which_map')
   let local = loadMap(opts.mapPath)
   if (Object.keys(local).length === 0) return refuse('no_local_map', { path: opts.mapPath })
+  const unsealable = unsealableRefusal(local)
+  if (unsealable) return unsealable
   // VEILIO_PROJECT is a team map's question: a personal map belongs to no
   // project, so with the variable set it is found first, and a value that
   // names nothing never refuses it (FR-012a).
@@ -1026,6 +1085,8 @@ export async function updateCloudMap(
     const keys = await teamKeys(credential, ctx)
     if (!keys.ok) return keys
     if (list.team?.id !== keys.value.teamId) return refuse('team_key_mismatch')
+    const write = writeKey(keys.value)
+    if (!write.ok) return write
   }
 
   const team = summary.scope === 'team'
@@ -1042,6 +1103,8 @@ export async function updateCloudMap(
   if (team) {
     const keys = await teamKeys(credential, ctx)
     if (!keys.ok) return keys
+    const write = writeKey(keys.value)
+    if (!write.ok) return write
     // The team's maps, read once, with this one among them: its current
     // content comes from the same request as the clash check, not from a
     // second download (spec 052, the staging rate limit).
@@ -1087,8 +1150,8 @@ export async function updateCloudMap(
     keepRenumbering(opts.mapPath, numbered.value)
     notes = [...renumberNote(numbered.value.renumbered), ...check.value.notes]
     sealed = {
-      map_data: JSON.stringify(await encryptTeamMap(keys.value.newest.key, local)),
-      key_version: keys.value.newest.version,
+      map_data: JSON.stringify(await encryptTeamMap(write.value.key, local)),
+      key_version: write.value.version,
     }
   } else {
     const fetched = await fetchEnvelope(credential, id)
@@ -1106,6 +1169,9 @@ export async function updateCloudMap(
     // against the team, so they clash with nothing. The project's own map is
     // not changed.
     uploaded = { ...loadAliases(opts.mapPath), ...local }
+    // With them it is a larger map than the one checked above.
+    const tooMany = unsealableRefusal(uploaded)
+    if (tooMany) return tooMany
     const dropped = droppedBy(current, uploaded)
     if (dropped.length > 0 && opts.allowDrop !== true)
       return refuse('would_drop', { ...label, count: dropped.length, list: shortList(dropped) })

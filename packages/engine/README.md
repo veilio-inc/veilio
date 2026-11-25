@@ -4,6 +4,14 @@ Two-way code anonymizer for AI. Replace real identifiers in source code with rol
 placeholder tokens (`__CLS__1`, `__FN__2`, …) **before** sending it to an LLM,
 then restore them in the reply.
 
+> **Veilio is a set: install the guard, the CLI and the MCP server together.** Each does one job, and all three share one map (`.veilio/map.json`).
+>
+> - **[veilio-guard](../../plugins/veilio-guard/README.md)** keeps your names from the model while a coding agent works: it masks everything the agent reads - files, command output, search results and your prompts. Claude Code today; other agents are in progress.
+> - **[The CLI](../cli/README.md) (`@veilio-inc/cli`)** does what the guard cannot, because the guard makes no network call: `veilio scrub` builds the map before the first session, `veilio maps pull` brings in your team's map and its numbers, `veilio rules pull` your custom rules, `veilio restore` brings back the names in an answer, and `veilio scan` stops a live key in a commit or in CI.
+> - **[The MCP server](../mcp/README.md) (`@veilio-inc/mcp`)** gives the agent tools of its own: read a file masked, restore an answer (opt-in), scan for secrets. In an agent the guard does not cover yet, it is the way in - with the agent's own file and shell tools turned off.
+>
+> **Without the guard, the CLI and the MCP server protect only what passes through them.** An agent that reads files and test output with its own tools sends them to the model as written: in our benchmark (spec 067, run 3), project names reached the model in 93-95 of 96 sessions with the MCP server or the CLI alone, and in 0 of 96 with the guard.
+
 ```ts
 import { anonymize, restore } from '@veilio-inc/engine'
 
@@ -84,8 +92,8 @@ Not masked:
   pasted with no path whose language is only guessed is read by the
   net too, for a line's own `KEY=value` or `KEY := value`. In code a
   bare `key = word` may name a variable and keeps a reversible placeholder;
-- **comments**, on purpose (below). The result's `comments` counts how much
-  prose goes out as written;
+- **comments**, apart from names the map holds (below). The result's `comments`
+  counts how much comment text goes out as written;
 - **names written entirely in capitals** — constants, enum members, environment
   variable names: `ACME_TENANT_ID`, `process.env.ACME_API_KEY`. They stay
   readable so that SQL keywords and `MAX_RETRIES` stay code, which means a
@@ -119,9 +127,28 @@ partial. It rides on the result rather than in UI state, so the web app, the CLI
 and the MCP server all see the same fact rather than each deciding whether to
 mention it.
 
-Comments are never masked — they are prose, and turning them into ciphertext is
-what makes a downstream model refuse to help. That applies to `#` comments,
-Python docstrings, SQL `--`, and Ruby `=begin` blocks, not just `//`.
+Comment text is prose and is left as written — turning it into ciphertext is
+what makes a downstream model refuse to help — with one exception: a name the
+map holds is replaced by its placeholder wherever it stands as a whole word in
+a comment, so a comment cannot say what the placeholder beside it means. That
+covers `#` comments, Python docstrings, SQL `--`, and Ruby `=begin` blocks, not
+just `//`. A Python docstring is a triple-quoted text standing alone as the
+first statement of a module, class or function; any other triple-quoted text
+(an assigned query, an f-string, an argument) is a string and is masked like
+one. Where the position cannot be told, it is read as a string. A name the map
+does not hold yet, a person, a customer or a ticket number in a comment goes
+out as typed; mark those by hand (below). Single ordinary words and lowercase
+one-word string literals stay readable in comments.
+
+`/*` opens a comment only when the language is known (named with `language`, or by the caller from the file's extension); in a shell script, Dockerfile, YAML, `.env`, INI or plain-text file neither `//` nor `/*` opens one, and a `/*` that is never closed opens none. What is
+not a comment is code, so the names in it are masked and it is not counted in
+`comments`. A plain-text file is any file with no code extension: `.css`,
+`.scss`, `.tf`, `.proto`, `.gradle` and `.npmrc` files are read as plain text,
+their `//` and `/* */` comments included. In text whose language is only
+detected (pasted text, a pipe) `//` still opens a comment and `/*` does not: a
+word between `/*` and `*/` there, an ordinary one such as `the` or `one`
+included, can be given a placeholder like a name, and is then replaced in the
+comments of that text as well.
 
 ## Credential guard
 
@@ -139,11 +166,32 @@ const { anonymized, secrets } = anonymize(code)
 //                 preview: 'sk_l…MNOP (31 chars)', redacted: true }]
 ```
 
-The replacement never enters the map, so `restore()` cannot bring it back. AWS,
-Stripe, GitHub, Slack, OpenAI, Anthropic, Google and npm keys, JWTs, bearer
-tokens, PEM private keys and connection-string passwords are redacted; emails
-and private IPs are reported but left in place. Findings carry a truncated
+The replacement never enters the map, so `restore()` cannot bring it back. Keys
+of the providers listed in `SECURITY.md`, JWTs, bearer tokens, PEM private keys
+and connection-string passwords are redacted wherever they stand; so is a
+high-entropy value next to a credential word, a login flag or an `Authorization`
+header. Emails and private IPs are reported but left in place. Findings carry a truncated
 preview, never the full value — they are rendered in UIs and may be logged.
+
+A private key is redacted from its BEGIN line on, also when the END line is
+missing. In a Kubernetes manifest of `kind: Secret`, every value under `data`
+and `stringData` is redacted. A Secret produced by a template (Helm) is not
+recognised. The manifest is read in a YAML file (`options.path` or
+`options.fileKind`), in JSON (a `.json` `path`, or text that is JSON as a
+whole), and in text given with no `path`, no `fileKind` and no `language` when
+one line starts with an unquoted `kind:` that names Secret and another with an
+unquoted `data:` or `stringData:`; only those unindented keys are read there.
+A line that goes on after the word (`kind: Secret,`), or a `data:` line whose
+value ends in a comma, is read as code.
+In a file, a `List` that holds a Secret has the `data` values of its other
+items redacted too: a ConfigMap inside it is redacted like the Secret's
+values. An object in code that names the kind is code: its names are masked
+and restored.
+
+A provider key written as adjacent string literals on one statement is found
+and redacted. A value under a credential-named parameter of a URL is redacted
+wherever the parameter stands: first in the query, later in it, or in the
+fragment.
 
 Every finding also says what the scan did with the value, in `disposition`:
 `'destroy'` (redacted, unrecoverable), `'mask'` (masked reversibly — see below),
@@ -333,9 +381,7 @@ audited:
 
 These invariants are enforced in CI by `tests/purity.test.ts`.
 
-> **Note (known limitation):** custom-rule patterns are compiled with `RegExp`.
-> A pathological user-supplied pattern can backtrack (ReDoS). See the repo
-> `SECURITY.md`. Treat rule patterns as untrusted input in hostile contexts.
+Custom rule patterns run on a linear-time matcher, not on the platform's regular expressions, so a pattern cannot make matching take more than time proportional to the text.
 
 ## API
 
@@ -364,7 +410,9 @@ These invariants are enforced in CI by `tests/purity.test.ts`.
   - `options.ruleBudget` — a `ruleBudget()` the call draws its rule-matching
     steps from, for a caller that shares one allowance across several calls
     (the guard does, per hook invocation). Without it, each call gets its own
-  - `options.rules` — whitelist / named-replacement rules
+  - `options.rules` — whitelist / named-replacement rules. Team whitelists
+    name the identifiers they keep (`^Name$` or `^(NameOne|NameTwo)$`).
+    Personal whitelists may use any supported pattern.
   - `options.manual` — literal strings to mask by hand (see below)
   - an unknown key throws a TypeError that names it and lists the valid
     options. It used to be ignored, or worse: an object of unknown keys was
@@ -375,19 +423,21 @@ These invariants are enforced in CI by `tests/purity.test.ts`.
     pass `{ existingMap }`. An object whose keys are all placeholders is still
     read as a map. The form is removed in the next major version.
   - `comments` — `{ total, inline, characters, severity }`: how much comment
-    prose left **unmasked**. Comments are prose and are deliberately not masked,
-    which makes this the largest thing the engine does not do for you — reported
-    rather than left to be discovered. `inline` counts blocks sitting after the
+    text left **as written**. In comments only names the map holds are masked,
+    which makes the rest the largest thing the engine does not do for you —
+    reported rather than left to be discovered. `inline` counts blocks sitting after the
     file's first line of code; a licence header above it grades `low`, anything
     in the body grades `medium`, and it never goes higher: the engine cannot
     read the prose, so it never claims a comment _is_ sensitive. Consecutive
     line comments count as one block; blocks with no letters or digits in them,
-    and placeholders standing in for terms already marked, are not counted.
+    and placeholders (for a name the map holds, or a term marked by hand), are
+    not counted.
   - **Throws `ManualMaskError`** when a term in `options.manual` scans as a
     credential, is already a placeholder, or is a keyword in the resolved
     language. Marks replayed from `existingMap` never throw — a mark made in one
     language must not make a file in another language impossible to anonymize.
 - `restore(text, map, options?)` → `{ restored, strippedItems, strippedCount, report }`
+  Only keys of placeholder shape are substituted; any other key, a redaction token, and an entry whose value is not text are ignored.
   - `options.strip` — which AI artifacts to remove: `'all'` (default), `'none'`,
     or an explicit list of `StrippedItemType`. Worth setting: `'all'` deletes
     JSDoc, and when a model was _asked_ to document its output that is
@@ -416,8 +466,8 @@ These invariants are enforced in CI by `tests/purity.test.ts`.
 ### Marking spans by hand
 
 Custom rules can only rename identifiers the extractor already found. That
-leaves out the two things most often needing masking: a name inside a comment,
-and a bare account or case number. Both are prose as far as extraction is
+leaves out the two things most often needing masking: a name that stands only
+in a comment — a person, a customer — and a bare account or case number. Both are prose as far as extraction is
 concerned.
 
 ```ts
@@ -433,6 +483,8 @@ given it. Marks are stored in the map under `__MANUAL__n`, which means
 `restore()` reverses them with no special handling and they survive export,
 import and sync without a second store. Pass `manualTermsIn(previousMap)` back
 in, or just reuse the map as `existingMap`, and prior marks re-apply.
+
+Keep a term to one line. `anonymize` masks a term that holds a line break, a tab or another control character, but the map readers (`openMap`, the sealing functions, the CLI's map store) refuse a map with such a value, so that map cannot be sealed or synced. Check a term with `isName` first; the browser app does.
 
 Three kinds of term are refused with a `ManualMaskError`:
 
@@ -451,12 +503,15 @@ map outlives the file it was made against — `def` is an ordinary word in a
 TypeScript comment and is Python's grammar — so a stale mark is skipped, not
 thrown on. It stays in the map and applies again where it is valid.
 
-- `measureCommentExposure(code, language?)` → `CommentExposure` — the same
+- `measureCommentExposure(code, language?, where?)` → `CommentExposure` — the same
   measurement `anonymize` returns, for text it did not produce (after a manual
-  mark is undone, say)
+  mark is undone, say). `where` is `{ fileKind?, path? }`: with it a shell,
+  YAML or plain-text file is read as `anonymize` reads it. It reads the text as given, with no map, so it counts a
+  name `anonymize` would replace in a comment; the `comments` of an `anonymize`
+  result is the figure for what was sent.
 - `detectSecrets(code, options?)` → `SecretFinding[]` — scan without modifying
 - `scanSecrets(code, policy?, options?)` → `{ findings, code, regulated }` —
-  `options.path`, `options.root` and `options.fileKind` as for `anonymize`; `regulated`
+  `options.path`, `options.root`, `options.fileKind` and `options.language` as for `anonymize` (the language only says whether one was stated); `regulated`
   holds the values handed to the masking pass; `anonymize` calls this first and
   masks them itself, so a caller doing its own masking is the only one that needs
   the field
@@ -557,6 +612,8 @@ only, no dependency added.
 - `webCryptoSubtle()`, `randomBytes(n)`, `toBase64` / `fromBase64` — the small
   platform layer the above are built on
 
+A map holds up to 250,000 entries, each value up to 200,000 characters, and up to 32,000,000 characters once sealed (`MAP_LIMITS`). The same check runs when a map is sealed and when it is opened: a map over a limit is refused before it is encrypted, with a message naming the entry, so a map that was sealed can always be opened.
+
 ### Custom rules sealed under your keys
 
 A custom rule (a name to keep readable, or a pattern to mask under your own
@@ -594,6 +651,10 @@ your maps, so a server storing it cannot read it.
 
 A lost `.veilio` passphrase is not recoverable, by construction. Nothing here
 holds an escrow copy and nothing in the format allows one.
+
+## Known limitations
+
+Names that contain letters outside A–Z are not yet masked whole. A name written only in Greek or Cyrillic letters (for example `παραγγελία`) is not masked at all. A name that mixes A–Z with other letters (for example `wyślijPaczkę` or `größeBerechnen`) is masked only in its A–Z parts, so the other letters reach the model. Names written only in A–Z are not affected. Until this is fixed, rename such names, or leave files that use them out of what you send. Full support is planned for the next release (#224).
 
 ## License
 

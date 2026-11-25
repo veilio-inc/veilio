@@ -32,6 +32,9 @@ async function run(argv: string[], stdin = ''): Promise<Run> {
   const io: Io = {
     cwd,
     stdin: async () => stdin,
+    stdinBytes: async function* () {
+      yield Buffer.from(stdin)
+    },
     stdout: (t) => (out += t),
     stderr: (t) => (err += t),
   }
@@ -80,6 +83,18 @@ describe('argument handling', () => {
     const { out } = await run(['--help'])
     expect(out).toContain('team unlock')
     expect(out).toContain('team lock')
+    expect(out).toContain('team trust <team> <fingerprint>')
+    expect(out).toContain('keys fingerprint')
+  })
+
+  // e85: the CLI expands no globs, so a quoted one opened a file named
+  // `src/**/*.ts`; and `team trust` reads the sign-in, so it needs one.
+  it('help shows only examples that run, and says team trust needs a sign-in', async () => {
+    const { out } = await run(['--help'])
+    expect(out).toContain('veilio scan src/*.ts --json > findings.json')
+    expect(out).not.toMatch(/scan '/)
+    const trust = (await run(['team', 'trust', '--help'])).out.replace(/\s+/g, ' ')
+    expect(trust).toContain('Needs no network, but you must be signed in.')
   })
 
   it('rejects an unknown command', async () => {
@@ -254,6 +269,23 @@ describe('restore', () => {
     expect(restored.out).toBe(TS)
   })
 
+  it('a name the map holds is masked in a comment and restores exactly', async () => {
+    // Two `//` comments and no doc comment: the default restore removes a
+    // JSDoc block as AI noise, the file's own included.
+    const commented =
+      'export class QuasarLedgerReconciler {\n' +
+      '  // calls settleInvoice for AcmePay\n' +
+      '  settleInvoice() { return 1 } // QuasarLedgerReconciler inline\n' +
+      '}\n'
+    const scrubbed = await run(['scrub'], commented)
+    expect(scrubbed.out).not.toContain('QuasarLedgerReconciler')
+    expect(scrubbed.out).not.toContain('settleInvoice')
+    expect(scrubbed.out).toContain('for AcmePay')
+    const restored = await run(['restore'], scrubbed.out)
+    expect(restored.code).toBe(EXIT_OK)
+    expect(restored.out).toBe(commented)
+  })
+
   it('strips AI-generated noise', async () => {
     await run(['scrub'], TS)
     const r = await run(['restore'], '/** Generated doc. */\nconst x = 1\n')
@@ -412,6 +444,8 @@ describe('scan', () => {
     expect(parsed[0].file).toBe('leak.ts')
     expect(parsed[0].type).toBe('stripe-key')
     expect(parsed[0].preview).not.toContain('sk_live_51H8xQ2ABCDEFGHIJKLMNOP')
+    // Spec 078 FR-017: the last four characters and the length, nothing leading.
+    expect(parsed[0].preview).toMatch(/^…\S{4} \(\d+ chars\)$/)
   })
 
   it('scans several files at once', async () => {
@@ -494,6 +528,9 @@ describe('map store robustness', () => {
     const code = await main(['map'], {
       cwd: nested,
       stdin: async () => '',
+      stdinBytes: async function* () {
+        yield Buffer.from('')
+      },
       stdout: (t) => (out += t),
       stderr: () => {},
     })
@@ -540,7 +577,8 @@ describe('what the masking did not cover (004-b3, 002-b4)', () => {
     write('a.ts', '// Ping Kowalska about Contoso, see INC-4471\nexport class Gateway {}\n')
     const { err } = await run(['scrub', 'a.ts'])
     expect(err).toMatch(/comment/i)
-    expect(err).toMatch(/NOT masked/)
+    expect(err).toMatch(/holds text left as written/)
+    expect(err).toMatch(/Names the map holds are masked in comments/)
   })
 
   it('says how many comments and how much prose', async () => {
@@ -556,12 +594,19 @@ describe('what the masking did not cover (004-b3, 002-b4)', () => {
     expect(err).not.toMatch(/comment/i)
   })
 
+  it('says nothing about comments when the only comment was a masked name', async () => {
+    write('a.ts', 'export class QuasarLedgerReconciler {}\n// QuasarLedgerReconciler\n')
+    const { out, err } = await run(['scrub', 'a.ts'])
+    expect(out).toContain('// __CLS__1')
+    expect(err).not.toMatch(/comment/i)
+  })
+
   it('keeps the comment note out of stdout', async () => {
     // FR-002: stdout carries the artifact and nothing else, or the CLI cannot
     // sit in a pipe.
     write('a.ts', '// Ping Kowalska about Contoso\nexport class Gateway {}\n')
     const { out } = await run(['scrub', 'a.ts'])
-    expect(out).not.toMatch(/NOT masked/)
+    expect(out).not.toMatch(/left as written/)
     expect(out).toContain('// Ping Kowalska about Contoso')
   })
 
@@ -570,7 +615,7 @@ describe('what the masking did not cover (004-b3, 002-b4)', () => {
     // flag and teach people to stop passing it.
     write('a.ts', '// Ping Kowalska about Contoso\nexport class Gateway {}\n')
     const { err } = await run(['scrub', 'a.ts', '--quiet'])
-    expect(err).not.toMatch(/NOT masked/)
+    expect(err).not.toMatch(/left as written/)
   })
 
   it('warns when no language marker matched', async () => {
@@ -637,23 +682,44 @@ describe('the map is not overwritten silently (005-c1 FR-005)', () => {
     }
   })
 
-  it('refuses a write that would drop an existing placeholder', () => {
+  // Spec 093 item 6 (review round 1): an entry the file has and the write
+  // does not mention is another run's, saved since this one read the map. It
+  // is kept, not lost, so there is nothing to refuse.
+  it('keeps an existing placeholder the write does not mention', () => {
     const path = join(cwd, 'map.json')
     saveMap(path, { __CLS__1: 'PaymentGateway', __FN__1: 'chargeCard' })
-    expect(() => saveMap(path, { __FN__1: 'chargeCard' })).toThrow(MapOverwriteError)
+    saveMap(path, { __FN__1: 'chargeCard', __VAR__1: 'ledgerTotal' })
+    expect(JSON.parse(readFileSync(path, 'utf8')).map).toEqual({
+      __CLS__1: 'PaymentGateway',
+      __FN__1: 'chargeCard',
+      __VAR__1: 'ledgerTotal',
+    })
   })
 
   it('names what would be lost, and how to proceed anyway', () => {
     const path = join(cwd, 'map.json')
     saveMap(path, { __CLS__1: 'PaymentGateway' })
     try {
-      saveMap(path, {})
+      saveMap(path, { __CLS__1: 'SomethingElse' })
       expect.unreachable('should have thrown')
     } catch (e) {
       expect(e).toBeInstanceOf(MapOverwriteError)
       expect((e as Error).message).toContain('__CLS__1')
       expect((e as Error).message).toContain('--force')
     }
+  })
+
+  it('refuses a write that would give a name the file has a second placeholder', () => {
+    const path = join(cwd, 'map.json')
+    saveMap(path, { __CLS__1: 'PaymentGateway' })
+    expect(() => saveMap(path, { __CLS__2: 'PaymentGateway' })).toThrow(MapOverwriteError)
+  })
+
+  it('--force writes the map as given, dropping what it does not mention', () => {
+    const path = join(cwd, 'map.json')
+    saveMap(path, { __CLS__1: 'PaymentGateway', __FN__1: 'chargeCard' })
+    saveMap(path, { __CLS__1: 'SomethingElse' }, { force: true })
+    expect(JSON.parse(readFileSync(path, 'utf8')).map).toEqual({ __CLS__1: 'SomethingElse' })
   })
 
   it('refuses a write that would repoint a placeholder at a different name', () => {

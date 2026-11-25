@@ -18,7 +18,7 @@
 
 // First: every request this process makes is labelled as the MCP server's.
 import './identity.js'
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   detectCredentials,
@@ -44,8 +44,12 @@ import {
   type LanguageOption,
   fileKindOf,
   isLocalPlaceholder,
+  GuardJsonCache,
+  isRawOnly,
+  normaliseRawOnlyPattern,
+  windowsAlias,
 } from '@veilio-inc/engine'
-import { loadMap, resolveMapPath, saveMap } from '@veilio-inc/cli/store'
+import { findProjectRoot, loadMap, resolveMapPath, saveMap } from '@veilio-inc/cli/store'
 import {
   confirmProject,
   getNamespace,
@@ -74,9 +78,10 @@ function loadingNote(why: 'unlocked' | 'retrying' | 'changed'): string {
 }
 import { getRules, type ResolvedRules } from './rules.js'
 import { describeAge } from '@veilio-inc/cli/rules'
-import { thirdPartyNames } from '@veilio-inc/cli/third-party'
+import { PROJECT_TOO_LARGE_NOTE, thirdPartyNames } from '@veilio-inc/cli/third-party'
 import { readCredential } from '@veilio-inc/cli/credential'
 import { projectOverride, refusal, rulesSkippedSentences } from '@veilio-inc/cli/client'
+import { rulesWaitingNote } from '@veilio-inc/cli/rules-open'
 import {
   ArgumentError,
   CLOUD_TOOLS,
@@ -102,11 +107,23 @@ export interface ToolContext {
    */
   destructive?: boolean
   /**
+   * restore_text offered (spec 078 FR-018). Set ONLY from VEILIO_MCP_RESTORE=1
+   * when the server starts: its answers put the real names into the agent's
+   * context, where an instruction hidden in a file the agent reads could ask
+   * for them.
+   */
+  restoreText?: boolean
+  /** Spec 093 item 8: the line said on stderr at start when the project's
+   *  `.mcp.json` named either switch above, and both were left off for it. */
+  switchesIgnored?: string
+  /**
    * The server's environment, for VEILIO_PROJECT (spec 052 FR-012a): set in a
    * repository's `.mcp.json` `env`, it pins that repository's project for
    * every tool call. Undefined: this process's environment.
    */
   env?: Readonly<Record<string, string | undefined>>
+  /** Spec 070: the guard-missing line, worked out once when the server starts. */
+  guardHint?: string | null
 }
 
 export interface ToolResult {
@@ -162,7 +179,8 @@ function isInside(root: string, target: string): boolean {
  *  permission), which the caller refuses: fail closed. */
 function realPath(path: string): string | undefined {
   try {
-    return realpathSync(path)
+    // The canonical long name: on Windows an 8.3 short name resolves too.
+    return realpathSync.native(path)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined
     // ENOENT for a link that exists means its target does not: dangling.
@@ -201,6 +219,89 @@ function safeResolve(path: string, cwd: string): string {
   return realTarget
 }
 
+/** Spec 078 FR-016: the guard's raw-only list (one list, the engine's), a
+ *  Windows stream or short name, and this server's own map files wherever the
+ *  configuration puts them - on the path as given, before it is resolved, and
+ *  where it really leads, before anything is read. */
+function refuseRawOnly(path: string, ctx: ToolContext): string {
+  const refuse = () =>
+    new ToolError(
+      `"${path}" is on Veilio's raw-only list (.env, private keys, credential stores, .veilio/); Veilio never reads it. Ask the user for what you need from it.`
+    )
+  const map = resolveMapPath(ctx.mapPath, ctx.cwd)
+  const stores = [map, join(dirname(map), 'aliases.json'), join(dirname(map), 'reserved.json')]
+  const own = new Set(stores.flatMap((p) => [resolve(p), realPath(p) ?? resolve(p)]))
+  // The project's own patterns are its root's, as the guard reads them
+  // (security review of the git and MCP changes): matched from there.
+  const project = findProjectRoot(ctx.cwd)
+  const extra = projectRawOnly(project)
+  const fromProject = relative(project, resolve(ctx.cwd, path))
+  if (
+    isRawOnly(path, []) ||
+    isRawOnly(fromProject, extra) ||
+    windowsAlias(path) ||
+    own.has(resolve(ctx.cwd, path))
+  )
+    throw refuse()
+  const real = safeResolve(path, ctx.cwd)
+  const root = realPath(ctx.cwd) ?? ctx.cwd
+  if (
+    isRawOnly(relative(root, real), []) ||
+    isRawOnly(relative(realPath(project) ?? project, real), extra) ||
+    own.has(real)
+  )
+    throw refuse()
+  return real
+}
+
+/** Spec 085 R2-15 (#61): a rawOnly pattern that can never match, once per
+ *  server process, as the guard says it once per session. */
+const saidUnmatchable = new Set<string>()
+function unmatchableRawOnly(ctx: ToolContext): string[] {
+  let patterns: string[]
+  try {
+    patterns = projectRawOnly(findProjectRoot(ctx.cwd))
+  } catch {
+    return [] // an unreadable guard.json refuses the file tools already
+  }
+  const out: string[] = []
+  for (const p of patterns) {
+    if (!p || p.startsWith('!') || normaliseRawOnlyPattern(p) !== null || saidUnmatchable.has(p))
+      continue
+    saidUnmatchable.add(p)
+    out.push(
+      `WARNING: rawOnly pattern \`${p}\` in .veilio/guard.json can never match a file, so it protects nothing. Write it relative to the project root, such as \`config/prod.yml\` or \`secrets/**\`.`
+    )
+  }
+  return out
+}
+
+/** The project's own raw-only patterns, from `.veilio/guard.json` at the
+ *  project root, through the engine's loader the guard reads them with
+ *  (review round 1 item 10, round 2), cached by the file's mtime. A file that
+ *  is not JSON refuses the call, as it stops the guard. */
+export function projectRawOnly(project: string): string[] {
+  const path = join(project, '.veilio', 'guard.json')
+  let mtimeMs: number | undefined
+  try {
+    mtimeMs = statSync(path).mtimeMs
+  } catch {
+    mtimeMs = undefined
+  }
+  try {
+    return guardJson.get(project, mtimeMs, () => readFileSync(path, 'utf8'))
+  } catch (err) {
+    // Unreadable (EACCES, swapped away) refuses too, as it stops the guard
+    // (review round 3): never read as "no patterns".
+    throw new ToolError(
+      err instanceof SyntaxError
+        ? '.veilio/guard.json is not valid JSON, so Veilio cannot tell which files are raw-only. Fix it, or ask the user for what you need.'
+        : 'Veilio could not read .veilio/guard.json, so it cannot tell which files are raw-only. Fix it, or ask the user for what you need.'
+    )
+  }
+}
+const guardJson = new GuardJsonCache()
+
 function readTarget(
   args: Record<string, unknown>,
   ctx: ToolContext
@@ -211,7 +312,7 @@ function readTarget(
     throw new ToolError('pass either "path" or "text", not both')
   }
   if (path !== undefined) {
-    const abs = safeResolve(path, ctx.cwd)
+    const abs = refuseRawOnly(path, ctx)
     try {
       return { text: readFileSync(abs, 'utf8'), label: path }
     } catch {
@@ -276,7 +377,8 @@ function restoreReportLines(report: RestoreReport): string {
 function rulesLine(r: ResolvedRules): string {
   if (r.source === 'none') return 'Custom rules: none'
   const n = `${r.rules.length} custom rule${r.rules.length === 1 ? '' : 's'}`
-  if (r.source === 'cloud') return `Custom rules: ${n} from Cloud`
+  if (r.source === 'cloud')
+    return `Custom rules: ${n} from Cloud${r.waiting?.length ? ` (${rulesWaitingNote(r.waiting)})` : ''}`
   return `Custom rules: ${n} cached, pulled ${describeAge(r.pulledAt ?? '')} - Cloud did not answer`
 }
 
@@ -304,22 +406,38 @@ function runAnonymize(
   // before anything is masked or stored. Masking from the local map instead
   // is the quiet fallback the variable exists to rule out.
   if (resolved.found.status === 'refused') return refusalResult(resolved.found.refusal)
+  // e85: Cloud rate-limited the team read - refused, never the local namespace.
+  if (resolved.found.status === 'unavailable' && resolved.found.refusal)
+    return refusalResult(resolved.found.refusal)
+  // Spec 093 item 5: the rules the account set cannot be read, so nothing is
+  // masked without them. The CLI's sentence, with its prefix.
+  const rules = getRules()
+  if (rules.unreadable) return { text: `veilio: ${rules.unreadable}`, isError: true }
   const { namespace, highest, conflicts } = resolved
-  // A file is masked in its extension's language unless one is asked for, and
-  // keeps the names it takes from a public package as written - the rule
-  // `veilio scrub <file>` follows, from the same module, so the two give the
-  // same placeholders for the same file (spec 030 FR-005, spec 050 T033-T036).
-  // Inline text has no file and no project: nothing is proven third-party.
+  // A file is masked in its extension's language - the model's `language`
+  // only for inline text or an extension Veilio does not know, since a
+  // language whose comments cover the file's code would return that code as
+  // written (spec 085 R2-12) - and keeps the names it takes from a public
+  // package as written - the rule `veilio scrub <file>` follows, from the same
+  // module, so the two give the same placeholders for the same file (spec 030
+  // FR-005, spec 050 T033-T036). Inline text has no file and no project:
+  // nothing is proven third-party.
   const asked = (str(args, 'language') ?? 'auto') as LanguageOption
-  const language: LanguageOption =
-    asked !== 'auto' || !file ? asked : (languageOfPath(file) ?? 'auto')
+  const ofFile = file ? languageOfPath(file) : undefined
+  const language: LanguageOption = ofFile ?? asked
+  const mismatch =
+    ofFile && asked !== 'auto' && asked !== ofFile
+      ? `WARNING: language \`${asked}\` does not match \`${file}\`; it was masked as \`${ofFile}\`, the language of its extension.`
+      : null
+  let tooLarge = false
   const keep = file
     ? (() => {
         const input = { name: file, text: source }
-        return thirdPartyNames([input], [localMap, namespace], ctx.cwd).get(input) ?? new Set()
+        const found = thirdPartyNames([input], [localMap, namespace], ctx.cwd)
+        tooLarge = found.tooLarge === true
+        return found.get(input) ?? new Set()
       })()
     : new Set<string>()
-  const rules = getRules()
   // Spec 066 R3: in a team, inside this checkout's block, else its local
   // family - read from reserved.json, never written, never reserved here.
   const owner = resolved.owner
@@ -357,9 +475,14 @@ function runAnonymize(
   // two lines are the only place it can learn what the masking did NOT cover.
   // The engine puts both on every result precisely so this server does not have
   // to decide for itself; dropping them here would leave an agent believing the
-  // output is clean when a name is sitting in a comment inside it.
+  // output is clean when a customer's name is sitting in a comment inside it.
+  // The comment figure counts what was left as written: a name the map holds
+  // is a placeholder there, and is not counted.
   const caveats: string[] = []
+  if (mismatch) caveats.push(mismatch)
+  if (tooLarge) caveats.push(`WARNING: ${PROJECT_TOO_LARGE_NOTE.replace(/^veilio: /, '')}`)
   if (result.rulesStopped) caveats.push(`WARNING: ${RULES_STOPPED_NOTE}`)
+  caveats.push(...unmatchableRawOnly(ctx))
   if (result.languageFallback) {
     caveats.push(
       `WARNING: no language marker matched. Masked as ${LANGUAGE_LABELS[result.language]}, ` +
@@ -369,10 +492,11 @@ function runAnonymize(
   if (result.comments.total > 0) {
     const { total, inline, characters } = result.comments
     caveats.push(
-      `Comment prose is NOT masked: ${total} comment${total === 1 ? '' : 's'} ` +
+      `Comment text is left as written, except names the map holds: ` +
+        `${total} comment${total === 1 ? '' : 's'} ` +
         `(${inline === 0 ? 'above the code' : `${inline} inside the body`}), ` +
-        `${characters} characters, left exactly as written. Names, customers and ticket ` +
-        `numbers in them are still real. Treat them as unmasked when quoting or forwarding.`
+        `${characters} characters. People, customers, ticket numbers and names the map does ` +
+        `not hold are still real in them. Treat that text as unmasked when quoting or forwarding.`
     )
   }
 
@@ -389,7 +513,11 @@ function runAnonymize(
     rulesLine(rules),
     // Beside the source, on every result while it holds: rules the account set
     // were not applied, so the masking is less than its owner expects.
-    ...rulesSkippedSentences(rules.skipped),
+    // The rules line has just said which team's rules wait (spec 092).
+    ...rulesSkippedSentences(
+      rules.waiting?.length ? { ...rules.skipped, teamUnconfirmed: 0 } : rules.skipped
+    ),
+    ...(rules.notices ?? []).map((n) => `WARNING: ${n.replace(/^veilio: /, '')}`),
     // Spec 066 R8: on every result while this checkout's last reservation is
     // refused, and whenever this call numbered names on this machine only.
     ...(numbering?.refused
@@ -417,12 +545,16 @@ export const TOOLS: ToolDefinition[] = [
     name: 'anonymize_file',
     title: 'Anonymize a file',
     description:
-      `Read a file from disk and return it with every proprietary identifier replaced by a ` +
-      `placeholder (__CLS__1, __FN__2, …) and every credential irreversibly redacted. ` +
-      `PREFER THIS over anonymize_text: ${PRODUCT_NAME} reads the file itself, so the real ` +
-      `identifiers never enter your context — you only ever see the masked form. Use it before ` +
+      `Read a file from disk and return it with the identifiers ${PRODUCT_NAME} masks replaced by ` +
+      `placeholders (__CLS__1, __FN__2, …) and every credential it detects irreversibly redacted. ` +
+      `PREFER THIS over anonymize_text: ${PRODUCT_NAME} reads the file itself, so you get the ` +
+      `masked text without reading the file. A name the map holds is replaced in code, in strings ` +
+      `and in comments. Left as written: the rest of comment text (people, customers, ticket ` +
+      `numbers, names the map does not hold yet), names in capitals and single common words - ` +
+      `each result says how much comment text was left. Use it before ` +
       `reasoning about, quoting, or forwarding proprietary source. The symbol map is stored ` +
-      `locally so restore_text can reverse it later.`,
+      `locally so the developer can restore an answer later. Files on the raw-only list ` +
+      `(.env, private keys, credential stores, .veilio/) are refused, never read.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -439,7 +571,7 @@ export const TOOLS: ToolDefinition[] = [
     },
     handler: (args, ctx) => {
       const path = str(args, 'path', true)
-      const abs = safeResolve(path, ctx.cwd)
+      const abs = refuseRawOnly(path, ctx)
       let source: string
       try {
         source = readFileSync(abs, 'utf8')
@@ -506,7 +638,7 @@ export const TOOLS: ToolDefinition[] = [
       const resolved = getNamespace()
       if (resolved.found.status === 'refused') return refusalResult(resolved.found.refusal)
       const team =
-        resolved.source === 'team' && resolved.conflictDetection
+        resolved.source === 'team'
           ? {
               namespace: resolved.namespace,
               aliases: resolved.aliases,
@@ -617,8 +749,9 @@ export const TOOLS: ToolDefinition[] = [
     description:
       `Detect credentials — API keys, tokens, private keys, connection-string passwords, ` +
       `emails, private IPs — without modifying anything and WITHOUT putting the values in your ` +
-      `context (findings carry truncated previews only). Run this on a file before reading it, ` +
-      `or on a diff before committing.`,
+      `context (a finding shows only a value's last four characters and its length). Run this ` +
+      `on a file before reading it, or on a diff before committing. Files on the raw-only list ` +
+      `(.env, private keys, credential stores, .veilio/) are refused, never read.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -678,7 +811,7 @@ export function callTool(
   args: Record<string, unknown>,
   ctx: ToolContext
 ): ToolResult {
-  const tool = TOOLS_BY_NAME.get(name)
+  const tool = offered(name, ctx) ? TOOLS_BY_NAME.get(name) : undefined
   if (!tool) return { text: `Unknown tool "${name}".`, isError: true }
   try {
     return tool.handler(args, ctx)
@@ -691,19 +824,26 @@ export function callTool(
 /**
  * The tools this server offers right now (spec 052 FR-023).
  *
- * Signed out - always, in the Community Edition - exactly the five offline
- * tools, as before: an agent shown map tools it can never use would keep
- * reaching for them. Signed in, the map, team and project tools too. Asked on
+ * Signed out - always, in the Community Edition - exactly the offline tools
+ * (four, and `restore_text` when it is switched on: `offered` below), as
+ * before: an agent shown map tools it can never use would keep reaching for
+ * them. Signed in, the map, team and project tools too. Asked on
  * every `tools/list`, from the credential file, so signing in or out while the
  * server runs is picked up without a restart.
  */
 export function listTools(ctx: ToolContext): (ToolDefinition | CloudToolDefinition)[] {
-  return readCredential(ctx.home) ? [...TOOLS, ...CLOUD_TOOLS] : TOOLS
+  const tools = TOOLS.filter((t) => offered(t.name, ctx))
+  return readCredential(ctx.home) ? [...tools, ...CLOUD_TOOLS] : tools
+}
+
+/** restore_text only when the person started the server with it (FR-018). */
+function offered(name: string, ctx: ToolContext): boolean {
+  return name !== 'restore_text' || ctx.restoreText === true
 }
 
 /**
  * Run any tool, the Cloud ones included, which need the network and so answer
- * asynchronously. The offline five run exactly as `callTool` runs them.
+ * asynchronously. The offline ones run exactly as `callTool` runs them.
  *
  * A Cloud tool called with nobody signed in - listed by an older client, or
  * named from memory - answers with the sign-in sentence and sends nothing.

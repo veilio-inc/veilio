@@ -14,12 +14,13 @@
  * Shared by the CLI's tests and the MCP server's (spec 052 SC-002: the same
  * fake server, the same outcome).
  */
+import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   deriveVaultKey,
-  encryptMapForVault,
-  encryptTeamMap,
+  sealVaultEnvelope,
+  sealTeamEnvelope,
   importTeamKey,
   sealRuleForVault,
   sealTeamRule,
@@ -37,13 +38,20 @@ import {
 } from '../../src/client/personal-maps-key.js'
 
 export const INSTANCE = 'https://veilio.test'
+
+/** Cloud's `refusedByKeyLock` body for a version the writer holds no wrap of. */
+const KEY_VERSION_NOT_HELD_BODY = {
+  error:
+    'This was encrypted under a team key version your account does not hold. Load the current team key (unlock your vault, or run `veilio team unlock`), then try again.',
+  keyVersionNotHeld: true,
+}
 export const ME = 'me@example.test'
 export const TEAMMATE = 'ada@example.test'
 export const PASSPHRASE = 'correct horse battery staple'
 export const SALT = new Uint8Array(32).fill(9)
-/** Low on purpose: every test derives the key, and 600k iterations per test is
- *  minutes of CPU for no extra coverage. The client reads it from the vault. */
-export const ITERATIONS = 1000
+/** The client refuses a vault below this cost (vault-key.ts), so the fixture
+ *  has to be at it. The client reads it from the vault. */
+export const ITERATIONS = 600_000
 export const TEAM_RAW = new Uint8Array(32).fill(7)
 export const PMK_RAW = new Uint8Array(32).fill(5)
 export const TEAM_ID = 'team-1'
@@ -96,6 +104,14 @@ export class FakeCloud {
   ]
   /** A member left holding the key: team writes answer 423 (PATCH) / 409 (POST). */
   rotationOwed = false
+  /** The declared key version is not one this account holds a wrap of: team
+   *  writes answer as Cloud's `refusedByKeyLock` does, 409 (POST) / 423 (PATCH). */
+  keyVersionNotHeld = false
+  /** This account re-keyed after its public key was read: a grant carrying a
+   *  fingerprint is refused 409, as Cloud's grant route does. */
+  recipientRekeyed = false
+  /** An older Cloud: that 409 carries its words only, no `recipientKeyChanged`. */
+  recipientRekeyedTextOnly = false
   maxBytes = 200_000
   /** Called after a map is read - a teammate's write can land here. */
   afterGet: ((map: FakeMap) => void) | null = null
@@ -113,6 +129,13 @@ export class FakeCloud {
   failingBody: unknown = { error: 'Service Unavailable' }
   /** Paths that answer 429, as the maps rate limit does. */
   limited = new Set<string>()
+  /** Seen before any route: a test answers a request itself (a 429 with a
+   *  `Retry-After`, a 503), throws for an instance that cannot be reached, or
+   *  returns null to let the request through. */
+  intercept: ((method: string, path: string) => Response | null) | null = null
+  /** The one-request listing of personal envelopes; false is an instance
+   *  from before it, which answers 404. */
+  personalEnvelopes = true
   /** This account's keypair, as the web app makes it; null until made. */
   keypair: { publicKey: string; privateKeyEncrypted: string; privateKey: CryptoKey } | null = null
   /** Every team-key wrap the team holds, anyone's. */
@@ -255,6 +278,8 @@ export class FakeCloud {
       return json(this.reserveFailure.status, this.reserveFailure.body)
     }
     if (this.limited.has(u.pathname)) return json(429, { error: 'Too many requests' })
+    const early = this.intercept?.(method, u.pathname)
+    if (early) return early
     return this.answer(method, u.pathname, u.searchParams, body)
   }
 
@@ -312,6 +337,20 @@ export class FakeCloud {
         ...(this.legacyNamespace ? { teamNamespace: this.legacyNamespace } : {}),
       })
     }
+    if (path === '/api/maps/personal-envelopes' && this.personalEnvelopes) {
+      const rows = this.maps.filter((m) => m.owner === ME && m.scope === 'personal')
+      return json(200, {
+        maps: rows
+          .filter((m) => !this.serverUnreadable.has(m.id))
+          .map((m) => ({
+            id: m.id,
+            updated_at: m.updated_at,
+            identifier_count: m.identifier_count,
+            map_data: m.map_data,
+          })),
+        unreadable: rows.filter((m) => this.serverUnreadable.has(m.id)).map((m) => m.id),
+      })
+    }
     if (path === '/api/maps/team-envelopes') {
       const f = this.projectFilter(q)
       if (f instanceof Response) return f
@@ -337,6 +376,7 @@ export class FakeCloud {
       const b = body ?? {}
       const scope = b.scope === 'team' ? 'team' : 'personal'
       if (scope === 'team' && this.rotationOwed) return json(409, { error: 'rotationRequired' })
+      if (scope === 'team' && this.keyVersionNotHeld) return json(409, KEY_VERSION_NOT_HELD_BODY)
       if (String(b.map_data ?? '').length > this.maxBytes) return json(413, { error: 'too large' })
       let project: string | null = null
       if (scope === 'team') {
@@ -371,6 +411,8 @@ export class FakeCloud {
           return json(403, { error: 'Only the member who published this map can update it' })
         if (map.scope === 'team' && this.rotationOwed)
           return json(423, { error: 'rotationRequired' })
+        if (map.scope === 'team' && this.keyVersionNotHeld)
+          return json(423, KEY_VERSION_NOT_HELD_BODY)
         if (String(b.map_data ?? '').length > this.maxBytes)
           return json(413, { error: 'too large' })
         if (b.if_updated_at !== map.updated_at)
@@ -439,6 +481,26 @@ export class FakeCloud {
       const b = body ?? {}
       const next = this.usedVersions + 1
       const toSelf = b.userId === 'u-me'
+      // Cloud's check (routes/teams.ts): SHA-256 hex of the key on file.
+      if (b.recipientKeyFingerprint !== undefined) {
+        const onFile =
+          toSelf && this.keypair && !this.recipientRekeyed
+            ? createHash('sha256')
+                .update(Buffer.from(this.keypair.publicKey, 'base64'))
+                .digest('hex')
+            : null
+        if (b.recipientKeyFingerprint !== onFile)
+          return json(
+            409,
+            this.recipientRekeyedTextOnly
+              ? {
+                  error:
+                    "That member's key changed since you read it. Nothing was stored. Reload and try again.",
+                }
+              : // Other words on purpose: the flag, not the text, is what is read.
+                { error: 'Recipient public key mismatch.', recipientKeyChanged: true }
+          )
+      }
       if (this.wraps.some((w) => w.user === b.userId && w.version === b.version))
         return json(409, { error: 'That member already holds this version of the team key.' })
       if (this.wraps.length === 0 && b.version === next && toSelf) {
@@ -548,16 +610,18 @@ export function vaultKey(): Promise<CryptoKeyLike> {
   return deriveVaultKey(PASSPHRASE, SALT, { name: 'PBKDF2-SHA256', iterations: ITERATIONS })
 }
 
+// What the fake instance holds was sealed by whoever sealed it: these helpers
+// use the unchecked halves, so a test can plant a map the tools must refuse.
 export async function sealPersonal(
   map: Record<string, string>,
   under: 'pmk' | 'vault'
 ): Promise<string> {
   const key = under === 'pmk' ? await importPersonalMapsKey(PMK_RAW) : await vaultKey()
-  return JSON.stringify(await encryptMapForVault(key, map))
+  return JSON.stringify(await sealVaultEnvelope(key, map))
 }
 
 export async function sealTeam(map: Record<string, string>, raw = TEAM_RAW): Promise<string> {
-  return JSON.stringify(await encryptTeamMap(await importTeamKey(toBase64(raw)), map))
+  return JSON.stringify(await sealTeamEnvelope(await importTeamKey(toBase64(raw)), map))
 }
 
 /** How a rule row is sealed, for the cases a tool must skip. `key`: the raw
@@ -580,7 +644,7 @@ export async function sealedPersonalRule(
   const key = await importPersonalMapsKey(opts.key ?? PMK_RAW)
   const bind = { id: opts.bindId ?? id, teamId: null }
   const env = opts.record
-    ? await encryptMapForVault(key, opts.record)
+    ? await sealVaultEnvelope(key, opts.record)
     : await sealRuleForVault(key, body, bind)
   return { id, scope: 'personal', team_id: null, sort_order: sortOrder, data: JSON.stringify(env) }
 }
@@ -596,7 +660,7 @@ export async function sealedTeamRule(
   const key = await importTeamKey(toBase64(opts.key ?? TEAM_RAW))
   const bind = { id: opts.bindId ?? id, teamId }
   const env = opts.record
-    ? await encryptTeamMap(key, opts.record)
+    ? await sealTeamEnvelope(key, opts.record)
     : await sealTeamRule(key, body, bind)
   return {
     id,
@@ -611,7 +675,14 @@ export async function sealedTeamRule(
 /** Sign in under `home`, optionally with the team key and/or the PMK unlocked. */
 export function signIn(
   home: string,
-  opts: { team?: boolean; pmk?: boolean; project?: string; instance?: string } = {}
+  opts: {
+    team?: boolean
+    /** Spec 080 item 7a: false stores the team key read-only (not confirmed). */
+    teamWritable?: boolean
+    pmk?: boolean
+    project?: string
+    instance?: string
+  } = {}
 ): void {
   const instance = opts.instance ?? INSTANCE
   mkdirSync(join(home, '.veilio'), { recursive: true })
@@ -633,7 +704,14 @@ export function signIn(
         account: ME,
         teamId: TEAM_ID,
         expiresAt,
-        keys: [{ version: 1, key: toBase64(TEAM_RAW) }],
+        keys: [
+          {
+            version: 1,
+            key: toBase64(TEAM_RAW),
+            granter: { id: 'u-granter', publicKey: 'GRANTER' },
+            writable: opts.teamWritable ?? true,
+          },
+        ],
       },
       home
     )
@@ -646,7 +724,21 @@ export function signIn(
 export function holdKeys(home: string, account: string, instance = INSTANCE, teamId = 't1'): void {
   const expiresAt = new Date(Date.now() + 3_600_000).toISOString()
   writeTeamUnlock(
-    { v: 1, instance, account, teamId, expiresAt, keys: [{ version: 1, key: toBase64(TEAM_RAW) }] },
+    {
+      v: 1,
+      instance,
+      account,
+      teamId,
+      expiresAt,
+      keys: [
+        {
+          version: 1,
+          key: toBase64(TEAM_RAW),
+          granter: { id: 'u-granter', publicKey: 'GRANTER' },
+          writable: true,
+        },
+      ],
+    },
     home
   )
   writePersonalMapsKey({ v: 1, instance, account, expiresAt, key: toBase64(PMK_RAW) }, home)

@@ -123,6 +123,16 @@ export const COMMAND_SPECS = [
     ],
   },
   {
+    key: 'maps adopt',
+    cloud: false,
+    help: [
+      {
+        usage: 'maps adopt',
+        text: 'Trust the map already in this project as one this machine wrote, after showing what it holds, so the guard puts its names back without asking to see them first. --yes skips the question.',
+      },
+    ],
+  },
+  {
     key: 'maps rm',
     cloud: true,
     help: [{ usage: 'maps rm <id>', text: 'Remove a map from Cloud.' }],
@@ -141,6 +151,16 @@ export const COMMAND_SPECS = [
     key: 'team lock',
     cloud: true,
     help: [{ usage: 'team lock', text: 'Remove the unlocked team keys from this machine.' }],
+  },
+  {
+    key: 'team trust',
+    cloud: true,
+    help: [
+      {
+        usage: 'team trust <team> <fingerprint>',
+        text: "Confirm a teammate's key by the fingerprint they read out to you, so team maps can be saved under the team key they granted. Needs no network, but you must be signed in.",
+      },
+    ],
   },
   {
     key: 'vault unlock',
@@ -174,6 +194,16 @@ export const COMMAND_SPECS = [
       {
         usage: 'guard uninstall --agent <name>',
         text: "Remove what guard install added for that agent. The project's map is kept.",
+      },
+    ],
+  },
+  {
+    key: 'keys fingerprint',
+    cloud: true,
+    help: [
+      {
+        usage: 'keys fingerprint',
+        text: "Show this account's key fingerprint, worked out from your private key with the vault passphrase, for teammates who confirm a key you granted.",
       },
     ],
   },
@@ -295,7 +325,16 @@ export const FLAGS: readonly FlagSpec[] = [
     short: '-m',
     value: '<path>',
     help: 'Use a specific map file',
-    commands: ['scrub', 'restore', 'map', 'maps pull', 'maps push', 'maps update', 'team unlock'],
+    commands: [
+      'scrub',
+      'restore',
+      'map',
+      'maps pull',
+      'maps push',
+      'maps update',
+      'maps adopt',
+      'team unlock',
+    ],
     field: 'mapPath',
   },
   {
@@ -303,6 +342,20 @@ export const FLAGS: readonly FlagSpec[] = [
     help: 'Machine-readable output',
     commands: ['scan', 'map'],
     field: 'json',
+  },
+  {
+    long: '--blobs',
+    value: '<listing>',
+    help: 'scan the files a `git diff --raw --no-abbrev` listing names, their content read from `git cat-file --batch` on stdin (used by the pre-commit hook and the GitHub Action)',
+    commands: ['scan'],
+    field: 'blobsFile',
+  },
+  {
+    long: '--name',
+    value: '<path>',
+    help: 'scan stdin as if it were the file <path> (its file type decides the rules; used by the pre-commit hook)',
+    commands: ['scan'],
+    field: 'stdinName',
   },
   {
     long: '--strict',
@@ -354,6 +407,18 @@ export const FLAGS: readonly FlagSpec[] = [
     help: 'Keep the key for n days (1 to 30; 7 by default)',
     commands: ['team unlock', 'vault unlock'],
     field: 'days',
+  },
+  {
+    long: '--forget-refused',
+    help: 'Forget a newer team key version refused before. Helps only once Cloud no longer offers that version, and only if the newest key stored is writable',
+    commands: ['team unlock'],
+    field: 'forgetRefused',
+  },
+  {
+    long: '--yes',
+    help: 'Adopt without asking',
+    commands: ['maps adopt'],
+    field: 'yes',
   },
   {
     long: '--allow-drop',

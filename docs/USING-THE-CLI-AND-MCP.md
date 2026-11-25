@@ -8,17 +8,13 @@ Veilio ships two command-line packages:
   coding assistant (Claude Code, Claude Desktop, Xcode, Cursor, VS Code) can
   read files masked through it and restore its own answers.
 
-> **With a coding agent, use the guard.** Inside an agent, only [veilio-guard](../plugins/veilio-guard/README.md) keeps your names from the model: it masks everything the agent reads. Today that means Claude Code; other agents are in progress. The MCP server and the CLI mask only what passes through them - use them for pasting into a chat, for scanning in CI, or with an agent whose own file and shell tools are turned off.
-
-> **What MCP and the CLI do not do inside an agent.** They mask what passes
-> through them. An agent that also has its own file, search and shell tools reads
-> files and test output with those, and that reaches the model as written: in the
-> spec 067 benchmark, project names reached the model in 93-96 of 96 MCP and CLI
-> sessions, as often as with no Veilio at all. In Claude Code, install
-> [veilio-guard](../plugins/veilio-guard/README.md), which masks everything the
-> model sees. In another agent, turn off its own file and shell tools so Veilio is
-> the only way to your code. Pasting into a chat with `veilio scrub | pbcopy`, and
-> `veilio scan` in a hook or CI, need neither.
+> **Veilio is a set: install the guard, the CLI and the MCP server together.** Each does one job, and all three share one map (`.veilio/map.json`).
+>
+> - **[veilio-guard](../plugins/veilio-guard/README.md)** keeps your names from the model while a coding agent works: it masks everything the agent reads - files, command output, search results and your prompts. Claude Code today; other agents are in progress.
+> - **The CLI (`@veilio-inc/cli`)** does what the guard cannot, because the guard makes no network call: `veilio scrub` builds the map before the first session, `veilio maps pull` brings in your team's map and its numbers, `veilio rules pull` your custom rules, `veilio restore` brings back the names in an answer, and `veilio scan` stops a live key in a commit or in CI.
+> - **The MCP server (`@veilio-inc/mcp`)** gives the agent tools of its own: read a file masked, restore an answer (opt-in), scan for secrets. In an agent the guard does not cover yet, it is the way in - with the agent's own file and shell tools turned off.
+>
+> **Without the guard, the CLI and the MCP server protect only what passes through them.** An agent that reads files and test output with its own tools sends them to the model as written: in our benchmark (spec 067, run 3), project names reached the model in 93-95 of 96 sessions with the MCP server or the CLI alone, and in 0 of 96 with the guard.
 
 Both work **offline and without an account**. A Veilio Cloud subscription adds
 your saved maps, your team's shared placeholders and your custom rules.
@@ -60,14 +56,19 @@ Or run either without installing: `npx -y @veilio-inc/cli --help`.
 veilio scrub src/billing.ts | pbcopy     # anonymize; the map goes to .veilio/map.json
 pbpaste | veilio restore                 # put the real names back into the AI's answer
 pbpaste | veilio restore --strict > f.ts # the same, but write nothing if a placeholder would be left
-git diff --cached | veilio scan          # credentials only; exits 1 on a credential
+veilio scan .env config.yml             # credentials only; exits 1 on a credential
 veilio map                               # show the current symbol map (--clear to wipe it)
 ```
 
 - Output goes to **stdout**; summaries and warnings go to **stderr**, so pipes stay clean.
 - The symbol map lives in `.veilio/map.json` in the project (found by walking up to
   the git root). It holds the real names, so it is written 0600 and `.veilio/` gets
-  its own `.gitignore`: it is never committed.
+  its own `.gitignore`: it is never committed. The CLI and the MCP server refuse a
+  map that git tracks, one reached through a link, one another user on the machine
+  owns (list a store's full path in `VEILIO_TRUST_STORE_OWNER` to accept it on purpose), and a `.veilio/.gitignore` whose only pattern is not `*`. Outside git they
+  cannot tell a map you made from one that came with the files.
+- The pre-commit hook (`packages/cli/hooks/pre-commit`) scans each staged file under
+  its own name, the whole commit in one `veilio scan --blobs` run.
 - `--language` forces a language when auto-detection guesses wrong;
   `--secrets warn|off` changes how detected credentials are handled (default: redact,
   irreversibly).
@@ -102,6 +103,8 @@ veilio vault lock             # remove it, and the personal rules, from this mac
 veilio rules pull             # fetch your custom rules (personal and team)
 veilio team unlock            # open your team key with your vault passphrase (kept 7 days)
 veilio team lock              # remove the unlocked team key, and the team rules, from this machine
+veilio team trust <team> <fp> # confirm a teammate's key by its fingerprint, so maps can be saved under it
+veilio keys fingerprint       # your own key fingerprint, for teammates who confirm a key you granted
 veilio logout                 # revoke the session and remove local credentials
 ```
 
@@ -121,6 +124,27 @@ veilio logout                 # revoke the session and remove local credentials
 - **Team maps** open with the team key, which `veilio team unlock` stores for
   7 days (0600, under `~/.veilio/`). Run it again after 7 days, after the team key
   is rotated, or after you join a team.
+- **Writing needs a confirmed key.** `team unlock` reads with every team key it
+  opens, but team maps are saved (by `maps push --team`, `maps update` and the MCP
+  server's map tools) only under the newest version of the team key that Cloud
+  holds for you - if a newer version was refused or did not open, nothing is
+  written under an older one, until that version is stored and writable or, if
+  your team removed it and Cloud no longer offers it,
+  `veilio team unlock --forget-refused` (which helps only if the newest key it
+  then stores is writable) - and only when you made it, or confirmed the
+  teammate who granted it and they are still an active member. For a teammate not yet confirmed it
+  prints their key's fingerprint: compare it with the one they see on their
+  dashboard under "Your key fingerprint" (or from `veilio keys fingerprint`),
+  then run `veilio team trust <team> <fingerprint>`. Until then a write is
+  refused with `Not saved: the newest key for team "…" is not confirmed on this
+  device.` and nothing is sent; so is a `scrub --team` that would reserve numbers
+  for a custom rule's placeholder. A key granted by someone no longer an active
+  member reads and never writes. A key that changed for a confirmed teammate, or
+  one labelled as yours that is not, is not stored at all; to accept a changed
+  key, compare its fingerprint and run `veilio team trust` with it, which asks
+  Cloud for the team's keys again and for your vault passphrase. After upgrading, run
+  `veilio team unlock` once; a teammate's grant then needs one `team trust` per
+  device.
 - **Custom rules** (whitelist and replace, set in the web app) are applied by
   `veilio scrub` from the copy `rules pull` saves - rules are never fetched by
   `scrub` - and it prints how many rules it applied and how old the copy is; pull
@@ -138,23 +162,23 @@ personal-maps key, rules), each file 0600. `logout` removes all of them.
 
 ## 4. The MCP server
 
-Once connected, your assistant gets five tools - and, once you are signed in to
-Veilio Cloud, eight more for maps, the team and projects (below):
+Once connected, your assistant gets four tools, and `restore_text` as a fifth
+when you switch it on - and, once you are signed in to Veilio Cloud, eight more
+for maps, the team and projects (below):
 
 | Tool | What it does |
 |---|---|
-| `anonymize_file` | Reads a file inside the project root and returns it anonymized - the real code never enters the assistant's context. |
+| `anonymize_file` | Reads a file inside the project root and returns it anonymized, so the assistant gets the masked text without reading the file itself. In comments only names the map holds are masked; the result says how much comment text was left as written. A raw-only file (.env, private keys, credential stores, .veilio/) is refused, never read. |
 | `anonymize_text` | Anonymizes text you or the assistant pass in. |
-| `restore_text` | Puts real names back into an answer and strips AI noise. Lists what it could not restore; with `strict: true` it returns an error instead of text that still holds a placeholder or a redaction. A redacted value (`__REDACTED_CREDENTIAL_1__`) cannot be restored, so it is always named: that text is not the original file. |
-| `scan_secrets` | Reports credentials without putting their values in context. |
+| `restore_text` | Off unless the server is started with `VEILIO_MCP_RESTORE=1` (below). Puts real names back into an answer and strips AI noise. Lists what it could not restore; with `strict: true` it returns an error instead of text that still holds a placeholder or a redaction. A redacted value (`__REDACTED_CREDENTIAL_1__`) cannot be restored, so it is always named: that text is not the original file. |
+| `scan_secrets` | Reports credentials without putting their values in context: a finding shows only a value's last four characters and its length. A raw-only file is refused, never read. |
 | `symbol_map_summary` | Counts and categories in the current map, never the names. |
 
 Signed in, the assistant also gets `maps_list`, `maps_pull`, `maps_create`,
 `maps_update`, `maps_remove`, `team_status`, `projects_list` and `projects_use`:
 the CLI's own commands, refusing in the same words. Removing a map, an update
 that drops entries and a pull with `force` are **off** unless you start the server
-with `VEILIO_MCP_DESTRUCTIVE=1` in its environment (add it under `env` in the
-client's MCP config), and a removal must repeat the map's exact name. Run
+with `VEILIO_MCP_DESTRUCTIVE=1` in its environment (set it in your own environment or in your user-level MCP configuration; the server ignores it in a project's own configuration files), and a removal must repeat the map's exact name. Run
 `veilio vault unlock` once for personal maps, and `veilio team unlock` for team
 maps. No result ever contains a passphrase, a key or an encrypted map.
 
@@ -285,15 +309,13 @@ Veilio is a standard **stdio** MCP server: command `npx`, arguments
 1. In the assistant: *"Anonymize `src/payments/refund.ts` with veilio and review it."*
    The assistant calls `anonymize_file` and gets placeholders back (what it reads with its own tools is not masked - see the note at the top).
 2. It answers in placeholders.
-3. *"Restore that answer with veilio."* - `restore_text` gives back real names.
-   Anything it could not restore is listed, never guessed. Ask for `strict` when
-   the answer is going straight into a file.
-   The restored text is in the assistant's context from then on; to keep the real
-   names out of it, restore in the terminal instead (`pbpaste | veilio restore`).
+3. Restore the answer in a terminal: `pbpaste | veilio restore`. Anything it
+   could not restore is listed, never guessed. Use `--strict` when the answer is
+   going straight into a file.
+   `restore_text` is off unless you start the server with `VEILIO_MCP_RESTORE=1` in your own environment. When the agent calls it, the restored text - the real names - is in the agent's context from then on, and an instruction hidden in a file the agent reads could ask for it. To restore an answer without that, run `veilio restore` in a terminal.
 
 Tell your assistant once, for example in `CLAUDE.md` or your client's rules file:
-*"Before reading source files, use the veilio `anonymize_file` tool; restore answers
-with `restore_text`."*
+*"Before reading source files, use the veilio `anonymize_file` tool."*
 
 ---
 

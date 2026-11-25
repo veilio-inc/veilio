@@ -25,6 +25,8 @@ export type ArgumentPolicy = {
   paths: string[]
   /** The argument holding a shell command, whose path-like words are checked too. */
   command?: string
+  /** An MCP server's tool the plugin's settings list in mcpRestore. */
+  mcp?: true
 }
 
 export type FieldMode = 'source' | 'apply'
@@ -63,18 +65,48 @@ const ARGUMENTS: Record<string, ArgumentPolicy> = {
   PowerShell: { mode: 'lenient', restore: ['command'], paths: [], command: 'command' },
 }
 
-export function mcpServerOf(tool: string): string | null {
-  const m = /^mcp__(.+?)__[^_].*$/.exec(tool)
-  return m?.[1] ?? null
+/** Any tool Claude Code names `mcp__…` is an MCP server's, whatever follows
+ *  (review round 1 #3: `mcp__notes___` too). */
+export function isMcpTool(tool: string): boolean {
+  return tool.startsWith('mcp__')
+}
+
+/** Every server an MCP tool name could belong to: each way `mcp__<server>__<tool>`
+ *  splits it (spec 085 L20). One server: the name is unambiguous. */
+export function mcpServersOf(tool: string): string[] {
+  if (!tool.startsWith('mcp__')) return []
+  const rest = tool.slice(5)
+  const servers: string[] = []
+  for (let i = rest.indexOf('__', 1); i > 0; i = rest.indexOf('__', i + 1))
+    if (i + 2 < rest.length) servers.push(rest.slice(0, i))
+  return servers
 }
 
 export function argumentPolicy(tool: string, mcpRestore: readonly string[]): ArgumentPolicy {
   const known = ARGUMENTS[tool]
   if (known) return known
-  const server = mcpServerOf(tool)
-  if (server !== null && mcpRestore.includes(server))
-    return { mode: 'lenient', restore: ['*'], paths: [] }
+  // Spec 085 L20: only a name that splits one way, into a listed server.
+  const servers = mcpServersOf(tool)
+  if (servers.length === 1 && mcpRestore.includes(servers[0]!))
+    return { mode: 'lenient', restore: ['*'], paths: [], mcp: true }
   return NONE
+}
+
+/** strings.md #6 (spec 093, approved 2026-11-13). */
+export const OWN_COMMAND_REFUSED =
+  'Veilio: only the person at the keyboard can run the veilio command.'
+
+/**
+ * Whether a tool call names the guard's own command (spec 093 item 10): the
+ * Skill tool's `skill`, or a slash-command line, as `veilio` in any letter
+ * case, with any number of `name:` prefixes before it. /veilio is the person's switch; a tool call is the
+ * model's, so one that names it is refused whatever it asks. A shell command
+ * that runs the `veilio` CLI is not one.
+ */
+export function callsOwnCommand(e: Record<string, unknown>): boolean {
+  const own = (v: unknown) =>
+    typeof v === 'string' && /^\/?(?:[\w.-]+:)*veilio(?:\s|$)/i.test(v.trim())
+  return own(e.skill) || (e.tool === 'SlashCommand' && own(e.command))
 }
 
 // Files the tokenizer understands. Anything else read with Read (notes,
@@ -140,6 +172,13 @@ export function languageOfGrepLine(line: string): Language | 'unknown' {
   const path = /^(.+?):\d+:/.exec(line)?.[1] ?? /^(.+?)-\d+-/.exec(line)?.[1] ?? line.trim()
   const language = languageOf(path)
   return language === 'auto' ? 'unknown' : language
+}
+
+/** Whether a result shows a file of a known language: its path's, or for a
+ *  command the one source file it prints (`cat src/a.py`). */
+export function isCode(path: string, args?: Record<string, unknown>): boolean {
+  if (path) return languageOf(path) !== 'auto'
+  return typeof args?.command === 'string' && languageOfCommand(args.command) !== 'unknown'
 }
 
 // Commands whose output is the text of the one file they are given, and the
@@ -247,7 +286,7 @@ export function resultPolicy(tool: string, result: unknown, filePath: string): R
         keep: ['type'],
       }
   }
-  if (mcpServerOf(tool) !== null) {
+  if (isMcpTool(tool)) {
     const blocks = Array.isArray(result)
       ? result
       : Array.isArray(record.content)
@@ -263,10 +302,12 @@ export function resultPolicy(tool: string, result: unknown, filePath: string): R
         reason: `MCP results other than text are not scrubbed yet (${tool})`,
       }
     }
+    // Spec 085 R2-10: no key kept by name - a content block's `type` is kept
+    // by its path (MCP_BLOCK_TYPE), and a root `type` is masked like any field.
     return {
       kind: 'fields',
       fields: [apply(Array.isArray(result) ? '[].text' : 'content[].text')],
-      keep: ['type'],
+      keep: [],
     }
   }
   return { kind: 'deep' }

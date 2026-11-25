@@ -38,6 +38,24 @@ existed; changing that would rewrite a working release path for no gain. The CLI
 the MCP server version together and by hand, because their releases are product
 decisions rather than a function of what happened to be committed.
 
+## Releasing the guard plugin
+
+The Claude Code guard (`plugins/veilio-guard`) is not an npm package and has no
+changeset: a release is a commit that bumps `.claude-plugin/plugin.json`. The
+marketplace names it by a tag and a commit, so an install gets a release, never
+what `main` holds between releases:
+
+1. Merge the guard's version bump as usual.
+2. `node scripts/pin-guard.mjs --pin <that commit on main>` tags it
+   `veilio-guard@<version>` locally and rewrites the entry in
+   `.claude-plugin/marketplace.json` to a `git-subdir` source with that `ref`
+   and `sha`. `node scripts/pin-guard.mjs --check` confirms it.
+3. Push the tag, with the founder's approval.
+4. Open a pull request with the one-file marketplace change, and merge it on green.
+
+Until step 4 lands, installs keep the previous pin. `tests/guard/marketplace-pin.test.ts`
+holds the pin to its tag and version in CI.
+
 ## The seam, and the three checks on it
 
 The CLI and the MCP server depend on `@veilio-inc/engine` by **range**, and
@@ -45,9 +63,12 @@ Changesets does not know when semantic-release ships a new engine. So widening t
 range is a manual edit — the one real cost of running two release tools — and three
 checks stand where a person would otherwise have to remember.
 
-Within Changesets' own half there is nothing to remember: `updateInternalDependencies`
-bumps the MCP server's dependency on the CLI and releases it automatically, because
-both are packages it owns. It is only the engine edge that is manual.
+Within Changesets' own half the MCP server's range on the CLI is raised only when the
+CLI's new version falls outside it: a CLI patch that stays in range leaves the MCP
+server's manifest, and so its published dependency, as it was. When the MCP server
+needs a CLI fix (it imports `@veilio-inc/cli/client`), the change carries a changeset
+for `@veilio-inc/mcp` too, so the MCP server is released with a range that excludes
+the CLI without the fix. The engine edge is manual as well.
 
 1. **The engine must not fall behind the declared range** —
    `tests/package-graph.test.ts`. npm links a workspace package only when its
@@ -71,3 +92,21 @@ both are packages it owns. It is only the engine edge that is manual.
 The upshot: after an engine release, set its version in the manifest and widen the
 range in both tools, in one commit. If you forget the manifest, check 3 fails. If
 you sync the manifest and forget the ranges, check 2 fails.
+
+## The first publish of a new package
+
+`publish-tools.yml` publishes by OIDC trusted publishing only and wires no npm
+token. OIDC cannot create a package, so the first version of a new one (such as
+`@veilio-inc/guard`) is published once by hand, with the founder's approval:
+
+1. A maintainer creates a short-lived granular npm token with publish rights on
+   the new package's scope, and publishes the first version from a local machine
+   (`npm publish --access public --provenance=false`; the steps, with the tarball
+   checks, are in [`docs/PUBLISHING.md`](../docs/PUBLISHING.md), "Bootstrap the
+   name by hand, once").
+2. They register the trusted publisher for the package on npmjs.com: repository
+   `veilio-inc/veilio`, workflow `publish-tools.yml`, environment `release`.
+3. They revoke the token the same day. No token is stored as a repository or
+   environment secret.
+
+Every later version is published by `publish-tools.yml`.

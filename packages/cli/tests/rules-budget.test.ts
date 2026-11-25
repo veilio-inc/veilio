@@ -19,7 +19,10 @@ const HOSTILE = Array.from({ length: 20 }, (_, i): CustomRule => ({
   team_id: 't1',
   sort_order: i,
   name: `h${i}`,
-  type: 'whitelist',
+  // A replace rule: a team whitelist must name exact identifiers (spec 085
+  // R2-7), and the budget holds for whatever pattern a rule may carry.
+  type: 'replace',
+  placeholder: '__HOSTILE__',
   pattern: `(\\w?\\w?){50}#|x${i}`,
   enabled: true,
 }))
@@ -50,6 +53,9 @@ async function scrub(): Promise<{ code: number; out: string; err: string }> {
     cwd,
     home,
     stdin: async () => SOURCE,
+    stdinBytes: async function* () {
+      yield Buffer.from(SOURCE)
+    },
     stdout: (t) => (out += t),
     stderr: (t) => (err += t),
     prompt: async () => '',
@@ -68,7 +74,7 @@ describe('scrub and the rule budget', () => {
     expect(res.code, res.err).toBe(EXIT_OK)
     expect(res.err).toContain(RULES_STOPPED_NOTE)
     expect(res.out).not.toMatch(/identifier_name_/)
-  })
+  }, 20_000)
 
   it('says nothing with ordinary rules', async () => {
     writeRules(

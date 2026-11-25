@@ -17,6 +17,7 @@ import {
 import { execFileSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { writeRecordedMap } from './fixtures/recorded-map.ts'
 import type { Adapter } from '../src/hook/adapter.ts'
 import { linksDirFor } from '../src/adapters/copilot.ts'
 import {
@@ -73,21 +74,15 @@ beforeEach(async () => {
   execFileSync('git', ['init', '-q'], { cwd: root })
   mkdirSync(join(root, '.veilio'))
   writeFileSync(join(root, '.veilio', '.gitignore'), '*\n')
-  writeFileSync(
-    join(root, '.veilio', 'map.json'),
-    JSON.stringify({
-      version: 1,
-      map: {
-        __CLS__1: CANARY,
-        __PKG__16: 'vellumExpiry',
-        __PKG__9: 'vellumGate',
-        __PKG__20: 'brineVault',
-        __PKG__21: 'id_rsa',
-        __PKG__30: 'index',
-        __PKG__22: 'creds',
-      },
-    })
-  )
+  writeRecordedMap(root, home, {
+    __CLS__1: CANARY,
+    __PKG__16: 'vellumExpiry',
+    __PKG__9: 'vellumGate',
+    __PKG__20: 'brineVault',
+    __PKG__21: 'id_rsa',
+    __PKG__30: 'index',
+    __PKG__22: 'creds',
+  })
   write('src/vellumExpiry.ts', `export class ${CANARY} {}\n`)
   write('gateway/tests/vellumExpiry.test.ts', `import { ${CANARY} } from '../x'\n`)
   write('lib/vellumGate/vellumExpiry.ts', `export const gate = new ${CANARY}()\n`)
@@ -208,6 +203,8 @@ describe('placeholder-named links (R13)', () => {
       'rg ${PRE} x src/__PKG__16.ts',
       'cat "$HOME/.ssh/id_rsa" src/__PKG__16.ts',
       'cat src/__PKG__16.ts keys/*',
+      // The shell reader (spec 078) restores only for readers and test runners.
+      'grep -n class src/__PKG__16.ts && git diff src/__PKG__16.ts',
     ]
     for (const command of refused) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')
@@ -215,7 +212,7 @@ describe('placeholder-named links (R13)', () => {
     }
     for (const command of [
       'cat src/__PKG__16.ts | wc -l',
-      'grep -n class src/__PKG__16.ts && git diff src/__PKG__16.ts',
+      'grep -n class src/__PKG__16.ts && wc -l src/__PKG__16.ts',
       'head -5 src/__PKG__16.ts; ls src',
       'node --test src/__PKG__16.ts',
       'rg -n "settle.*ok" src/__PKG__16.ts',

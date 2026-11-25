@@ -62,7 +62,7 @@ beforeEach(() => {
   mkdirSync(join(cwd, '.git'), { recursive: true })
   cloud = new FakeCloud()
   vi.stubGlobal('fetch', cloud.fetch)
-  ctx = { cwd, mapPath: null, home, destructive: false }
+  ctx = { cwd, mapPath: null, restoreText: true, home, destructive: false }
 })
 
 afterEach(() => {
@@ -90,6 +90,9 @@ async function cli(argv: string[]): Promise<{ code: number; out: string; err: st
     cwd,
     home,
     stdin: async () => '',
+    stdinBytes: async function* () {
+      yield Buffer.from('')
+    },
     stdout: (t) => (out += t),
     stderr: (t) => (err += t),
     password: async () => PASSPHRASE,
@@ -316,6 +319,36 @@ describe('the same outcome as the CLI (SC-002)', () => {
     ])
   })
 
+  it("maps_create and maps_update of a team map refuse while the team key is not confirmed, with the CLI's words (spec 080 item 7a)", async () => {
+    signIn(home, { team: true, teamWritable: false, project: 'p-tools' })
+    const row = cloud.add({
+      scope: 'team',
+      project: 'p-tools',
+      map_data: await sealTeam({ __CLS__1: 'Ledger' }),
+    })
+    local({ __CLS__1: 'Ledger', __FN__2: 'settle' })
+    const before = cloud.requests.length
+
+    const created = await callToolAsync('maps_create', { name: 'shared', scope: 'team' }, ctx)
+    const updated = await callToolAsync('maps_update', { id: row.id }, ctx)
+
+    for (const r of [created, updated]) {
+      expect(r.isError).toBe(true)
+      expect(r.text).toContain(
+        'Veilio: Not saved: the newest key for team "team-1" is not confirmed on this device. ' +
+          'Run `veilio team unlock` to see who granted it, then `veilio team trust`.'
+      )
+    }
+    expect(cloud.maps).toHaveLength(1)
+    expect(
+      cloud.requests.slice(before).filter((x) => x.method === 'POST' || x.method === 'PATCH')
+    ).toHaveLength(0)
+    // Reading is untouched: the same key still opens the team's map.
+    local({ __CLS__1: 'Ledger' })
+    const pulled = await callToolAsync('maps_pull', { id: row.id }, ctx)
+    expect(pulled.isError ?? false, pulled.text).toBe(false)
+  })
+
   it('maps_update: in place, and an update that drops nothing works without the destructive setting', async () => {
     signIn(home, { pmk: true })
     const row = cloud.add({
@@ -349,6 +382,15 @@ describe('the same outcome as the CLI (SC-002)', () => {
         signIn(home, { team: true })
         local({ __CLS__1: 'X', __FN__2: 'y' })
         cloud.rotationOwed = true
+        return cloud.add({ scope: 'team', map_data: await sealTeam({ __CLS__1: 'X' }) }).id
+      },
+    ],
+    [
+      'a key version not held',
+      async () => {
+        signIn(home, { team: true })
+        local({ __CLS__1: 'X', __FN__2: 'y' })
+        cloud.keyVersionNotHeld = true
         return cloud.add({ scope: 'team', map_data: await sealTeam({ __CLS__1: 'X' }) }).id
       },
     ],
@@ -400,7 +442,69 @@ describe('the same outcome as the CLI (SC-002)', () => {
     // Refused before sending - except the rotation, which only the server
     // knows of, and refuses (423) without writing.
     const sent = cloud.requests.filter((x) => x.method === 'PATCH').length
-    expect(sent).toBe(cloud.rotationOwed ? 2 : 0)
+    expect(sent).toBe(cloud.rotationOwed || cloud.keyVersionNotHeld ? 2 : 0)
+  })
+
+  it('maps_create and maps_update of a map no reader would open: the CLI’s refusal, nothing sent', async () => {
+    signIn(home, { team: true, pmk: true })
+    const row = cloud.add({ scope: 'team', map_data: await sealTeam({ __FN__2: 'settle' }) })
+    // A class name the reader does not take: sealed, nobody could open the map.
+    local({ __CLS__1: 'ZahlungsTür', __FN__2: 'settle' })
+    for (const r of [
+      await callToolAsync('maps_create', { name: 'shared', scope: 'team' }, ctx),
+      await callToolAsync('maps_create', { name: 'mine', scope: 'personal' }, ctx),
+      await callToolAsync('maps_update', { id: row.id }, ctx),
+    ]) {
+      expect(r.isError).toBe(true)
+      expect(r.text).toBe(
+        'Veilio: not pushed: "__CLS__1" maps to a value its kind is never made from. Nothing was sent. ' +
+          'Shorten that value in the source, or leave its file out, then mask and push again.'
+      )
+    }
+    expect(cloud.writes()).toEqual([])
+    expect(cloud.maps).toHaveLength(1)
+  })
+
+  it('a rate limit on a tool’s read: said in one sentence, and the request is not repeated', async () => {
+    signIn(home, { pmk: true })
+    cloud.limited.add('/api/maps')
+    const before = cloud.requests.length
+    const r = await callToolAsync('maps_list', {}, ctx)
+    expect(r.isError).toBe(true)
+    expect(r.text).toContain('Cloud is limiting requests from this session. Try again in a minute.')
+    expect(cloud.requests.slice(before).map((x) => x.path)).toEqual(['/api/maps'])
+  })
+
+  it.each([
+    ['7', 'Try again in 7 seconds. Run the command again; if'],
+    ['1', 'Try again in 1 second. Run the command again; if'],
+  ])('a rate limit naming %s: one wait is said, not two', async (seconds, said) => {
+    signIn(home, { pmk: true })
+    cloud.intercept = (_, path) =>
+      path === '/api/maps'
+        ? new Response(JSON.stringify({ error: 'Too many requests' }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json', 'Retry-After': seconds },
+          })
+        : null
+    const r = await callToolAsync('maps_list', {}, ctx)
+    expect(r.isError).toBe(true)
+    expect(r.text).toContain(
+      `Cloud is limiting requests from this session. ${said} it keeps failing, contact the instance’s support.`
+    )
+    expect(r.text).not.toContain('in a minute')
+  })
+
+  it('maps_update under a key version not held: the approved words, the MCP prefix', async () => {
+    signIn(home, { team: true })
+    local({ __CLS__1: 'X', __FN__2: 'y' })
+    cloud.keyVersionNotHeld = true
+    const id = cloud.add({ scope: 'team', map_data: await sealTeam({ __CLS__1: 'X' }) }).id
+    const r = await callToolAsync('maps_update', { id }, ctx)
+    expect(r.isError).toBe(true)
+    expect(r.text).toBe(
+      'Veilio: This was encrypted under a team key version your account does not hold. Load the current team key (unlock your vault, or run `veilio team unlock`), then try again.'
+    )
   })
 
   it('maps_update of a map outside the chosen project: the same sentence as the CLI', async () => {

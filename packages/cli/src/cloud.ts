@@ -26,7 +26,9 @@
 import { isEngineBase, isSaneBlock } from '@veilio-inc/engine'
 import type { Credential } from './credential.js'
 import { wireBase } from './hashed-bases.js'
+import { printable } from './reservations.js'
 import { VERSION } from './version.js'
+import { refusal } from './client/wording.js'
 
 /** The public Cloud. `--instance` overrides it for a self-hosted deployment. */
 export const DEFAULT_INSTANCE = 'https://app.veilio.dev'
@@ -98,9 +100,14 @@ export class CloudError extends Error {
     /** The failure response's JSON body, when it had one. A 409 on a map
      *  update carries `current_updated_at`, and a refusal that names the
      *  version it lost to needs it (spec 052). */
-    readonly body?: Record<string, unknown>
+    readonly body?: Record<string, unknown>,
+    /** On a 429: the whole seconds the instance asked for, when it named 1 to
+     *  3600 of them. Nothing here waits; a caller that may wait does so once,
+     *  and not for longer than it chooses to. */
+    readonly retryAfter?: number
   ) {
-    super(message)
+    // Spec 093 item 9: the message is often the server's own words.
+    super(printable(message))
     this.name = 'CloudError'
   }
 }
@@ -224,6 +231,19 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   if (!response.ok) {
     const body = await bodyOf(response)
+    // A rate limit is said as one, and never repeated here: a retry inside
+    // every call would hold a tool for a minute. The reservation cap is a 429
+    // too, with its own words and its own reader (client/blocks.ts).
+    if (response.status === 429 && body.reason !== 'cap') {
+      const wait = retryAfterSeconds(response.headers.get('retry-after'))
+      throw new CloudError(
+        'server',
+        `Cloud is limiting requests from this session. Try again in ${retryWait(wait).said}.`,
+        429,
+        body,
+        wait
+      )
+    }
     throw new CloudError(
       'server',
       typeof body.error === 'string' && body.error !== ''
@@ -275,15 +295,6 @@ export interface CloudMapSummary {
 export interface CloudMapList {
   personalMaps: CloudMapSummary[]
   teamMaps: CloudMapSummary[]
-  /** Placeholder -> identifier, merged across the team's maps.
-   *
-   *  **No current Cloud release sends this.** It was dropped when the merge
-   *  moved to the clients: producing it server-side meant decrypting every team
-   *  map, which was the only reason the server held a key that could read them.
-   *  Kept in the type because an older self-hosted Cloud may still send it, and
-   *  reading it costs nothing; `undefined` is the expected answer and the
-   *  client-side merge is the path that runs (spec 010). */
-  teamNamespace?: Record<string, string> | null
   /** The active team, when the account has one. Needed to ask for that team's
    *  key wraps. */
   team: {
@@ -381,6 +392,20 @@ export function getTeamEnvelopes(
   reservations?: PlaceholderReservation[]
 }> {
   return request(`/api/maps/team-envelopes${projectQuery(credential)}`, { credential, signal })
+}
+
+/**
+ * Every personal map of this account, with envelopes, in one request: what
+ * `vault unlock` reads to see which maps are still under the vault key. No
+ * project: a personal map has none. `unreadable` are ids the instance could
+ * not serve. An instance without the listing answers 404 (a `server`
+ * CloudError with status 404); callers fall back to one getMap per map.
+ */
+export function listPersonalEnvelopes(credential: Credential): Promise<{
+  maps: { id: string; updated_at: string; identifier_count: number | null; map_data: string }[]
+  unreadable: string[]
+}> {
+  return request('/api/maps/personal-envelopes', { credential })
 }
 
 export function getMap(
@@ -521,11 +546,12 @@ export function getMe(credential: Credential): Promise<{ user?: { id?: string; e
 }
 
 /** Post a team-key wrap. Used here only to grant the team's first key to
- *  oneself; whether it is allowed is the server's decision. */
+ *  oneself; whether it is allowed is the server's decision. The server refuses
+ *  (409) a wrap whose `recipientKeyFingerprint` is not the key now on file. */
 export function grantTeamKey(
   credential: Credential,
   teamId: string,
-  body: { userId: string; version: number; wrappedKey: string }
+  body: { userId: string; version: number; wrappedKey: string; recipientKeyFingerprint: string }
 ): Promise<unknown> {
   return request(`/api/teams/${encodeURIComponent(teamId)}/key/grant`, {
     credential,
@@ -534,10 +560,10 @@ export function grantTeamKey(
   })
 }
 
-/** The account's team and its members - only how many is read here. */
+/** The account's team, its name and its members. */
 export function getMyTeam(
   credential: Credential
-): Promise<{ team: { id: string; members?: unknown[] } | null }> {
+): Promise<{ team: { id: string; name?: unknown; members?: unknown[] } | null }> {
   return request('/api/teams/mine', { credential })
 }
 
@@ -578,6 +604,9 @@ export async function reservePlaceholders(
     /** The newest key's version (`teamKeyVersion`): a rule base is reserved
      *  only while the server's current version is this one. */
     keyVersion?: number
+    /** `teamKeyUnconfirmed`: the newest team key is not confirmed, so a rule
+     *  base is refused, never hashed (spec 080 item 7a). */
+    unconfirmed?: string | null
     /** The team's reservations, when the caller has already read them;
      *  null when it asked and the instance keeps no record (404). */
     reservations?: readonly PlaceholderReservation[] | null
@@ -598,6 +627,11 @@ export async function reservePlaceholders(
     }
     if (!Number.isInteger(count) || count < 1) {
       throw new CloudError('forbidden', `cannot reserve ${count} numbers for ${base}`)
+    }
+    // Never under a key nobody confirmed: the same refusal as a write.
+    if (!isEngineBase(base) && options.unconfirmed) {
+      const r = refusal('team_key_unconfirmed', { team: options.unconfirmed })
+      throw new CloudError('forbidden', `${r.message} ${r.resolve}`)
     }
     // Never in plain text: with no key to hash it, nothing is sent.
     if (!isEngineBase(base) && !key) {
@@ -868,6 +902,24 @@ function trimSlashes(url: string): string {
   return url.replace(/\/+$/, '')
 }
 
+/** `Retry-After` as whole seconds, 1 to 3600. A date, zero, a fraction or
+ *  anything longer is no time this client would say. */
+function retryAfterSeconds(header: string | null): number | undefined {
+  if (header === null || !/^\d{1,4}$/.test(header.trim())) return undefined
+  const seconds = Number(header.trim())
+  return seconds >= 1 && seconds <= 3600 ? seconds : undefined
+}
+
+/**
+ * The wait after a rate limit, and how it is said: the seconds the instance
+ * named, or a minute when it named none. The one place for that default, so
+ * the sentence, a closing "in a minute" and a held retry cannot disagree.
+ */
+export function retryWait(seconds?: number): { seconds: number; said: string } {
+  if (seconds === undefined) return { seconds: 60, said: 'a minute' }
+  return { seconds, said: seconds === 1 ? '1 second' : `${seconds} seconds` }
+}
+
 /** A failure response's body, or an empty object when it had none we can read. */
 async function bodyOf(response: Response): Promise<Record<string, unknown>> {
   try {
@@ -904,7 +956,8 @@ export function startDeviceLogin(instance: string, client: string): Promise<Devi
 /**
  * Exchange the long code for a session.
  *
- * Refusals arrive as RFC 8628 codes in `CloudError.message`:
+ * Refusals arrive as RFC 8628 codes in the failure's body (`error`), which a
+ * caller reads there - a 429's message is the client's own sentence:
  * `authorization_pending` while nobody has approved, `slow_down` when polling
  * faster than told, `expired_token` when the ten minutes are up or the code has
  * already been spent, `access_denied` when it was declined - or when the

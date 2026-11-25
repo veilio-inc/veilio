@@ -81,12 +81,17 @@ export async function teamScenario(
     locked?: boolean
     failures?: number
     failStatus?: number
+    /** The `Retry-After` header those failures carry. */
+    retryAfter?: string
     /** An older instance that merges server-side (no conflict detection). */
     legacy?: boolean
     /** /api/maps never answers until the request is aborted. */
     hang?: boolean
     /** Signed in, but not in any team. */
     noTeam?: boolean
+    /** Spec 085 R2-5: /team-envelopes answers 404, so each map is fetched
+     *  alone; 'plain' serves its map_data as an object, not an envelope. */
+    fallback?: 'envelope' | 'plain'
   }
 ): Promise<{ home: string; calls: string[] }> {
   const teamKeyRaw = crypto.getRandomValues(new Uint8Array(32))
@@ -120,7 +125,9 @@ export async function teamScenario(
       return jsonResponse({ personalMaps: [], teamMaps: [], plan: 'individual' })
     if (path === '/api/maps' && failuresLeft > 0) {
       failuresLeft--
-      return jsonResponse({ error: 'try again' }, opts.failStatus ?? 429)
+      const refused = jsonResponse({ error: 'try again' }, opts.failStatus ?? 429)
+      if (opts.retryAfter) refused.headers.set('Retry-After', opts.retryAfter)
+      return refused
     }
     if (path === '/api/maps')
       return jsonResponse({
@@ -136,7 +143,21 @@ export async function teamScenario(
         team: { id: 'team-1' },
         plan: 'team',
       })
-    if (path === '/api/maps/team-envelopes') return jsonResponse({ maps: rows, unreadable: [] })
+    if (path === '/api/maps/team-envelopes' && opts.fallback)
+      return jsonResponse({ error: 'Not found' }, 404)
+    const one = opts.fallback ? rows.findIndex((r) => path === `/api/maps/${r.id}`) : -1
+    if (one !== -1)
+      return jsonResponse({
+        id: rows[one]!.id,
+        name: rows[one]!.id,
+        scope: 'team',
+        created_at: rows[one]!.created_at,
+        updated_at: rows[one]!.created_at,
+        map_data: opts.fallback === 'plain' ? opts.maps[one]!.map : rows[one]!.map_data,
+      })
+    // A legacy listing's maps exist only as its teamNamespace (spec 085 R2-4).
+    if (path === '/api/maps/team-envelopes')
+      return jsonResponse({ maps: opts.legacy ? [] : rows, unreadable: [] })
     return jsonResponse({ error: 'not found' }, 404)
   })
   const home = mkdtempSync(join(tmpdir(), 'veilio-team-home-'))
@@ -150,7 +171,14 @@ export async function teamScenario(
         account: ACCOUNT,
         teamId: 'team-1',
         expiresAt: expiryFrom(new Date()),
-        keys: [{ version: 1, key: toBase64(teamKeyRaw) }],
+        keys: [
+          {
+            version: 1,
+            key: toBase64(teamKeyRaw),
+            granter: { id: 'u-granter', publicKey: 'GRANTER' },
+            writable: true,
+          },
+        ],
       },
       home
     )
@@ -169,7 +197,14 @@ export function unlockLike(home: string): void {
       account: ACCOUNT,
       teamId: 'team-1',
       expiresAt: expiryFrom(new Date()),
-      keys: [{ version: 1, key: toBase64(key) }],
+      keys: [
+        {
+          version: 1,
+          key: toBase64(key),
+          granter: { id: 'u-granter', publicKey: 'GRANTER' },
+          writable: true,
+        },
+      ],
     },
     home
   )

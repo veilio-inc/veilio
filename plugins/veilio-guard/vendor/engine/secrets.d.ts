@@ -1,5 +1,5 @@
 export type SecretSeverity = 'critical' | 'high' | 'medium' | 'low';
-export type SecretType = 'aws-access-key' | 'aws-secret-key' | 'private-key' | 'stripe-key' | 'github-token' | 'gitlab-token' | 'slack-token' | 'slack-webhook' | 'discord-token' | 'openai-key' | 'anthropic-key' | 'google-api-key' | 'gcp-service-account' | 'azure-key' | 'npm-token' | 'pypi-token' | 'sendgrid-key' | 'twilio-key' | 'mailgun-key' | 'datadog-key' | 'hugging-face-token' | 'supabase-key' | 'square-token' | 'shopify-token' | 'cloudflare-token' | 'jwt' | 'bearer-token' | 'basic-auth' | 'connection-string' | 'password-assignment' | 'possible-credential' | 'high-entropy-string' | 'email' | 'private-ip' | 'iban' | 'payment-card' | 'pesel';
+export type SecretType = 'aws-access-key' | 'aws-secret-key' | 'private-key' | 'stripe-key' | 'github-token' | 'gitlab-token' | 'slack-token' | 'slack-webhook' | 'discord-token' | 'openai-key' | 'anthropic-key' | 'google-api-key' | 'gcp-service-account' | 'azure-key' | 'npm-token' | 'pypi-token' | 'sendgrid-key' | 'twilio-key' | 'mailgun-key' | 'datadog-key' | 'hugging-face-token' | 'supabase-key' | 'square-token' | 'shopify-token' | 'cloudflare-token' | 'digitalocean-token' | 'sentry-token' | 'linear-key' | 'vault-token' | 'age-secret-key' | 'heroku-token' | 'jwt' | 'bearer-token' | 'basic-auth' | 'connection-string' | 'password-assignment' | 'possible-credential' | 'high-entropy-string' | 'email' | 'private-ip' | 'iban' | 'payment-card' | 'pesel';
 export interface SecretFinding {
     type: SecretType;
     severity: SecretSeverity;
@@ -60,6 +60,12 @@ export declare function ibanValid(value: string): boolean;
  * shape in source that the check digit alone leaves too many coincidences.
  */
 export declare function peselValid(value: string): boolean;
+/**
+ * Whether `value`, whole, is a regulated identifier of `type` as the scanner
+ * finds one: the same pattern and the same checksum (spec 085 R2-6). What a
+ * map may hold under `__IBAN__` and the like.
+ */
+export declare function isRegulatedValue(type: SecretType, value: string): boolean;
 /**
  * The grade each rule carries, derived from the table above rather than
  * restated. A second hand-written copy is one that drifts.
@@ -168,6 +174,10 @@ export interface ScanOptions {
      *  (`fileKindOf`): turns on the assignment rules for that kind and nothing
      *  else. Adds to the kind a `path` implies; it never replaces it. */
     fileKind?: FileKind;
+    /** The language the caller stated for the text, if any. Text with no
+     *  `path`, no `fileKind` and no language but `auto` may be anything: a
+     *  Kubernetes Secret is read in it only from its unindented keys. */
+    language?: string;
 }
 /**
  * Where the credentials in `code` stand, whatever the policy: every value a

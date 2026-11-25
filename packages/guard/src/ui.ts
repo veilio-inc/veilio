@@ -8,7 +8,7 @@ export const COVERAGE_LINK =
 
 export function bandText(g: Guard): string {
   if (g.state === 'off')
-    return 'Veilio guard OFF for this project: Claude reads raw code. /veilio on'
+    return 'Veilio guard OFF until this session ends: Claude reads raw code. /veilio on'
   if (g.state === 'stopped')
     return `Veilio guard stopped: ${g.stoppedReason}. Every tool call is refused.`
   const names = Object.keys(g.map).length
@@ -19,7 +19,13 @@ export function bandText(g: Guard): string {
       : index?.state === 'unavailable'
         ? ` · index off (${index.reason})`
         : ''
-  return `Veilio guard on · ${names} name${names === 1 ? '' : 's'} in the map${indexing}${teamNumbers(g)} · ${customRules(g)} · ${g.counts.withheld} withheld · ${g.counts.denied} refused`
+  // Spec 078 FR-011 (strings.md #14): who gets real names, last.
+  const restores = g.mcpRestore.length ? ` · real names to: ${g.mcpRestore.join(', ')}` : ''
+  // Not in strings.md yet: awaiting the founder's approval.
+  const record = g.legacyOffRecord
+    ? ' · /veilio off now lasts for one session, so the guard is on'
+    : ''
+  return `Veilio guard on · ${names} name${names === 1 ? '' : 's'} in the map${indexing}${teamNumbers(g)} · ${customRules(g)} · ${g.counts.withheld} withheld · ${g.counts.denied} refused${record}${restores}`
 }
 
 /** Spec 065: whether the account's custom rules apply, and why not - the
@@ -27,6 +33,8 @@ export function bandText(g: Guard): string {
 function customRules(g: Guard): string {
   const { state, rules, skipped } = g.rules
   if (state === 'none-pulled') return 'custom rules: none pulled - run `veilio rules pull`'
+  // Spec 093 (review round 1): the text as given in the review, 2026-11-14.
+  if (state === 'unreadable') return 'custom rules: cannot be read - run veilio rules pull'
   if (state === 'other-account')
     return 'custom rules: none for this account - run `veilio rules pull`'
   const not = [
@@ -34,6 +42,7 @@ function customRules(g: Guard): string {
     [skipped.teamLocked, 'team key locked'],
     [skipped.unopenable, 'unopenable'],
     [skipped.refused, 'refused'],
+    [skipped.teamUnconfirmed, 'team key not confirmed'],
   ]
     .filter(([n]) => (n as number) > 0)
     .map(([n, why]) => `${n} ${why}`)
@@ -49,7 +58,7 @@ function customRules(g: Guard): string {
  *  characters such as bidi overrides, into the band (security review,
  *  2026-10-30; code review of spec 066). */
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
-const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, '?')
+export const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, '?')
 
 /** HH:MM on this machine's clock. */
 function hhmm(iso: string): string {
@@ -80,6 +89,11 @@ function teamNumbers(g: Guard): string {
     : ' · no usable team numbers (run veilio maps pull)'
 }
 
+/** strings.md #8 (spec 085 L14): the reply to /veilio on while a stop holds. */
+export function stillStopped(reason: string): string {
+  return `Veilio stays stopped: ${reason}. \`/veilio on\` cannot lift this; fix the cause first.`
+}
+
 export function statusText(g: Guard, managed: boolean): string {
   return [
     bandText(g),
@@ -91,7 +105,7 @@ export function statusText(g: Guard, managed: boolean): string {
     'instruction files Claude Code adds, with known names as placeholders and secrets removed.',
     'What it does not cover, and the test behind each claim: ' + COVERAGE_LINK,
     '',
-    '/veilio off   switch it off for this project (Claude then reads raw code)',
+    '/veilio off   switch it off until this session ends (Claude then reads raw code)',
     '/veilio on    switch it back on',
   ].join('\n')
 }

@@ -1620,7 +1620,7 @@ const C_STYLE = {
 // unbounded strings, and with them the old reading of a URL's `//`.
 const C_STYLE_LINE_BOUNDED = { ...C_STYLE, lineBounded: ['"', "'"] };
 const COMMENT_SYNTAX = {
-    typescript: C_STYLE_LINE_BOUNDED,
+    typescript: { ...C_STYLE_LINE_BOUNDED, regexLiterals: true },
     go: C_STYLE_LINE_BOUNDED,
     java: C_STYLE,
     csharp: C_STYLE,
@@ -1639,6 +1639,11 @@ const COMMENT_SYNTAX = {
         docstring: [],
         quotes: ['"', "'"],
         lineBounded: [],
+        blockAtLineStart: true,
+        // Spec 085 R2-11: a regex literal holding `#` is code, and heredocs and
+        // %-literals are strings.
+        regexLiterals: true,
+        heredoc: 'ruby',
     },
     php: {
         line: ['//', '#'],
@@ -1646,6 +1651,8 @@ const COMMENT_SYNTAX = {
         docstring: [],
         quotes: ['"', "'"],
         lineBounded: [],
+        notLineOpener: ['#['],
+        heredoc: 'php',
     },
     sql: {
         line: ['--'],
@@ -1760,7 +1767,7 @@ const MARKERS = {
         { re: /\bnamespace\s+[\w\\]+;/g, weight: 2 },
     ],
     c: [
-        { re: /^\s*#include\s*[<"]/gm, weight: 3 },
+        { re: /^[ \t]*#include\s*[<"]/gm, weight: 3 },
         { re: /\bint\s+main\s*\(/g, weight: 3 },
         { re: /\bprintf\s*\(|\bfprintf\s*\(/g, weight: 3 },
         { re: /\bstd::\w+/g, weight: 3 },
@@ -1768,7 +1775,7 @@ const MARKERS = {
         { re: /\btypedef\s+struct\b/g, weight: 3 },
         { re: /\bvoid\s*\*|\bchar\s*\*/g, weight: 2 },
         { re: /\b(?:size_t|uint\d+_t|int\d+_t)\b/g, weight: 2 },
-        { re: /^\s*#(?:define|ifndef|pragma)\b/gm, weight: 3 },
+        { re: /^[ \t]*#(?:define|ifndef|pragma)\b/gm, weight: 3 },
         { re: /\bcout\s*<<|\bstd::endl\b/g, weight: 3 },
     ],
     sql: [

@@ -64,6 +64,9 @@ async function run(argv: string[], passphrase = PASSPHRASE): Promise<Run> {
     cwd,
     home,
     stdin: async () => '',
+    stdinBytes: async function* () {
+      yield Buffer.from('')
+    },
     stdout: (t) => (out += t),
     stderr: (t) => (err += t),
     prompt: async () => '',
@@ -275,6 +278,9 @@ describe('a map whose vault was never created (T032)', () => {
       cwd,
       home,
       stdin: async () => '',
+      stdinBytes: async function* () {
+        yield Buffer.from('')
+      },
       stdout: (t) => (out += t),
       stderr: (t) => (err += t),
       password: async () => {
@@ -462,7 +468,14 @@ describe('maps pull - a team map', () => {
         account: 'a@b.test',
         teamId: 'team-1',
         expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-        keys: [{ version: 1, key: toBase64(raw) }],
+        keys: [
+          {
+            version: 1,
+            key: toBase64(raw),
+            granter: { id: 'u-granter', publicKey: 'GRANTER' },
+            writable: true,
+          },
+        ],
       },
       home
     )

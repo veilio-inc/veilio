@@ -28,6 +28,7 @@ import type { Adapter } from '../src/hook/adapter.ts'
 import { restoreRedactionLines } from '../src/restore-on-disk.ts'
 import { Guard } from '../src/guard.ts'
 import { nodeIO } from '../src/hook/node-io.ts'
+import { writeRecordedMap } from './fixtures/recorded-map.ts'
 import { stashDirFor } from '../src/adapters/copilot.ts'
 
 // Spec 069 T017 (research R11): Copilot writes rewritten arguments back into
@@ -316,10 +317,7 @@ describe('Copilot: writes', () => {
     mkdirSync(join(root, 'src'))
     mkdirSync(join(root, '.veilio'), { recursive: true })
     writeFileSync(join(root, '.veilio', '.gitignore'), '*\n')
-    writeFileSync(
-      join(root, '.veilio', 'map.json'),
-      JSON.stringify({ version: 1, map: { __CLS__1: CANARY } })
-    )
+    writeRecordedMap(root, home, { __CLS__1: CANARY })
     writeFileSync(
       join(root, 'src', 'ledger.ts'),
       `export class ${CANARY} {\n  settle() { return "ok" }\n}\n`

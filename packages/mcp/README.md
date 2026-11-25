@@ -1,10 +1,16 @@
 # @veilio-inc/mcp
 
-> **With a coding agent, use the guard.** Inside an agent, only [veilio-guard](../../plugins/veilio-guard/README.md) keeps your names from the model: it masks everything the agent reads. Today that means Claude Code; other agents are in progress. The MCP server and the CLI mask only what passes through them - use them for pasting into a chat, for scanning in CI, or with an agent whose own file and shell tools are turned off.
+> **Veilio is a set: install the guard, the CLI and the MCP server together.** Each does one job, and all three share one map (`.veilio/map.json`).
+>
+> - **[veilio-guard](../../plugins/veilio-guard/README.md)** keeps your names from the model while a coding agent works: it masks everything the agent reads - files, command output, search results and your prompts. Claude Code today; other agents are in progress.
+> - **[The CLI](../cli/README.md) (`@veilio-inc/cli`)** does what the guard cannot, because the guard makes no network call: `veilio scrub` builds the map before the first session, `veilio maps pull` brings in your team's map and its numbers, `veilio rules pull` your custom rules, `veilio restore` brings back the names in an answer, and `veilio scan` stops a live key in a commit or in CI.
+> - **The MCP server (this package)** gives the agent tools of its own: read a file masked, restore an answer (opt-in), scan for secrets. In an agent the guard does not cover yet, it is the way in - with the agent's own file and shell tools turned off.
+>
+> **Without the guard, the CLI and the MCP server protect only what passes through them.** An agent that reads files and test output with its own tools sends them to the model as written: in our benchmark (spec 067, run 3), project names reached the model in 93-95 of 96 sessions with the MCP server or the CLI alone, and in 0 of 96 with the guard.
 
 MCP server that lets a coding agent read your code **masked**: a file read through it reaches the agent with its identifiers as placeholders. What masking does and does not hide: [the engine's README](../engine/README.md#what-it-hides-and-what-it-does-not).
 
-**What it does not do:** it masks what the agent reads *through it*. It does not stop the agent reading files or command output with its own tools, and those reach the model as written - in the spec 067 benchmark, project names reached the model in 93-96 of 96 MCP and CLI sessions, as often as with no Veilio at all. In Claude Code, [veilio-guard](../../plugins/veilio-guard/README.md) enforces masking for everything the model sees. In another agent, turn off its own file and shell tools so this server is the only way to your code.
+**What it does not do:** it masks what the agent reads *through it*. It does not stop the agent reading files or command output with its own tools, and those reach the model as written - in our benchmark (spec 067, run 3), project names reached the model in 93-95 of 96 MCP and CLI sessions, nearly as often as with no Veilio at all (96 of 96). In Claude Code, [veilio-guard](../../plugins/veilio-guard/README.md) enforces masking for everything the model sees. In another agent, turn off its own file and shell tools so this server is the only way to your code.
 
 ## Why path-based tools
 
@@ -12,10 +18,9 @@ A naive MCP anonymizer takes source code as a tool argument. That is self-defeat
 
 The primary tools here take a **file path**. The server reads the file in its own process and returns only the masked text. From that call the agent learns `__CLS__1.__FN__2()`, not `PaymentGateway.chargeCard()`.
 
-That holds on the way in. On the way back, `restore_text` returns the restored
-text — the real names in it — to whoever called it. When the agent calls it, the
-names are in its context from then on. To keep them out, have the agent hand the
-reply over and restore it in a terminal: `veilio restore` reads the same map.
+That holds on the way in. On the way back, `restore_text` is off unless you start the server with `VEILIO_MCP_RESTORE=1` in your own environment. When the agent calls it, the restored text - the real names - is in the agent's context from then on, and an instruction hidden in a file the agent reads could ask for it. To restore an answer without that, run `veilio restore` in a terminal.
+
+`anonymize_file` and `scan_secrets` never read a file on the guard's raw-only list (.env, private keys, credential stores, .veilio/), or on the project's own list in `.veilio/guard.json` (`rawOnly`): they refuse it, as written or through a link.
 
 ```
 tools/call anonymize_file { "path": "src/gateway.ts" }
@@ -40,8 +45,10 @@ tools/call anonymize_file { "path": "src/gateway.ts" }
 Two more lines appear when they apply, and both are the model's only warning
 that the masking did not cover something: one when no language marker matched
 (the file was masked as TypeScript, which may be wrong), and one counting the
-**comment prose left exactly as written** — names and ticket numbers in comments
-are still real. Names written entirely in capitals are not masked either
+**comment text left as written**. In a comment, a name the map holds is replaced
+by its placeholder, as in code; everything else - people, customers, ticket
+numbers, a name whose file has not been masked yet - is still real. Names
+written entirely in capitals are not masked either
 (`ACME_TENANT_ID`); nothing counts those. Nor is a name that is a single common
 English word (`total`, `ledger`), shared vocabulary (`src`, `util`, `java`) or a
 toolchain's name (`vitest`, `junit`) as a name or a path segment: only distinctive
@@ -55,17 +62,17 @@ masked, and a value whose key contains a credential word (`password: sunshine`,
 
 | Tool                 | Purpose                                                                                                                                                                                                                                                                                        |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `anonymize_file`     | Read a file and return only its masked form. **Preferred.**                                                                                                                                                                                                                                    |
+| `anonymize_file`     | Read a file and return only its masked form. **Preferred.** A raw-only file (.env, private keys, credential stores, .veilio/) is refused, never read. A file is masked in the language of its extension. `language` applies to inline text and to files whose extension Veilio does not know. |
 | `anonymize_text`     | Mask text the agent already holds (a user paste). Not for file contents.                                                                                                                                                                                                                       |
-| `restore_text`       | Swap placeholders back and strip AI-generated noise — the team's placeholders too, under the rule below. A placeholder it cannot restore is left in and named, including one whose shape the AI changed (`__fn__1`). A value redacted one-way is named too: it cannot be restored. With `strict: true`, it returns an error naming them instead of the text. |
-| `scan_secrets`       | Detect credentials without modifying anything, and without putting the values in context.                                                                                                                                                                                                      |
+| `restore_text`       | **Off unless the server is started with `VEILIO_MCP_RESTORE=1`.** Swap placeholders back and strip AI-generated noise — the team's placeholders too, under the rule below. A placeholder it cannot restore is left in and named, including one whose shape the AI changed (`__fn__1`). A value redacted one-way is named too: it cannot be restored. With `strict: true`, it returns an error naming them instead of the text. |
+| `scan_secrets`       | Detect credentials without modifying anything, and without putting the values in context: a finding shows only a value's last four characters and its length (`…vJKx (39 chars)`; `•••• (9 chars)` for 12 characters or fewer). A raw-only file is refused, never read. |
 | `symbol_map_summary` | Placeholder counts by kind. Returns keys only, never real names.                                                                                                                                                                                                                               |
 
 ### Map, team and project tools (signed in to Veilio Cloud)
 
 Listed only once `veilio login` has signed this machine in; with no sign-in -
-always, in the Community Edition - the server offers the five tools above and
-nothing else. Each is the `veilio` CLI's own command, through the same code, so
+always, in the Community Edition - the server offers the tools above (four, and
+`restore_text` when it is switched on) and nothing else. Each is the `veilio` CLI's own command, through the same code, so
 it refuses in the same words for the same reasons.
 
 | Tool            | Purpose                                                                                                                                                                                                              |
@@ -74,7 +81,7 @@ it refuses in the same words for the same reasons.
 | `maps_pull`     | Fetch a map into this project's local map. `force: true` to replace local entries it would drop. A team map also reserves this member's block of team numbers (`.veilio/reserved.json`), as `veilio maps pull` does. |
 | `maps_create`   | Save the local map as a new map: `scope` `personal` or `team`. A team map is checked against the team's other maps first.                                                                                            |
 | `maps_update`   | Replace a map's entries with the local map's, in place - same id, name and project. Its publisher only.                                                                                                              |
-| `maps_remove`   | Remove a map. Needs the destructive setting and `confirmName` equal to the map's exact name.                                                                                                                         |
+| `maps_remove`   | Remove a map. Needs the destructive setting and `confirmName` equal to the map's exact name (a typo check; see below).                                                                                               |
 | `team_status`   | Account, team, project in use, whether the team key and the personal-maps key are unlocked here, whether a key change is owed.                                                                                       |
 | `projects_list` | The projects the team works in; `*` marks the one in use.                                                                                                                                                            |
 | `projects_use`  | Choose one, by name or id. Kept with the sign-in, so the CLI uses it too.                                                                                                                                            |
@@ -94,13 +101,28 @@ the server's variable overrides it.
 - **Destructive tools are off by default.** `maps_remove`, a `maps_update`
   that would drop entries (`allowDrop: true`), and a `maps_pull` with `force`
   that would overwrite local entries, are refused unless you start the
-  server with `VEILIO_MCP_DESTRUCTIVE=1` in its environment - a setting the agent
-  cannot reach. Even then, a removal must repeat the map's exact name. Creating,
+  server with `VEILIO_MCP_DESTRUCTIVE=1` in its environment - a setting only you
+  can make: the server ignores it when a configuration file in the project
+  (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`,
+  `.claude/settings.local.json`) names it in any spelling, or cannot be read as
+  JSON, so a repository cannot turn it on for you by naming it. A project file
+  with JSON comments or a trailing comma cannot be read as JSON and counts as
+  naming both switches, so they stay off. A project entry that starts the server
+  through a command which builds the variable's name cannot be detected; approve
+  a project's server entry only if you would run its command yourself. An agent that can change your shell
+  environment or your user-level MCP configuration can still set it. Removal is
+  allowed only when the server was started with
+  `VEILIO_MCP_DESTRUCTIVE=1`. `confirmName` catches a wrong id; it is not proof
+  that the person agreed (the model can read names from `maps_list`). Creating,
   pulling, listing and updates that drop nothing always work.
 - **Personal maps need `veilio vault unlock`** in a terminal first. It keeps a
   personal-maps key on this machine (7 days) that opens personal maps and
   nothing else; the server never sees your passphrase. Team maps need
-  `veilio team unlock`, as before.
+  `veilio team unlock`, as before. Creating or updating a team map also needs
+  the newest team key confirmed on this machine: until the teammate who granted
+  it is confirmed with `veilio team trust` in a terminal, `maps_create` and
+  `maps_update` refuse with `Not saved: the newest key for team "…" is not
+  confirmed on this device.` and send nothing. Reading is unaffected.
 - **No result carries a secret**: never a passphrase, a key, a wrapped key or a
   map's encrypted body, and a clash names placeholders, never the names behind
   them. Results name the map, its count and the outcome.
@@ -137,9 +159,18 @@ project with `env`. Use a name or an id; an empty value counts as unset:
 }
 ```
 
-`--root <dir>` (or `-r`) scopes every path the server will read; `--map <path>` (or `-m`) overrides the symbol-map location. Paths outside the root are refused, including a link or junction inside the root that leads outside it — the server reads files on the agent's behalf, so traversal would make it an arbitrary-file-read primitive.
+`--root <dir>` (or `-r`) scopes every path the server will read; `--map <path>` (or `-m`) overrides the symbol-map location. The map is read through the CLI's store, so `restore_text`, `symbol_map_summary` and the `anonymize_*` tools refuse a map that git tracks, one reached through a link, or one another user owns, as `veilio` does. Paths outside the root are refused, including a link or junction inside the root that leads outside it — the server reads files on the agent's behalf, so traversal would make it an arbitrary-file-read primitive.
 
 **`--root` guards the files, not the conversation.** Everything the agent has read stays in its session. If you work on several clients' repos, a session that read client A's code still holds it when you switch to client B, and the model can repeat a name from it without reading a file. Without a team namespace, placeholders are also numbered per project: `__CLS__1` in A's repo and `__CLS__1` in B's are different classes, so an answer about A restored through B's server comes back with B's names in it. Open a fresh session per client, from that repo's root, so each session has one root, one map and one client's code.
+
+## When Veilio says the guard is missing
+
+At startup the server checks whether veilio-guard is installed (Claude Code's plugin list, `~/.claude/plugins/installed_plugins.json`; nothing else is read, nothing is sent). If it is not, the server prints one line to stderr and adds the same sentence to the instructions it gives the agent:
+
+- **In Claude Code** (`CLAUDECODE` is set): `veilio: veilio-guard is not installed. In Claude Code the CLI and MCP mask only what passes through them; the agent's own reads reach the model as written. Install it: /plugin install veilio-guard@veilio`
+- **In any other agent**, where the guard does not exist yet: `veilio: this agent has no Veilio guard yet. Turn off its own file and shell tools so this server is the only way to your code; otherwise its reads reach the model as written.`
+
+Nothing is added once the guard is installed, or with `CI` set. Tool results are never changed.
 
 ## Team namespace (Team plan and above)
 
@@ -186,7 +217,10 @@ merges server-side is honoured as it is, with no key needed here.
 
 The `local` line says which of those it was — `local (the team key is locked on
 this machine - run \`veilio team unlock\`)`or`local (could not read the team's
-maps: …)` — so a fallback is never read as agreement.
+maps: …)` — so a fallback is never read as agreement. A rate limit is not a
+fallback: when Cloud answers 429 to that read and this machine knows the
+account's team, `anonymize_text` and `anonymize_file` refuse, saying when to
+run the command again, and a call after that wait reads the team's maps again.
 
 The account's custom rules are fetched at startup the same way and applied to
 every anonymize call. Each result states their source: `from Cloud`, `cached`

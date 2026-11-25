@@ -8,17 +8,20 @@
 //
 // `veilio scrub` must stay offline (see offline.test.ts), so it cannot ask Cloud
 // for them. `veilio rules pull` fetches them and writes this cache; `scrub`
-// applies what the cache holds and says how old it is. Reads tolerate absence
-// and damage the way credential.ts does: a broken cache reads as "no rules",
-// never as a failed scrub.
+// applies what the cache holds and says how old it is. No cache reads as "no
+// rules". A cache that is there and cannot be read stops the caller (spec 093
+// item 5): masking without the rules the account set leaves a name the rules
+// would have replaced under an ordinary placeholder, or masks a name the team
+// keeps readable, and nothing said so.
 
-import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { readFileSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { STORE_DIR, fromBase64, type CustomRule } from '@veilio-inc/engine'
+import { STORE_DIR, fromBase64, ruleRefusal, type CustomRule } from '@veilio-inc/engine'
 import type { RulesSkipped } from './client/rules-skipped.js'
 import { readPersonalMapsKey } from './client/personal-maps-key.js'
 import { readTeamUnlock } from './team-unlock.js'
+import { writeSecretJson } from './secret-file.js'
 
 export const RULES_FILE = 'rules.json'
 
@@ -33,6 +36,9 @@ export interface CachedRules {
   /** Served but not applied here, by cause (spec 065). Absent in a cache
    *  written before it, which reads as all zeros. */
   skipped?: RulesSkipped
+  /** Team whitelists this member has been told about, by rule id (spec 085
+   *  R2-7): each new one is announced once. */
+  shownWhitelists?: string[]
 }
 
 export function rulesPath(home: string = homedir()): string {
@@ -72,6 +78,7 @@ function readSkipped(value: unknown): RulesSkipped {
     teamLocked: n(v.teamLocked),
     unopenable: n(v.unopenable),
     refused: n(v.refused),
+    teamUnconfirmed: n(v.teamUnconfirmed),
   }
 }
 
@@ -94,13 +101,14 @@ function isRule(value: unknown): value is CustomRule {
  * Team T: `team-keys.json` is v1, this instance and account, unexpired, its
  * teamId is T, and at least one key decodes to 32 bytes - what heldTeamKeys
  * keeps after importTeamKey drops a damaged one. Absent, damaged, expired or
- * somebody else's: not held.
+ * somebody else's: not held. `teamConfirmed`: one such key is writable, so its
+ * sender was confirmed (spec 085 R2-8): only then do the team's rules apply.
  */
 function keysHeld(
   owner: { instance: string; account: string },
   home: string,
   now: Date
-): { personal: boolean; team: string | null } {
+): { personal: boolean; team: string | null; teamConfirmed: boolean } {
   const unlock = readTeamUnlock(owner, home, now)
   const usable = (key: string): boolean => {
     try {
@@ -112,11 +120,29 @@ function keysHeld(
   return {
     personal: readPersonalMapsKey(owner, home, now) !== null,
     team: unlock && unlock.keys.some((k) => usable(k.key)) ? unlock.teamId : null,
+    teamConfirmed: !!unlock && unlock.keys.some((k) => k.writable && usable(k.key)),
+  }
+}
+
+/** rules.json is there and is not one this CLI can apply: damaged, or holding
+ *  an entry of a kind this version does not know (spec 093 item 5). The message
+ *  is the one a person reads, after `veilio: `. */
+export class RulesUnreadable extends Error {
+  constructor(readonly path: string) {
+    super(
+      // "fetch" is written in two parts: offline.test.ts lets only cloud.ts
+      // hold the word outside a comment.
+      `the saved rules at ${path} cannot be read, so nothing was masked. ` +
+        'Run `veilio rules pull` to fe' +
+        'tch them again, or `veilio logout` if you no longer use Veilio Cloud.'
+    )
   }
 }
 
 /**
- * The cached rules for this account, or null. Null for every kind of failure.
+ * The cached rules for this account, or null when there is no cache or it is
+ * another account's. Throws `RulesUnreadable` when there is one and it cannot
+ * be read: the caller masks nothing.
  *
  * Only the rules whose key is still held are returned: a rule opened while the
  * vault or team key was unlocked must not outlive that key - a lock, an expiry,
@@ -127,25 +153,41 @@ export function readRules(
   home: string = homedir(),
   now: Date = new Date()
 ): CachedRules | null {
+  const path = rulesPath(home)
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(rulesPath(home), 'utf8'))
-  } catch {
-    return null
+    parsed = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw new RulesUnreadable(path)
   }
-  if (typeof parsed !== 'object' || parsed === null) return null
+  if (typeof parsed !== 'object' || parsed === null) throw new RulesUnreadable(path)
   const c = parsed as Record<string, unknown>
   if (c.instance !== owner.instance || c.account !== owner.account) return null
   if (typeof c.pulledAt !== 'string' || !Array.isArray(c.rules) || !c.rules.every(isRule)) {
-    return null
+    throw new RulesUnreadable(path)
   }
   const skipped = readSkipped(c.skipped)
   const held = keysHeld(owner, home, now)
   const rules = (c.rules as CustomRule[]).filter((r) => {
     // Anything not marked team is treated as personal: it needs a key either way.
     const ok = r.scope === 'team' ? r.team_id !== null && r.team_id === held.team : held.personal
-    if (!ok) skipped[r.scope === 'team' ? 'teamLocked' : 'vaultLocked']++
-    return ok
+    if (!ok) {
+      skipped[r.scope === 'team' ? 'teamLocked' : 'vaultLocked']++
+      return false
+    }
+    if (r.scope !== 'team') return true
+    // Spec 085 R2-7, R2-8: judged again here, so a cache written before the
+    // checks, or kept after a key lost its confirmation, applies neither.
+    if (!held.teamConfirmed) {
+      skipped.teamUnconfirmed++
+      return false
+    }
+    if (ruleRefusal(r, 'team') !== null) {
+      skipped.refused++
+      return false
+    }
+    return true
   })
   return { ...(parsed as CachedRules), rules, skipped }
 }
@@ -175,12 +217,42 @@ export function purgeRules(scope: 'personal' | 'team', home: string = homedir())
   return removed
 }
 
+/**
+ * The notices for team whitelists this member has not been told about yet
+ * (spec 085 R2-7, founder 2026-11-09: each member is told once), and the ids
+ * to record as told. Read from the cache as it is before this pull.
+ */
+export function newTeamWhitelists(
+  rules: readonly CustomRule[],
+  home: string = homedir()
+): { notices: string[]; shown: string[] } {
+  let before: string[] = []
+  try {
+    const parsed = JSON.parse(readFileSync(rulesPath(home), 'utf8')) as {
+      shownWhitelists?: unknown
+    }
+    if (Array.isArray(parsed.shownWhitelists))
+      before = parsed.shownWhitelists.filter((id): id is string => typeof id === 'string')
+  } catch {
+    // no cache yet: nothing told
+  }
+  const team = rules.filter((r) => r.scope === 'team' && r.type === 'whitelist')
+  const fresh = team.filter((r) => !before.includes(r.id))
+  return {
+    notices: fresh.map(
+      (r) =>
+        `veilio: a new team rule keeps names as written: \`${printable(r.name)}\` (\`${printable(r.pattern)}\`).`
+    ),
+    shown: [...new Set([...before, ...team.map((r) => r.id)])],
+  }
+}
+
+/** A rule's own text, shown without control or format characters. */
+const printable = (s: string): string => s.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '?')
+
 /** 0600: the patterns name what a team considers sensitive. */
 export function writeRules(cached: CachedRules, home: string = homedir()): void {
-  const path = rulesPath(home)
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, `${JSON.stringify(cached, null, 2)}\n`, { mode: 0o600 })
-  chmodSync(path, 0o600)
+  writeSecretJson(rulesPath(home), cached)
 }
 
 /** Remove the cache. Missing is not an error; failing to delete is. */

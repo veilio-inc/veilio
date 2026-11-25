@@ -1,7 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import {
   FrameReader,
   handleFrame,
@@ -63,7 +73,7 @@ let ctx: ToolContext
 
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'veilio-mcp-'))
-  ctx = { cwd, mapPath: null }
+  ctx = { cwd, mapPath: null, restoreText: true }
 })
 
 afterEach(() => {
@@ -78,6 +88,12 @@ const KEY = 'sk_live_51H8xQ2ABCDEFGHIJKLMNOP'
 
 function write(name: string, content: string): void {
   writeFileSync(join(cwd, name), content)
+}
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
 }
 
 function call(name: string, args: Record<string, unknown> = {}) {
@@ -262,6 +278,24 @@ describe('anonymize_file — real names never reach the caller', () => {
     expect(res.text).not.toContain(KEY)
   })
 
+  it('a value longer than a map may hold: refused naming the entry, no text returned, no map saved', () => {
+    const word = 'a'.repeat(200_001)
+    write('logo.ts', `const logo = "${word}"\n`)
+    const res = call('anonymize_file', { path: 'logo.ts' })
+    expect(res.isError).toBe(true)
+    expect(res.text).toContain(
+      'refusing to write the map: the value of __STR__1 is not a name (1 to 200000 characters, no control character or line break), so nothing was written.'
+    )
+    expect(res.text).not.toContain('aaaaaaaa')
+    expect(res.text).not.toContain('__STR__1";')
+    expect(existsSync(resolveMapPath(null, cwd))).toBe(false)
+    // At the limit it is masked and saved.
+    write('logo.ts', `const logo = "${'a'.repeat(200_000)}"\n`)
+    const kept = call('anonymize_file', { path: 'logo.ts' })
+    expect(kept.isError ?? false, kept.text.slice(0, 200)).toBe(false)
+    expect(kept.text).toContain('const logo = "__STR__1"')
+  })
+
   it('errors on a missing file', () => {
     const res = call('anonymize_file', { path: 'nope.ts' })
     expect(res.isError).toBe(true)
@@ -343,7 +377,9 @@ describe('path containment', () => {
       // Otherwise "cannot read" against "outside the project root" tells the
       // agent which files exist outside the root.
       symlinkSync(outside, join(cwd, 'link-outside'), 'junction')
-      const missing = call('anonymize_file', { path: 'link-outside/.ssh/id_rsa' })
+      // Spec 078: a raw-only name (`.ssh/id_rsa`) is now refused by name first,
+      // which tells nothing about the disk either; a plain name is probed here.
+      const missing = call('anonymize_file', { path: 'link-outside/src/missing.ts' })
       expect(missing.isError).toBe(true)
       expect(missing.text).toContain('outside the project root')
     })
@@ -370,11 +406,86 @@ describe('path containment', () => {
       expect(call('anonymize_file', { path: 'alias.ts' }).isError).toBeUndefined()
     })
 
+    // Spec 085 L6 (security audit run-1): a committed .veilio/map.json link
+    // made restore_text read another project's map into the model's context.
+    describe('the store itself (L6)', () => {
+      const plantOutside = () => {
+        mkdirSync(join(outside, '.veilio'))
+        writeFileSync(
+          join(outside, '.veilio', 'map.json'),
+          JSON.stringify({ version: 1, map: { __CLS__1: 'PaymentGateway' } })
+        )
+        writeFileSync(
+          join(outside, '.veilio', 'aliases.json'),
+          JSON.stringify({ version: 1, aliases: { __CLS__1: 'PaymentGateway' } })
+        )
+      }
+      for (const file of ['map.json', 'aliases.json']) {
+        it(`restore_text and symbol_map_summary refuse a linked ${file}`, () => {
+          plantOutside()
+          mkdirSync(join(cwd, '.git'))
+          mkdirSync(join(cwd, '.veilio'))
+          symlinkSync(join(outside, '.veilio', file), join(cwd, '.veilio', file))
+          const restored = call('restore_text', { text: '__CLS__1' })
+          expect(restored.isError).toBe(true)
+          expect(restored.text).toContain('is a link')
+          expect(restored.text).not.toContain('PaymentGateway')
+          if (file === 'map.json') {
+            const summary = call('symbol_map_summary')
+            expect(summary.isError).toBe(true)
+            expect(summary.text).toContain('is a link')
+          }
+        })
+      }
+
+      it('restore_text and symbol_map_summary refuse a map git tracks', () => {
+        execFileSync('git', ['init', '-q'], { cwd, stdio: 'ignore', env: GIT_ENV })
+        writeMap({ __CLS__1: 'PaymentGateway' })
+        execFileSync('git', ['add', '-f', '.veilio/map.json'], {
+          cwd,
+          stdio: 'ignore',
+          env: GIT_ENV,
+        })
+        for (const tool of ['restore_text', 'symbol_map_summary']) {
+          const res = call(tool, tool === 'restore_text' ? { text: '__CLS__1' } : {})
+          expect(res.isError).toBe(true)
+          expect(res.text).toContain('`.veilio/map.json` is tracked by git')
+          expect(res.text).not.toContain('PaymentGateway')
+        }
+      })
+
+      // Spec 085 R2-2: a split index the reader cannot follow is not "not tracked".
+      it('restore_text and symbol_map_summary refuse a map in a checkout with a split index', () => {
+        execFileSync('git', ['init', '-q'], { cwd, stdio: 'ignore', env: GIT_ENV })
+        writeMap({ __CLS__1: 'PaymentGateway' })
+        execFileSync('git', ['add', '-f', '.veilio/map.json'], {
+          cwd,
+          stdio: 'ignore',
+          env: GIT_ENV,
+        })
+        execFileSync('git', ['update-index', '--split-index'], {
+          cwd,
+          stdio: 'ignore',
+          env: GIT_ENV,
+        })
+        for (const tool of ['restore_text', 'symbol_map_summary']) {
+          const res = call(tool, tool === 'restore_text' ? { text: '__CLS__1' } : {})
+          expect(res.isError).toBe(true)
+          expect(res.text).toContain('veilio cannot read (`split index`)')
+          expect(res.text).not.toContain('PaymentGateway')
+        }
+      })
+    })
+
     it('allows a root that is itself reached through a link', () => {
       write('a.ts', TS)
       const linkedRoot = join(outside, 'root-link')
       symlinkSync(cwd, linkedRoot, 'junction')
-      const res = callTool('anonymize_file', { path: 'a.ts' }, { cwd: linkedRoot, mapPath: null })
+      const res = callTool(
+        'anonymize_file',
+        { path: 'a.ts' },
+        { cwd: linkedRoot, mapPath: null, restoreText: true }
+      )
       expect(res.isError).toBeUndefined()
     })
   })
@@ -399,6 +510,33 @@ describe('restore_text', () => {
     const restored = call('restore_text', { text: body })
     expect(restored.text).toContain('PaymentGateway')
     expect(restored.text).toContain('chargeCard')
+  })
+
+  // Two `//` comments and no doc comment: restore removes a JSDoc block as AI
+  // noise, the file's own included.
+  const COMMENTED =
+    'export class QuasarLedgerReconciler {\n' +
+    '  // calls settleInvoice for AcmePay\n' +
+    '  settleInvoice() { return 1 } // QuasarLedgerReconciler inline\n' +
+    '}\n'
+
+  it('anonymize_file: a name the map holds is masked in a comment and restores exactly', () => {
+    write('ledger.ts', COMMENTED)
+    const masked = call('anonymize_file', { path: 'ledger.ts' })
+    const body = masked.text.split('--- masked code ---\n')[1]
+    expect(body).not.toContain('QuasarLedgerReconciler')
+    expect(body).not.toContain('settleInvoice')
+    expect(body).toContain('for AcmePay')
+    expect(call('restore_text', { text: body }).text).toContain(COMMENTED)
+  })
+
+  it('anonymize_text: a name the map holds is masked in a comment and restores exactly', () => {
+    const masked = call('anonymize_text', { text: COMMENTED })
+    const body = masked.text.split('--- masked code ---\n')[1]
+    expect(body).not.toContain('QuasarLedgerReconciler')
+    expect(body).not.toContain('settleInvoice')
+    expect(body).toContain('for AcmePay')
+    expect(call('restore_text', { text: body }).text).toContain(COMMENTED)
   })
 
   it('errors when there is no map yet', () => {
@@ -637,12 +775,16 @@ describe('symbol_map_summary', () => {
     expect(res).toContain('2 placeholders at')
   })
 
-  it('leaves a key that is not a placeholder ungrouped rather than guessing', () => {
+  it('a map file with a key that is not a placeholder is refused, naming the key', () => {
+    // 2026-11-16: it used to be listed ungrouped. A map file holding such a
+    // key is no longer used by any tool, so the summary says so too.
     writeMap({ notAPlaceholder: 'A', __FN__1: 'b' })
-    const res = call('symbol_map_summary').text
+    const res = call('symbol_map_summary')
 
-    expect(res).toContain('notAPlaceholder')
-    expect(res).toContain('__FN__* × 1')
+    expect(res.isError).toBe(true)
+    expect(res.text).toContain(
+      'holds a key that is not a placeholder ("notAPlaceholder"), so the file is not used. Remove that entry from the file.'
+    )
   })
 })
 
@@ -704,7 +846,7 @@ describe('what the masking did not cover reaches the agent (004-b3, 002-b4)', ()
   it('tells the caller comment prose is unmasked', () => {
     write('a.ts', '// Ping Kowalska about Contoso, see INC-4471\n' + TS)
     const { text } = call('anonymize_file', { path: 'a.ts' })
-    expect(text).toMatch(/Comment prose is NOT masked/)
+    expect(text).toMatch(/Comment text is left as written, except names the map holds/)
     expect(text).toMatch(/1 comment/)
   })
 
@@ -719,12 +861,19 @@ describe('what the masking did not cover reaches the agent (004-b3, 002-b4)', ()
   it('says nothing about comments when the file has none', () => {
     write('a.ts', TS)
     const { text } = call('anonymize_file', { path: 'a.ts' })
-    expect(text).not.toMatch(/Comment prose/)
+    expect(text).not.toMatch(/Comment text/)
+  })
+
+  it('says nothing about comments when the only comment was a masked name', () => {
+    write('a.ts', 'export class QuasarLedgerReconciler {}\n// QuasarLedgerReconciler\n')
+    const { text } = call('anonymize_file', { path: 'a.ts' })
+    expect(text).toContain('// __CLS__1')
+    expect(text).not.toMatch(/Comment text/)
   })
 
   it('carries the same note through anonymize_text', () => {
     const { text } = call('anonymize_text', { text: '// Ping Kowalska\n' + TS })
-    expect(text).toMatch(/Comment prose is NOT masked/)
+    expect(text).toMatch(/Comment text is left as written, except names the map holds/)
   })
 
   it('warns when no language marker matched', () => {
@@ -747,5 +896,56 @@ describe('what the masking did not cover reaches the agent (004-b3, 002-b4)', ()
     const body = text.split('--- masked code ---\n')[1]
     expect(body).toContain('// Ping Kowalska')
     expect(body).not.toContain('PaymentGateway')
+  })
+})
+
+// Spec 085 part 3, R2-12 (security audit run-2): the model's `language` beat
+// the file's extension, so `ruby` on a `.c` file read `#define` lines as
+// comments and returned them as written.
+describe('anonymize_file: the extension decides the language (R2-12)', () => {
+  const C =
+    '#define paymentGatewayKeyName 1\nvoid f(int n){ for (int i = n; i > 0; i--) chargeCard(paymentGateway); }\n'
+  for (const language of ['auto', 'ruby', 'sql'])
+    it(`language ${language} on a .c file masks it as C`, () => {
+      write('payment.c', C)
+      const res = call('anonymize_file', { path: 'payment.c', language })
+      expect(res.isError).toBeUndefined()
+      const masked = res.text.split('--- masked code ---\n')[1] ?? res.text
+      for (const name of ['paymentGatewayKeyName', 'chargeCard', 'paymentGateway'])
+        expect(masked, name).not.toContain(name)
+      if (language !== 'auto')
+        expect(res.text).toContain(
+          `WARNING: language \`${language}\` does not match \`payment.c\`; it was masked as \`c\`, the language of its extension.`
+        )
+      else expect(res.text).not.toContain('does not match')
+    })
+
+  it('a language for a file whose extension is unknown is used', () => {
+    write('notes.unknownext', 'void f(){ chargeCard(paymentGateway); }\n')
+    const res = call('anonymize_file', { path: 'notes.unknownext', language: 'c' })
+    expect(res.text).toContain('Language: C')
+    expect(res.text).not.toContain('does not match')
+  })
+})
+
+// Founder 2026-11-09 (spec 085 R2-3): the MCP server never adopts a map.
+describe('the MCP server never records a map it did not write (R2-3 adoption)', () => {
+  it('anonymize_file over an unrecorded map in a checkout records nothing', () => {
+    execFileSync('git', ['init', '-q'], { cwd, stdio: 'ignore', env: GIT_ENV })
+    // A map that predates the record: on disk, not written by this machine.
+    mkdirSync(join(cwd, '.veilio'), { recursive: true })
+    writeFileSync(join(cwd, '.veilio', '.gitignore'), '*\n')
+    writeFileSync(
+      join(cwd, '.veilio', 'map.json'),
+      JSON.stringify({ version: 1, map: { __CLS__1: 'PaymentGateway' } })
+    )
+    write('a.ts', 'export class PaymentGateway {}\n')
+    call('anonymize_file', { path: 'a.ts' })
+    call('symbol_map_summary')
+    const record = join(homedir(), '.veilio', 'written.json')
+    const entries = existsSync(record)
+      ? (JSON.parse(readFileSync(record, 'utf8')) as Record<string, string>)
+      : {}
+    expect(entries[realpathSync(cwd)]).toBeUndefined()
   })
 })

@@ -1,5 +1,105 @@
 # @veilio-inc/cli
 
+## 0.13.4
+
+### Patch Changes
+
+- [#264](https://github.com/veilio-inc/veilio/pull/264) [`884e6c3`](https://github.com/veilio-inc/veilio/commit/884e6c3aadd56c0f86f42717fe248ec445dd2a60) Thanks [@DlgSHi](https://github.com/DlgSHi)! - A push now checks the map before anything is sent and names the entry that is over a limit, so a pushed map can always be pulled. `veilio vault unlock` reads your personal maps in one request and, when Cloud limits requests, stops with one message. A map file holding a key that is not a placeholder is refused.
+
+## 0.13.3
+
+### Patch Changes
+
+- [#259](https://github.com/veilio-inc/veilio/pull/259) [`cd7ea7a`](https://github.com/veilio-inc/veilio/commit/cd7ea7a0c5d4a0e9c2ccca9eab20cfeb090c2824) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Redacts more provider keys, passwords under non-English names, multi-line values and login-command passwords. Update, then rotate any such secret masked with an earlier version.
+
+## 0.13.2
+
+### Patch Changes
+
+- [#255](https://github.com/veilio-inc/veilio/pull/255) [`1157c67`](https://github.com/veilio-inc/veilio/commit/1157c674482176624b7f773670117cd1be9a6efb) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Shell scripts, Dockerfiles, YAML, `.env`, INI and text files are masked without reading `//` or `/*` as comments. The values of a Kubernetes Secret are redacted, in a YAML file and on stdin. These take effect with engine 1.19.2.
+
+## 0.13.1
+
+### Patch Changes
+
+- [#248](https://github.com/veilio-inc/veilio/pull/248) [`2d34816`](https://github.com/veilio-inc/veilio/commit/2d34816b9d0af342e2ac5abf0d31844510fd9043) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio scrub` and the MCP server's anonymize tools now stop and say so when the saved custom rules cannot be read, where before they masked without them. The MCP server ignores `VEILIO_MCP_RESTORE` and `VEILIO_MCP_DESTRUCTIVE` when the project's own `.mcp.json` sets them, and map ids and names from Cloud are shown without control characters. Two runs saving one project's map at once can no longer leave a placeholder standing for two names, and the GitHub Action's message for other events names the `paths` input.
+
+## 0.13.0
+
+### Minor Changes
+
+- [#238](https://github.com/veilio-inc/veilio/pull/238) [`760b541`](https://github.com/veilio-inc/veilio/commit/760b5412abb29135e186395db3538ec875efc3e4) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio scrub` masks a name the map holds wherever it stands in a comment, so a comment no longer shows what the placeholder beside it means. Other comment text is left as written, and the note on stderr counts only that. `veilio restore` puts the names back as before.
+
+### Patch Changes
+
+- [#238](https://github.com/veilio-inc/veilio/pull/238) [`241f0a7`](https://github.com/veilio-inc/veilio/commit/241f0a7dd6fb0af17b2bc00458f35865d9ba5dc9) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio rules pull` says when team rules are waiting for a key confirmation: how many, for which team, whose key to confirm and the command to run.
+
+- [#238](https://github.com/veilio-inc/veilio/pull/238) [`8db279a`](https://github.com/veilio-inc/veilio/commit/8db279a74c78218d6946d0f9f5c5acf65edaa7f1) Thanks [@DlgSHi](https://github.com/DlgSHi)! - The GitHub Action runs the CLI version it was released with instead of `latest`; set the `version` input to `latest` to track the newest. The vault passphrase step refuses a key-derivation cost from Cloud below 600,000 or above 4,000,000 iterations, instead of running whatever number the server reports.
+
+## 0.12.1
+
+### Patch Changes
+
+- [#236](https://github.com/veilio-inc/veilio/pull/236) [`2c8aa28`](https://github.com/veilio-inc/veilio/commit/2c8aa2862928b25d90530bae41f67ef4a3bec1a7) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio scrub` (with or without `--team`) refuses when Cloud rate-limits the read of the team's maps (429) and the machine knows the account's team, saying to run the command again in a minute, instead of numbering new names on this machine. `veilio --help` shows a scan example that runs (`veilio scan src/*.ts`; the CLI expands no globs, so a quoted one named a file that does not exist), and `veilio team trust --help` says it needs a sign-in.
+
+## 0.12.0
+
+### Minor Changes
+
+- [#228](https://github.com/veilio-inc/veilio/pull/228) [`a88f5db`](https://github.com/veilio-inc/veilio/commit/a88f5dba1590a8750d76c73dcda1750f465115d0) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Security audit run-2 (spec 085 part 3): a map is refused in a checkout whose git index the CLI cannot read, and every store file git tracks is refused on write; team content Cloud serves in plain is never used, and a team map opens only as placeholders to names of their kind; team rules apply only under a confirmed team key, a team whitelist names exact identifiers, and a new one is announced once; the GitHub Action scans the pull request under pull_request_target, fails on an event it does not support, and passes globbed words as paths; on Windows a `.veilio` is adopted only inside the project; scrub reads the project's shape as the guard does, and exempts nothing when the project is too large to read; maps the CLI writes are recorded in `~/.veilio/written.json`.
+
+## 0.11.1
+
+### Patch Changes
+
+- [#221](https://github.com/veilio-inc/veilio/pull/221) [`c1cf7ed`](https://github.com/veilio-inc/veilio/commit/c1cf7ed2a9e8bf101e6fe3851fde23dfae910849) Thanks [@DlgSHi](https://github.com/DlgSHi)! - A team map write that Cloud refuses because it was sealed under a team-key version this account does not hold now says so, in the CLI and in the MCP tools, instead of reporting a key change owed. `veilio team unlock`, when it sets up a team's first key, sends the fingerprint of the key it wrapped to; if that key changed meanwhile, it says so and stores nothing.
+
+## 0.11.0
+
+### Minor Changes
+
+- [#218](https://github.com/veilio-inc/veilio/pull/218) [`dea80c4`](https://github.com/veilio-inc/veilio/commit/dea80c4054b67bdab8c5cf6ea966845bfa91a54e) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Team maps are written only under a team key whose granter this device confirmed. A newer version that was refused or did not open blocks writing under an older one, kept in `~/.veilio/key-pins.json` so it survives logout and a later answer that leaves it out; `veilio team unlock --forget-refused` lifts it when the team really removed that version. `veilio team unlock` judges each key: one you made, or one from a teammate you confirmed, is used to save maps; one from a teammate not yet confirmed is kept read-only and its fingerprint is printed; one granted by someone no longer an active member reads and never writes; a confirmed teammate's changed key, or a key labelled as yours that is not, is not stored, and `veilio team trust` with its new fingerprint fetches and stores it. New: `veilio team trust <team> <fingerprint>` records the confirmation (in `~/.veilio/key-pins.json`, never sent to Veilio), and `veilio keys fingerprint` shows your own. `maps push --team`, `maps update` and the MCP server's `maps_create` and `maps_update` refuse while the newest team key is not confirmed, and a custom rule's name is never hashed for the server under an unconfirmed key. After upgrading, run `veilio team unlock` once; a teammate's grant needs one `veilio team trust` per device.
+
+### Patch Changes
+
+- [#212](https://github.com/veilio-inc/veilio/pull/212) [`b7740d0`](https://github.com/veilio-inc/veilio/commit/b7740d015210ec03f18a5a4368679d287eef4f08) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio scan` and `veilio scrub` show a credential's preview as its last four characters and its length (`…vJKx (39 chars)`; `•••• (9 chars)` for 12 characters or fewer), never its first characters.
+
+## 0.10.0
+
+### Minor Changes
+
+- [#209](https://github.com/veilio-inc/veilio/pull/209) [`ac85dda`](https://github.com/veilio-inc/veilio/commit/ac85dda45ae36a011e8c13aefa25478a2f7d6863) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio scan --name <path>` scans stdin as the file `<path>` would be scanned, and `veilio scan --blobs <listing>` scans every file a `git diff --raw --no-abbrev` listing names, its content read by object id from `git cat-file --batch` on stdin. The pre-commit hook and the GitHub Action's diff mode now scan each changed file (added, changed, renamed or retyped) under its own name in one run, so a `.env` beside a code change, or one a `.gitattributes` `-diff` hides, is no longer committed; the hook says "could not check" when the check itself fails. A pinned Action `version:` older than this release fails the diff-mode step. The store refuses a map git tracks, one read or written through a link, one another user on the machine owns (unless listed in `VEILIO_TRUST_STORE_OWNER`; under sudo, the invoking user's store is readable, not writable), and a `.veilio/.gitignore` whose only pattern is not `*`; store files are replaced through an exclusive new file, never written in place. A wrong `confirmName` is refused without naming the map.
+
+## 0.9.2
+
+### Patch Changes
+
+- [#201](https://github.com/veilio-inc/veilio/pull/201) [`f0086e1`](https://github.com/veilio-inc/veilio/commit/f0086e143e4d6a21ad31cb796bbd4d9947119f2e) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `restore` strips a JSDoc block only where its `/**` opens in code, not inside a string, a template literal, a regex literal or another comment. `"src/**/*.ts"` no longer loses the rest of its line, `"a/**/b"` no longer takes every line up to the next `*/` with it, and a `/** */` inside a `//` comment stays in that comment (inside a `// TODO` it is stripped once, with the TODO). An empty `/**/` is a plain block comment. JSDoc inside a fenced markdown code block is still stripped.
+
+  What counts as code is a lexical reading, not a parse, so a few cases are guesses. Where a guess is wrong, the result is no worse than the old pattern, which stripped from any `/**` to the next `*/`: apart from one shape, `*/**`, where the new reading strips the real JSDoc that follows, it strips nothing the old pattern kept.
+
+  - a `/` is read as a regex literal or a division from the character before it. After `)`, `}` or `<` the guess can be wrong: `if (x) /[/**]/` and `a < /"/.test(s)` read the `/` as a division, so the regex's `/**` or quote counts as code. A misread can hide a JSDoc that should go, or shift where a string or comment starts and strip a `/**` that is not one;
+  - a markdown fence line (three or more backticks or tildes at the start of a line, indented or not) is read as a fence. It ends a backtick left open before it. So a `~~~` line inside a template literal ends that literal for this reading, and that flips which backticks open and close until the next fence line: later code may be read as a template and a later template as code. A JavaScript line starting with `~~~` is read as a fence;
+  - a backtick that never closes is read as prose, but two stray backticks in prose still pair up as a template literal, and a JSDoc between them is kept.
+
+- [#198](https://github.com/veilio-inc/veilio/pull/198) [`3693f2c`](https://github.com/veilio-inc/veilio/commit/3693f2cbffb8c6d5e97a2f6b9d4ed25995f79dae) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `restore` keeps the writer's text as written and removes only the noise it strips. Python's two blank lines between top-level definitions (PEP 8) are no longer squashed to one, and blank lines and whitespace-only lines are no longer rewritten file-wide.
+
+  Each stripped item is removed where it sits:
+
+  - a line that held only stripped items goes, and where removed lines sat among blank lines, the longest stretch of blank lines is kept, counted once;
+  - an item at the start of a line takes the space after it and keeps the line's indent (for code after a multi-line JSDoc, the indent the JSDoc began at), and one at the end takes the spaces before it;
+  - an item inside a line leaves the spacing around it.
+
+  Stripped items report the AI response's own line numbers. A JSDoc and a `//` comment on the same line are both stripped. CRLF text is handled the same way as LF. Restore stays linear on long runs of spaces and on many stripped items.
+
+- [#199](https://github.com/veilio-inc/veilio/pull/199) [`65fa5f4`](https://github.com/veilio-inc/veilio/commit/65fa5f41bdd24d9285cf472da4f90a0333359ef9) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio scrub --team` reserves placeholder numbers once per call, for all its files together, instead of once per file (more than once only when the files need more new names than one reservation may ask: 5000 per kind, 32 kinds). A team's first scrub of a large project no longer meets Cloud's rate limit. A name several files share still gets one placeholder. A single file that needs more than one reservation allows is refused with that reason.
+
+## 0.9.1
+
+### Patch Changes
+
+- [#196](https://github.com/veilio-inc/veilio/pull/196) [`eba612c`](https://github.com/veilio-inc/veilio/commit/eba612c72ed438fd92de8325d30a0e5901772a17) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Inside Claude Code without veilio-guard, every command prints one line to stderr saying that the CLI masks only what passes through it and how to install the guard. Standard output and exit codes are unchanged; `--quiet` and `CI` silence it.
+
 ## 0.9.0
 
 ### Minor Changes

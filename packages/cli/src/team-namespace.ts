@@ -22,10 +22,15 @@ import {
   type CryptoKeyLike,
   type TeamMapEntry,
   type TeamMapEnvelope,
-  LOCAL_PREFIX,
   type TeamNamespaceAnalysis,
 } from '@veilio-inc/engine'
-import { readCredential, removeTeamRecord, writeTeamRecord, type Credential } from './credential.js'
+import {
+  readCredential,
+  readTeamRecord,
+  removeTeamRecord,
+  writeTeamRecord,
+  type Credential,
+} from './credential.js'
 import { printable } from './reservations.js'
 import {
   CloudError,
@@ -39,30 +44,22 @@ import {
 } from './cloud.js'
 import { readTeamUnlock } from './team-unlock.js'
 import { projectOverride, resolveOverride, type Env } from './client/project-scope.js'
-import type { Refusal } from './client/wording.js'
+import { refusalFromCloudError, type Refusal } from './client/wording.js'
 
 export type TeamNamespaceResult =
   /**
    * The team's maps, read and analyzed (namespace, aliases, conflicts, highest).
-   * `conflictDetection: false`: an older instance merged them server-side, with
-   * no way to tell a disputed placeholder from a first-written one - fine for
-   * anonymizing, never used to restore (spec 028, review).
+   * Only maps the team key opened: a namespace Cloud merged server-side, or a
+   * map it serves unencrypted, is never used (spec 085 R2-4, R2-5).
    */
   | {
       status: 'team'
       analysis: TeamNamespaceAnalysis
       /** Spec 063: placeholders whose number another member reserved (also in analysis.conflicts). */
       misattributed?: string[]
-      conflictDetection: boolean
-      /**
-       * The team whose namespace this is, for reserving placeholder numbers
-       * against it (spec 011 FR-003).
-       *
-       * `null` only on an older self-hosted instance that merged the namespace
-       * server-side: it predates the reservation endpoint as well, so there is
-       * nothing to reserve against and the caller falls back to a local floor.
-       */
-      teamId: string | null
+      /** The team whose namespace this is, for reserving placeholder numbers
+       *  against it (spec 011 FR-003). */
+      teamId: string
       /**
        * Team maps that did not open with the held keys, by id and name, so a
        * refusal or a note can say WHICH (spec 052 FR-018). An unnamed "a map
@@ -94,8 +91,11 @@ export type TeamNamespaceResult =
    *  `teamId`: which team, so new names can still be numbered from this
    *  checkout's reserved.json (spec 066). */
   | { status: 'locked'; teamId?: string }
-  /** In a team, and the maps could not be read. `reason` says why. */
-  | { status: 'unavailable'; reason: string }
+  /** In a team, and the maps could not be read. `reason` says why.
+   *  `refusal`: Cloud rate-limited the read (429). Numbering from the local
+   *  namespace then is refused, in the words every rate-limited command
+   *  uses (e85, founder 2026-11-10); the other reasons still fall back. */
+  | { status: 'unavailable'; reason: string; refusal?: Refusal; retryAfter?: number }
   /**
    * VEILIO_PROJECT names no project the team works in, or a name two share
    * (spec 052 FR-012a). Not 'unavailable': numbering from the local map with a
@@ -193,7 +193,7 @@ export async function resolveTeamNamespace(
     } catch (err) {
       if (giveUp.signal.aborted) return gaveUp()
       if (noTeamToSpeakOf(err)) return { status: 'local' }
-      if (!transient(err)) return { status: 'unavailable', reason: describe(err) }
+      if (!transient(err)) return unavailable(err, credential, home)
     }
     await new Promise((resolve) => setTimeout(resolve, opts.retryDelayMs ?? RETRY_DELAY_MS))
     if (giveUp.signal.aborted) return gaveUp()
@@ -202,10 +202,31 @@ export async function resolveTeamNamespace(
     } catch (again) {
       if (giveUp.signal.aborted) return gaveUp()
       if (noTeamToSpeakOf(again)) return { status: 'local' }
-      return { status: 'unavailable', reason: describe(again) }
+      return unavailable(again, credential, home)
     }
   } finally {
     if (timer) clearTimeout(timer)
+  }
+}
+
+/** A read that failed; a rate limit carries its refusal (see 'unavailable')
+ *  when this machine knows a team - the unlock's, or the one last listed. A
+ *  member with no team masks locally on a 429, as before (e85 review). */
+function unavailable(
+  err: unknown,
+  credential: Credential,
+  home: string | undefined
+): TeamNamespaceResult & { status: 'unavailable' } {
+  const limited =
+    err instanceof CloudError &&
+    err.status === 429 &&
+    (readTeamUnlock(credential, home) !== null || readTeamRecord(credential, home) !== null)
+  return {
+    status: 'unavailable',
+    reason: describe(err),
+    ...(limited ? { refusal: refusalFromCloudError(err) } : {}),
+    // The seconds the refusal names, for a caller that holds its next read.
+    ...(limited && err.retryAfter !== undefined ? { retryAfter: err.retryAfter } : {}),
   }
 }
 
@@ -235,27 +256,6 @@ async function attempt(
   }
   opts.onProject?.(credential.project ?? null)
   const list = given ?? (await listMaps(credential, signal))
-
-  // An older self-hosted Cloud may still merge server-side; that answer needs no
-  // key. It carries no aliases or conflicts - it predates both.
-  if (list.teamNamespace) {
-    // Dropped as analyzeTeamNamespace drops them (spec 066, code review).
-    const all = Object.entries(list.teamNamespace)
-    const namespace = Object.fromEntries(all.filter(([p]) => !p.startsWith(LOCAL_PREFIX)))
-    return {
-      status: 'team',
-      analysis: {
-        namespace,
-        aliases: {},
-        conflicts: {},
-        highest: {},
-        localDropped: all.length - Object.keys(namespace).length,
-      },
-      conflictDetection: false,
-      teamId: null,
-      unreadable: [],
-    }
-  }
 
   const teamId = list.team?.id
   // The team last seen, for a run that cannot reach Cloud (spec 066 FR-001).
@@ -333,7 +333,6 @@ async function attempt(
     ...(read.reservations ? { reservations: read.reservations } : {}),
     ...(vouched?.unvouched ? { unvouched: vouched.unvouched } : {}),
     ...(vouched?.beyond.length ? { unissued: vouched.beyond } : {}),
-    conflictDetection: true,
     teamId,
     unreadable,
     ...(excludedEntry ? { excluded: { map: excludedEntry.map } } : {}),
@@ -435,7 +434,10 @@ function teamScopedMaps(list: CloudMapList): CloudMapSummary[] {
 export async function heldTeamKeys(
   credential: Credential,
   home: string | undefined,
-  teamId: string
+  teamId: string,
+  /** Only keys whose sender this member confirmed (spec 080 item 7a): what a
+   *  team rule must open under (spec 085 R2-8). Maps read with every key. */
+  opts: { writableOnly?: boolean } = {}
 ): Promise<{ version: number; key: CryptoKeyLike }[]> {
   const unlock = readTeamUnlock(
     { instance: credential.instance, account: credential.account },
@@ -444,6 +446,7 @@ export async function heldTeamKeys(
   if (!unlock || unlock.teamId !== teamId) return []
   const keys: { version: number; key: CryptoKeyLike }[] = []
   for (const stored of unlock.keys) {
+    if (opts.writableOnly && !stored.writable) continue
     try {
       keys.push({ version: stored.version, key: await importTeamKey(stored.key) })
     } catch {
@@ -520,8 +523,9 @@ async function openTeamMap(
   const id = summary.id
   try {
     const full = await getMap(credential, summary.id, signal)
-    if (typeof full.map_data !== 'string')
-      return { id, createdAt: summary.created_at, map: full.map_data }
+    // Only an envelope the team key opens is a team map: an object here is
+    // content Cloud wrote, and is unreadable (spec 085 R2-5, as `maps pull`).
+    if (typeof full.map_data !== 'string') return { id, createdAt: summary.created_at, map: null }
     const envelope = JSON.parse(full.map_data) as TeamMapEnvelope
     return { id, createdAt: summary.created_at, map: await decryptTeamMapWithAny(keys, envelope) }
   } catch {
@@ -539,12 +543,6 @@ export function teamLayerNote(
   missing: readonly string[]
 ): string | null {
   if (missing.length === 0) return null
-  if (result.status === 'team' && !result.conflictDetection)
-    return (
-      `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not in this project's map, and this ` +
-      'Cloud instance predates conflict detection, so its team namespace is not used to restore. ' +
-      "Restored from this project's map only."
-    )
   const which = `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not in this project's map`
   if (result.status === 'locked')
     return `${which}, and the team key is locked on this machine. Run \`veilio team unlock\`, then restore again.`

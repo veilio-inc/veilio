@@ -27,7 +27,7 @@ import { writeCredential } from '../../src/credential.js'
 /** What "names what resolves it" means, mechanically: a command to run, or an
  *  instruction that starts with something a person can do. */
 const ACTIONABLE =
-  /`[^`]+`|\b(Run|Re-run|Ask|Pass|Open|Create|Choose|Check|Split|Remove|Start|Sign|Contact|Change|Push|Pull|Export|Share|Call|Join|Wait|Use)\b/
+  /`[^`]+`|\b(Run|Re-run|Ask|Pass|Open|Create|Choose|Check|Split|Remove|Start|Sign|Contact|Change|Push|Pull|Export|Share|Call|Join|Wait|Use|Reload|Shorten)\b/
 
 const SAMPLE = {
   id: 'map-1',
@@ -39,6 +39,7 @@ const SAMPLE = {
   to: '2026-10-02T00:00:00.000Z',
   list: '__CLS__1, __FN__2',
   project: 'payments',
+  team: 'Zespół',
 }
 
 describe('the wording table (FR-019)', () => {

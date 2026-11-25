@@ -20,7 +20,8 @@
 // prints, because the MCP server's reader is the model whose context the names
 // must stay out of (spec 052, founder decision 2026-10-25).
 
-import { CloudError } from '../cloud.js'
+import { CloudError, retryWait } from '../cloud.js'
+import { printableAll } from '../reservations.js'
 
 export const REFUSAL_CODES = [
   'not_signed_in',
@@ -33,6 +34,7 @@ export const REFUSAL_CODES = [
   'no_vault',
   'no_passphrase',
   'wrong_passphrase',
+  'vault_kdf_refused',
   'vault_locked',
   'no_pmk_yet',
   'pmk_unopenable',
@@ -48,6 +50,7 @@ export const REFUSAL_CODES = [
   'team_locked',
   'team_key_unreadable',
   'team_key_mismatch',
+  'team_key_unconfirmed',
   'not_in_team',
   'team_maps_unreadable',
   'team_map_unopenable',
@@ -59,6 +62,9 @@ export const REFUSAL_CODES = [
   'diverged',
   'stale',
   'rotation_owed',
+  'key_version_not_held',
+  'recipient_key_changed',
+  'map_unsealable',
   'too_large',
   'abuse_limit',
   'which_project',
@@ -85,6 +91,8 @@ export type RefusalCode = (typeof REFUSAL_CODES)[number]
  *  uses the ones it needs. */
 export interface WordingParams {
   id?: string
+  /** A team, by name or id (spec 080 item 7a). */
+  team?: string
   name?: string
   count?: number
   detail?: string
@@ -96,6 +104,8 @@ export interface WordingParams {
   project?: string
   /** The project came from VEILIO_PROJECT rather than the stored choice. */
   override?: boolean
+  /** The seconds a rate limit asked for, when it named them. */
+  wait?: number
 }
 
 export interface Refusal {
@@ -113,7 +123,7 @@ export type Outcome<T> = { ok: true; value: T } | { ok: false; refusal: Refusal 
 
 /** A trailing full stop, unless the text already ends a sentence. Server
  *  messages arrive both ways. */
-function sentence(text: string | undefined): string {
+export function sentence(text: string | undefined): string {
   const t = (text ?? '').trim()
   return /[.!?…]$/.test(t) ? t : `${t}.`
 }
@@ -172,6 +182,13 @@ export const WORDING: Record<RefusalCode, Words> = {
   wrong_passphrase: () => ({
     message: 'that vault passphrase is not right. Nothing was written or uploaded.',
     resolve: 'Run the command again with the passphrase you use in the web app.',
+  }),
+  // PENDING APPROVAL (wording).
+  vault_kdf_refused: () => ({
+    message:
+      'Cloud reported a key-derivation cost for your vault that is outside what Veilio accepts, so the passphrase was not used. Nothing was written or uploaded.',
+    resolve:
+      'Check that you are signed in to your own Cloud, then run the command again; if it persists, contact support.',
   }),
   vault_locked: () => ({
     message:
@@ -247,6 +264,12 @@ export const WORDING: Record<RefusalCode, Words> = {
       'the team key on this machine does not match this team. Nothing was written or uploaded.',
     resolve: 'Run `veilio team unlock` again.',
   }),
+  // Spec 080 strings.md row 3, approved 2026-11-07: split only where the
+  // renderers join message and resolve with a space.
+  team_key_unconfirmed: (p) => ({
+    message: `Not saved: the newest key for team "${p.team}" is not confirmed on this device.`,
+    resolve: 'Run `veilio team unlock` to see who granted it, then `veilio team trust`.',
+  }),
   not_in_team: () => ({
     message:
       'this account is not in a team, so there is no shared map to publish to. Nothing was uploaded.',
@@ -305,6 +328,23 @@ export const WORDING: Record<RefusalCode, Words> = {
     resolve:
       'A member who holds the current key has to change it in the web app — it cannot be done from here. Ask one of them.',
   }),
+  // Founder-approved text (Cloud KEY_VERSION_NOT_HELD), split where the
+  // renderers join message and resolve with a space.
+  key_version_not_held: () => ({
+    message: 'This was encrypted under a team key version your account does not hold.',
+    resolve:
+      'Load the current team key (unlock your vault, or run `veilio team unlock`), then try again.',
+  }),
+  // Founder-approved text (Cloud RECIPIENT_KEY_CHANGED), split as above.
+  recipient_key_changed: () => ({
+    message: "That member's key changed since you read it. Nothing was stored.",
+    resolve: 'Reload and try again.',
+  }),
+  // The reader's own sentence (the entry and the limit), never a value.
+  map_unsealable: (p) => ({
+    message: `not pushed: ${sentence(p.detail)} Nothing was sent.`,
+    resolve: 'Shorten that value in the source, or leave its file out, then mask and push again.',
+  }),
   too_large: () => ({
     message: 'this map is too large for Cloud to accept, so nothing was stored.',
     resolve: 'Split it, or remove entries you no longer need.',
@@ -357,8 +397,9 @@ export const WORDING: Record<RefusalCode, Words> = {
     resolve:
       'The person running it can allow it by starting the server with VEILIO_MCP_DESTRUCTIVE=1, or do it in a terminal with `veilio maps rm` or `veilio maps update --allow-drop`.',
   }),
-  confirm_name: (p) => ({
-    message: `confirmName must repeat the map's exact name ("${p.name}"), so nothing was removed.`,
+  // No name here (spec 085 L9): repeating it let the model confirm alone.
+  confirm_name: () => ({
+    message: "confirmName does not match this map's name, so nothing was removed.",
     resolve: 'Ask the person to confirm which map, then call again with its exact name.',
   }),
   confirm_unknown: (p) => ({
@@ -386,10 +427,10 @@ export const WORDING: Record<RefusalCode, Words> = {
     message: sentence(p.detail),
     resolve: 'Check the network and the instance address, then run the command again.',
   }),
+  // A rate limit that named its wait has said when: no second, different one here.
   server: (p) => ({
     message: `the instance reported an error — ${sentence(p.detail)}`,
-    resolve:
-      'Run the command again in a minute; if it keeps failing, contact the instance’s support.',
+    resolve: `Run the command again${p.wait === undefined ? ` in ${retryWait().said}` : ''}; if it keeps failing, contact the instance’s support.`,
   }),
 }
 
@@ -407,8 +448,12 @@ export function refusal(
   params: WordingParams = {},
   details?: string[]
 ): Refusal {
-  const words = WORDING[code](params)
-  return details && details.length > 0 ? { code, ...words, details } : { code, ...words }
+  // Spec 093 item 9: a refusal names a map, a team or a project in Cloud's
+  // words, and quotes the server's own message. None is shown as served.
+  const words = WORDING[code](printableAll(params))
+  return details && details.length > 0
+    ? { code, ...words, details: printableAll(details) }
+    : { code, ...words }
 }
 
 /** How the terminal prints one. The MCP server has its own (no details). */
@@ -453,7 +498,10 @@ export function refusalFromCloudError(
     case 'unreachable':
       return refusal('unreachable', { detail: err.message })
     case 'server':
-      return refusal('server', { detail: err.message })
+      return refusal('server', {
+        detail: err.message,
+        ...(err.retryAfter === undefined ? {} : { wait: err.retryAfter }),
+      })
   }
 }
 

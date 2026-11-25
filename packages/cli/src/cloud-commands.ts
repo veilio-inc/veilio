@@ -17,6 +17,7 @@ import {
   reservePlaceholders,
   getUserKeys,
   getTeamKeyWraps,
+  getMe,
   getMyTeam,
   listMaps,
   listRules,
@@ -27,6 +28,8 @@ import { ensureBlocks } from './client/blocks.js'
 import {
   localDroppedNote,
   outOfRangeNote,
+  printable,
+  printableAll,
   reservationRefusedSentence,
   unvouchedNote,
 } from './reservations.js'
@@ -38,6 +41,7 @@ import {
   teamUnlockPath,
   expiryFrom,
   type StoredTeamKey,
+  type TeamUnlock,
 } from './team-unlock.js'
 import {
   readCredential,
@@ -47,11 +51,18 @@ import {
   writeTeamRecord,
   type Credential,
 } from './credential.js'
-import { mergeRules, purgeRules, removeRules, rulesPath, writeRules } from './rules.js'
-import { openFetchedRules } from './rules-open.js'
-import { teamKeyBytes, teamKeyVersion } from './hashed-bases.js'
+import {
+  mergeRules,
+  newTeamWhitelists,
+  purgeRules,
+  removeRules,
+  rulesPath,
+  writeRules,
+} from './rules.js'
+import { openFetchedRules, rulesWaitingLines } from './rules-open.js'
+import { teamKeyBytes, teamKeyUnconfirmed, teamKeyVersion } from './hashed-bases.js'
 import { EXIT_ERROR, EXIT_OK, type Io, type TeamNamespaceSource } from './commands.js'
-import { DEFAULT_INSTANCE } from './cloud.js'
+import { DEFAULT_INSTANCE, retryWait } from './cloud.js'
 import {
   createCloudMap,
   listCloudMaps,
@@ -60,10 +71,27 @@ import {
   updateCloudMap,
   type ClientContext,
 } from './client/maps.js'
-import { refusal, renderRefusal, rulesSkippedSentences, type Refusal } from './client/wording.js'
+import {
+  refusal,
+  renderRefusal,
+  rulesSkippedSentences,
+  sentence,
+  type Refusal,
+} from './client/wording.js'
 import { bootstrapTeamKey, openOwnKeypair } from './client/team-key-bootstrap.js'
 import { vaultLock, vaultUnlock } from './client/keys.js'
 import { vaultKeyFor } from './client/vault-key.js'
+import { fingerprint, sameFingerprint } from './client/fingerprint.js'
+import { DELETED_GRANTER, granterIdentity, judgeWrap, wrapFrom } from './client/wrap-judge.js'
+import {
+  KeyPinsDamaged,
+  blockedMark,
+  confirmPin,
+  confirmedKeys,
+  pinOf,
+  readPins,
+  settleBlockedMark,
+} from './key-pins.js'
 import {
   formatProjectsList,
   listTeamProjects,
@@ -135,8 +163,8 @@ export async function runDeviceLogin(base: string, io: Io): Promise<number> {
   // for the person, not for whatever is reading stdout.
   io.stderr(
     `\nOpen this page in a browser where you are signed in:\n\n` +
-      `  ${start.verification_uri_complete}\n\n` +
-      `and confirm the code  ${start.user_code}\n\n` +
+      `  ${printable(start.verification_uri_complete)}\n\n` +
+      `and confirm the code  ${printable(start.user_code)}\n\n` +
       `Waiting for approval. Ctrl-C cancels, and nothing is signed in if you do.\n`
   )
 
@@ -164,7 +192,9 @@ export async function runDeviceLogin(base: string, io: Io): Promise<number> {
       return EXIT_OK
     } catch (err) {
       if (!(err instanceof CloudError)) return reportLoginFailure(err, io)
-      switch (err.message) {
+      // The code, not the message: a 429 is worded as a rate limit by the
+      // client, and `slow_down` arrives as one.
+      switch (typeof err.body?.error === 'string' ? err.body.error : err.message) {
         case 'authorization_pending':
           continue
         case 'slow_down':
@@ -456,9 +486,9 @@ export function runWhoami(io: Io): number {
   io.stdout(
     `${credential.account} on ${credential.instance}` +
       (override
-        ? `, project ${override} (from ${PROJECT_ENV})`
+        ? `, project ${printable(override)} (from ${PROJECT_ENV})`
         : credential.project
-          ? `, project ${credential.project}`
+          ? `, project ${printable(credential.project)}`
           : '') +
       '\n'
   )
@@ -531,6 +561,7 @@ function clientContext(io: Io): ClientContext {
     home: io.home,
     passphrase: io.password ? () => io.password!('Vault passphrase: ') : undefined,
     env: io.env,
+    sleep: io.sleep,
   }
 }
 
@@ -555,7 +586,7 @@ function notes(lines: readonly string[], io: Io): void {
 export async function runMapsList(io: Io): Promise<number> {
   const listed = await listCloudMaps(clientContext(io))
   if (!listed.ok) return refused(listed.refusal, io)
-  const { maps, project, projectFromEnv } = listed.value
+  const { maps, project, projectFromEnv } = printableAll(listed.value)
   if (maps.length === 0) {
     io.stdout('No maps in Cloud yet. `veilio maps push <name>` uploads the local one.\n')
     return EXIT_OK
@@ -591,7 +622,9 @@ export async function runMapsPull(
 ): Promise<number> {
   const pulled = await pullCloudMap(clientContext(io), id, { mapPath, force: options.force })
   if (!pulled.ok) return refused(pulled.refusal, io)
-  const { name, count, path, blocks, localDropped, outOfRange, unvouched } = pulled.value
+  const { name, count, path, blocks, localDropped, outOfRange, unvouched } = printableAll(
+    pulled.value
+  )
   io.stdout(`Pulled "${name}" (${count} symbols) into ${path}\n`)
   if (localDropped) io.stdout(`veilio: ${localDroppedNote(localDropped)}\n`)
   if (outOfRange) io.stdout(`veilio: ${outOfRangeNote(outOfRange)}\n`)
@@ -623,7 +656,7 @@ export async function runMapsPush(
     mapPath,
   })
   if (!created.ok) return refused(created.refusal, io)
-  const c = created.value
+  const c = printableAll(created.value)
   notes(c.notes, io)
   if (c.scope === 'personal') {
     io.stdout(`Pushed ${c.count} symbols to Cloud as ${c.id}\n`)
@@ -652,7 +685,7 @@ export async function runMapsUpdate(
     allowDrop: options.allowDrop,
   })
   if (!updated.ok) return refused(updated.refusal, io)
-  const u = updated.value
+  const u = printableAll(updated.value)
   notes(u.notes, io)
   io.stdout(
     `Updated "${u.name}" (${u.id}) in place: ${u.count} symbols` +
@@ -669,8 +702,8 @@ export async function runMapsUpdate(
 export async function runMapsRm(id: string | null, io: Io): Promise<number> {
   const removed = await removeCloudMap(clientContext(io), id)
   if (!removed.ok) return refused(removed.refusal, io)
-  const { name } = removed.value
-  io.stdout(name ? `Removed "${name}" (${removed.value.id})\n` : `Removed ${removed.value.id}\n`)
+  const { id: gone, name } = printableAll(removed.value)
+  io.stdout(name ? `Removed "${name}" (${gone})\n` : `Removed ${gone}\n`)
   return EXIT_OK
 }
 
@@ -712,8 +745,9 @@ export async function runRulesPull(io: Io): Promise<number> {
     return reportCloudFailure(err, io)
   }
 
-  const { personal, team, skipped } = await openFetchedRules(fetched, credential, io.home)
+  const { personal, team, skipped, waiting } = await openFetchedRules(fetched, credential, io.home)
   const rules = mergeRules(personal, team)
+  const told = newTeamWhitelists(rules, io.home)
   writeRules(
     {
       instance: credential.instance,
@@ -721,6 +755,7 @@ export async function runRulesPull(io: Io): Promise<number> {
       pulledAt: new Date().toISOString(),
       rules,
       skipped,
+      shownWhitelists: told.shown,
     },
     io.home
   )
@@ -730,8 +765,13 @@ export async function runRulesPull(io: Io): Promise<number> {
       `(${personal.length} personal, ${team.length} team${disabled > 0 ? `, ${disabled} disabled and skipped` : ''}). ` +
       '`veilio scrub` applies them.\n'
   )
+  for (const notice of told.notices) io.stdout(`${notice}\n`)
   // Not an error: masking works without them, and the fix is one command away.
-  for (const sentence of rulesSkippedSentences(skipped)) io.stdout(`${sentence}\n`)
+  // Spec 092: here the team and the granter are known, so the line that names
+  // them stands in place of the general unconfirmed-sender sentence.
+  for (const line of rulesWaitingLines(waiting, teamArg)) io.stdout(`${line}\n`)
+  const rest = waiting.length ? { ...skipped, teamUnconfirmed: 0 } : skipped
+  for (const sentence of rulesSkippedSentences(rest)) io.stdout(`${sentence}\n`)
   return EXIT_OK
 }
 
@@ -745,7 +785,12 @@ export async function runRulesPull(io: Io): Promise<number> {
  * is present to type the passphrase. See `team-unlock.ts` for what is stored
  * and why it is the team key rather than the vault key.
  */
-export async function runTeamUnlock(io: Io, days?: number, mapPath?: string): Promise<number> {
+export async function runTeamUnlock(
+  io: Io,
+  days?: number,
+  mapPath?: string,
+  forgetRefused = false
+): Promise<number> {
   const credential = readCredential(io.home)
   if (!credential) {
     io.stderr('veilio: not signed in. Run `veilio login` first.\n')
@@ -796,6 +841,8 @@ export async function runTeamUnlock(io: Io, days?: number, mapPath?: string): Pr
       })
       if (tried.status === 'readback_mismatch')
         return refused(refusal('team_key_readback_mismatch'), io)
+      if (tried.status === 'recipient_key_changed')
+        return refused(refusal('recipient_key_changed'), io)
       if (tried.status === 'refused') {
         if (tried.reason && /owner or an admin/i.test(tried.reason))
           return refused(refusal('team_key_not_startable', { detail: tried.reason }), io)
@@ -816,23 +863,154 @@ export async function runTeamUnlock(io: Io, days?: number, mapPath?: string): Pr
       ;({ wraps } = await getTeamKeyWraps(credential, teamId))
     }
 
+    // Who made each wrap decides whether a map may be sealed under its key
+    // (spec 080 item 7a, `client/wrap-judge.ts`). Our own id is what rule 3
+    // needs; without it a wrap labelled as ours cannot be told from a first
+    // sighting, so nothing is judged at all.
+    const ownId = (await getMe(credential)).user?.id
+    if (typeof ownId !== 'string' || ownId === '') {
+      io.stderr(
+        'veilio: Cloud did not say which account this is, so no team key was judged. Nothing was written.\n'
+      )
+      return EXIT_ERROR
+    }
+    // Who is on the team now decides whether a confirmed key may be WRITTEN
+    // under, as in the web app; it never makes a key trusted. Unknown, it
+    // cannot be decided, so nothing is.
+    const roster = await teamRoster(credential, teamId)
+    if (!roster) {
+      io.stderr(
+        "veilio: Cloud did not list the team's members, so no team key was judged. Nothing was written.\n"
+      )
+      return EXIT_ERROR
+    }
+    const teamName = roster.name ?? printable(teamId)
+    const pins = readPins(credential, io.home)
+    // The highest version refused before (spec 080 review): kept beside the
+    // pins, so a later answer leaving it out, a logout or `team lock` does
+    // not lift it. `--forget-refused` is the way out when the team really
+    // removed it. Unknown, nothing is stored.
+    const pinsDamaged = (err: unknown): number => {
+      if (!(err instanceof KeyPinsDamaged)) throw err
+      io.stderr(
+        `veilio: ${err.path} is damaged, so no team key was stored. Move it aside and run \`veilio team unlock\` again.\n`
+      )
+      return EXIT_ERROR
+    }
+    let storedMark: number | undefined
+    try {
+      storedMark = blockedMark(credential, teamId, io.home)
+    } catch (err) {
+      return pinsDamaged(err)
+    }
+    const mark = forgetRefused ? undefined : storedMark
+
     const keys: StoredTeamKey[] = []
+    let refusedAny = false
+    // The newest version not stored, for `blockedVersion`.
+    let notStored: number | undefined
+    const skip = (version: number) => {
+      notStored = Math.max(notStored ?? version, version)
+    }
     for (const wrap of wraps) {
+      let key: string
       try {
         const teamKey = await unwrapTeamKey(wrap.wrapped_key, privateKey, {
           teamId,
           version: wrap.version,
           myPublicKey,
         })
-        keys.push({ version: wrap.version, key: await exportTeamKey(teamKey) })
+        key = await exportTeamKey(teamKey)
       } catch {
         // A wrap this account cannot open — from a granter whose key has since
         // changed, most likely. Skipped rather than fatal: another version may
         // still open most of the team's maps, and none opening is reported below.
+        skip(wrap.version)
         continue
+      }
+      const from = wrapFrom(wrap.wrapped_key)
+      const judged = judgeWrap({
+        from,
+        wrappedBy: wrap.wrapped_by,
+        ownPublicKey: myPublicKey,
+        ownId,
+        pins,
+      })
+      if (judged.verdict === 'unreadable' || !from) {
+        skip(wrap.version)
+        continue
+      }
+      if (judged.verdict === 'refused-impersonation') {
+        io.stderr(
+          `Team "${teamName}": key version ${wrap.version} claims to come from your own key but does not. ` +
+            'It was not stored. Tell your team administrator and support@veilio.dev.\n'
+        )
+        refusedAny = true
+        skip(wrap.version)
+        continue
+      }
+      const granter = granterLabel(wrap.wrapped_by, roster.emails)
+      if (judged.verdict === 'refused-change') {
+        io.stderr(
+          `Team "${teamName}": ${granter}'s key changed from ${await fingerprint(judged.pinned!)} to ${await fingerprint(from)}. ` +
+            'This happens when they reset their key - or when someone else is posing as them. ' +
+            `Compare the new fingerprint with ${granter} before you run \`veilio team trust\`. ` +
+            'Until then nothing is written under this key.\n'
+        )
+        refusedAny = true
+        skip(wrap.version)
+        continue
+      }
+      const id = granterIdentity(from, wrap.wrapped_by)
+      const granterId = id.startsWith('key:') ? null : id
+      // A key of our own writes whoever the server lists; anyone else's only
+      // while they are an active member (the web app's review 4).
+      const current = from === myPublicKey || (granterId !== null && roster.current.has(granterId))
+      keys.push({
+        version: wrap.version,
+        key,
+        granter: { id: granterId, publicKey: from, label: granter, current },
+        writable: judged.verdict === 'trusted' && current,
+      })
+      if (!current) {
+        io.stdout(`${formerMemberLine(teamName, wrap.version, granter)}\n`)
+      } else if (judged.verdict === 'needs-review') {
+        const fp = await fingerprint(from)
+        io.stdout(
+          `Team "${teamName}": key version ${wrap.version} was granted by ${granter} with key ${fp}. ` +
+            'You have not confirmed this key on this device, so Veilio can read with it but will not write under it. ' +
+            `Ask ${granter} for the key fingerprint Veilio shows them on their dashboard under "Your key fingerprint", ` +
+            `and if it matches, run: veilio team trust ${teamArg(teamName, teamId)} ${fp}\n`
+        )
       }
     }
 
+    // Raised by what was refused now, kept from before, and lifted only by a
+    // version at least as new stored writable.
+    let high = notStored === undefined ? mark : Math.max(mark ?? notStored, notStored)
+    if (high !== undefined && keys.some((k) => k.writable && k.version >= high!)) high = undefined
+    // Settled against the file as it is now: what this run clears is only
+    // the mark it read, so a raise another unlock made meanwhile survives.
+    const clearUpTo = forgetRefused || high === undefined ? storedMark : undefined
+    let settled: number | undefined
+    try {
+      if (clearUpTo !== undefined || high !== undefined)
+        settled = settleBlockedMark(credential, teamId, { clearUpTo, raise: high }, io.home)
+    } catch (err) {
+      return pinsDamaged(err)
+    }
+    const blockedVersion =
+      settled !== undefined && settled > Math.max(...keys.map((k) => k.version))
+        ? settled
+        : undefined
+    if (blockedVersion !== undefined && notStored !== blockedVersion)
+      io.stdout(
+        `Team "${teamName}": key version ${blockedVersion} was offered to this account before and not stored, so nothing is written under an older key. ` +
+          'If your team removed that version, run: veilio team unlock --forget-refused\n'
+      )
+
+    // Refused, not unopenable: the lines above said what to do instead.
+    if (keys.length === 0 && refusedAny) return EXIT_ERROR
     if (keys.length === 0) {
       io.stderr(
         'veilio: none of the team key wraps held for this account could be opened. ' +
@@ -849,6 +1027,8 @@ export async function runTeamUnlock(io: Io, days?: number, mapPath?: string): Pr
         instance: credential.instance,
         account: credential.account,
         teamId,
+        ...(roster.name ? { teamName: roster.name } : {}),
+        ...(blockedVersion !== undefined ? { blockedVersion } : {}),
         expiresAt,
         keys,
       },
@@ -888,6 +1068,241 @@ export async function runTeamUnlock(io: Io, days?: number, mapPath?: string): Pr
       if (blocks.status === 'failed')
         io.stdout(`veilio: ${reservationRefusedSentence(blocks, blocks.tag)}\n`)
     }
+    return EXIT_OK
+  } catch (err) {
+    return reportCloudFailure(err, io)
+  }
+}
+
+/**
+ * The team's name, its members' addresses (for the messages) and who is an
+ * active member now (for writing only: never an input to whether a key is
+ * trusted, spec 080 item 7a). Null when it cannot be read, or is another
+ * team's.
+ */
+async function teamRoster(
+  credential: Credential,
+  teamId: string
+): Promise<{ name: string | null; emails: Map<string, string>; current: Set<string> } | null> {
+  const emails = new Map<string, string>()
+  const current = new Set<string>()
+  try {
+    const team = (await getMyTeam(credential)).team
+    if (team?.id !== teamId) return null
+    for (const m of team.members ?? []) {
+      const { user_id, email, status } = (m ?? {}) as {
+        user_id?: unknown
+        email?: unknown
+        status?: unknown
+      }
+      if (typeof user_id !== 'string') continue
+      if (typeof email === 'string') emails.set(user_id, printable(email))
+      if (status === 'active') current.add(user_id)
+    }
+    // The server's words, printed to a terminal and kept for later messages:
+    // no control, bidi or zero-width character survives (`printable`).
+    return {
+      name: typeof team.name === 'string' && team.name !== '' ? printable(team.name) : null,
+      emails,
+      current,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** A key that reads and will not write: its granter is not on the team now. */
+function formerMemberLine(teamName: string, version: number, granter: string): string {
+  return (
+    `Team "${teamName}": key version ${version} was granted by ${granter}, who is no longer in the team, ` +
+    'so Veilio can read with it but will not write under it.'
+  )
+}
+
+/** Who made a wrap, in words: their address, else their id. */
+function granterLabel(wrappedBy: string | undefined, emails: Map<string, string>): string {
+  if (wrappedBy === undefined || wrappedBy === DELETED_GRANTER) return 'a deleted account'
+  return emails.get(wrappedBy) ?? printable(wrappedBy)
+}
+
+/** The team as `team trust` takes it, safe to copy into a shell: its name,
+ *  else its id, when that is letters, digits, `.`, `_` and `-` (not first);
+ *  else the id single-quoted. Both come from the server. */
+export function teamArg(name: string, id: string): string {
+  const plain = (s: string) => /^[\p{L}\p{N}][\p{L}\p{N}._-]*$/u.test(s)
+  if (plain(name)) return name
+  const shown = printable(id)
+  return plain(shown) ? shown : `'${shown.replace(/'/g, "'\\''")}'`
+}
+
+/**
+ * `veilio team trust <team> <fingerprint>` (spec 080 item 7a): a person has
+ * compared the fingerprint with the granter outside Veilio. Records the pin,
+ * then marks writable each stored key that granter made with that key. Reads
+ * and writes only this machine's files: nothing is asked of the server, which
+ * is the party this check exists to not believe.
+ */
+export async function runTeamTrust(
+  team: string | null,
+  typed: string | null,
+  io: Io
+): Promise<number> {
+  const credential = readCredential(io.home)
+  if (!credential) {
+    io.stderr('veilio: not signed in. Run `veilio login` first.\n')
+    return EXIT_ERROR
+  }
+  if (!team || !typed) {
+    io.stderr(
+      'veilio: team trust needs the team and the fingerprint: veilio team trust <team> <fingerprint>\n'
+    )
+    return EXIT_ERROR
+  }
+  const unlock = readTeamUnlock(credential, io.home)
+  const forTeam = unlock !== null && (team === unlock.teamId || team === unlock.teamName)
+  let match: NonNullable<StoredTeamKey['granter']> | null = null
+  for (const k of forTeam ? unlock.keys : []) {
+    if (k.granter && sameFingerprint(typed, await fingerprint(k.granter.publicKey))) {
+      match = k.granter
+      break
+    }
+  }
+  if (!match) {
+    // Not on this machine - a changed key (row 4) is never stored. The wraps
+    // are asked for again; what makes one trusted is still the person's
+    // comparison of its fingerprint, recorded here, never the server's word.
+    const offered = await offeredWrap(credential, team, typed)
+    if (!offered) {
+      io.stderr(
+        `No key for team "${printable(team)}" has the fingerprint ${printable(typed)}. ` +
+          'Check it for typos; run `veilio team unlock` to see the fingerprints offered.\n'
+      )
+      return EXIT_ERROR
+    }
+    if (!confirmed(() => confirmPin(credential, offered.identity, offered.publicKey, io.home), io))
+      return EXIT_ERROR
+    // The unlock judges every wrap again with the new pin and stores the key.
+    const code = await runTeamUnlock(io)
+    const after = readTeamUnlock(credential, io.home)
+    if (code === EXIT_OK && after) await printConfirmed(after, offered.publicKey, io, false)
+    return code
+  }
+
+  const identity = granterIdentity(match.publicKey, match.id)
+  if (!confirmed(() => confirmPin(credential, identity, match.publicKey, io.home), io))
+    return EXIT_ERROR
+  const accepted = confirmedKeys(pinOf(readPins(credential, io.home), identity))
+  // Re-judged: what this granter made with a key now confirmed may be written
+  // under. Nothing becomes unwritable - a confirmation keeps the earlier keys.
+  const keys = unlock!.keys.map((k) =>
+    k.granter &&
+    k.granter.current === true &&
+    granterIdentity(k.granter.publicKey, k.granter.id) === identity &&
+    accepted.includes(k.granter.publicKey)
+      ? { ...k, writable: true }
+      : k
+  )
+  const updated = { ...unlock!, keys }
+  writeTeamUnlock(updated, io.home)
+  await printConfirmed(updated, match.publicKey, io, true)
+  return EXIT_OK
+}
+
+/** Run a pin write; a damaged key-pins.json is said, never thrown. */
+function confirmed(write: () => void, io: Io): boolean {
+  try {
+    write()
+    return true
+  } catch (err) {
+    if (!(err instanceof KeyPinsDamaged)) throw err
+    io.stderr(
+      `veilio: ${err.path} is damaged, so the key was not confirmed. Move it aside and run \`veilio team trust\` again.\n`
+    )
+    return false
+  }
+}
+
+/** Row 6 for each stored key made with `publicKey` that may now be written
+ *  under; with `formerToo`, the read-only line for the others. */
+async function printConfirmed(
+  unlock: TeamUnlock,
+  publicKey: string,
+  io: Io,
+  formerToo: boolean
+): Promise<void> {
+  const teamName = printable(unlock.teamName ?? unlock.teamId)
+  const fp = await fingerprint(publicKey)
+  for (const k of unlock.keys) {
+    const g = k.granter
+    if (g?.publicKey !== publicKey) continue
+    const who =
+      typeof g.label === 'string'
+        ? printable(g.label)
+        : g.id === null
+          ? 'a deleted account'
+          : printable(g.id)
+    if (k.writable)
+      io.stdout(
+        `Confirmed ${fp} for ${who} on this device. Team "${teamName}" key version ${k.version} can now be used to save maps.\n`
+      )
+    else if (formerToo) io.stdout(`${formerMemberLine(teamName, k.version, who)}\n`)
+  }
+}
+
+/**
+ * The wrap Cloud holds for this account whose granter key has the typed
+ * fingerprint, for the team named. Null when there is none, or Cloud cannot be
+ * asked. Never one labelled as this account: that is rule 3's refusal, and
+ * confirming it would pin the server's key under our own name.
+ */
+async function offeredWrap(
+  credential: Credential,
+  team: string,
+  typed: string
+): Promise<{ identity: string; publicKey: string } | null> {
+  try {
+    const teamId = (await listMaps(credential)).team?.id
+    if (!teamId) return null
+    const roster = await teamRoster(credential, teamId)
+    if (team !== teamId && team !== roster?.name) return null
+    const ownId = (await getMe(credential)).user?.id
+    if (typeof ownId !== 'string' || ownId === '') return null
+    for (const wrap of (await getTeamKeyWraps(credential, teamId)).wraps) {
+      const from = wrapFrom(wrap.wrapped_key)
+      if (!from || wrap.wrapped_by === ownId) continue
+      if (sameFingerprint(typed, await fingerprint(from)))
+        return { identity: granterIdentity(from, wrap.wrapped_by), publicKey: from }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * `veilio keys fingerprint` (spec 080 item 7a): what a teammate compares when
+ * they confirm a key this account granted. The fingerprint of the public key
+ * DERIVED from the private key the passphrase opens, never the server's copy
+ * - a server that swapped it would otherwise make both sides agree, as the web
+ * app's `OwnFingerprint` says.
+ */
+export async function runKeysFingerprint(io: Io): Promise<number> {
+  const credential = readCredential(io.home)
+  if (!credential) {
+    io.stderr('veilio: not signed in. Run `veilio login` first.\n')
+    return EXIT_ERROR
+  }
+  try {
+    const mine = await getUserKeys(credential)
+    if (!mine.initialized) return refused(refusal('keys_not_set_up'), io)
+    const derived = await vaultKeyFor(credential, clientContext(io).passphrase)
+    if (!derived.ok) return refused(derived.refusal, io)
+    const own = await openOwnKeypair(derived.value, mine.privateKeyEncrypted, mine.publicKey)
+    if (!own.ok) return refused(refusal('own_public_key_mismatch'), io)
+    io.stdout(
+      `Your key fingerprint: ${await fingerprint(own.publicKey)}. ` +
+        'Teammates compare this when they confirm a key you granted.\n'
+    )
     return EXIT_OK
   } catch (err) {
     return reportCloudFailure(err, io)
@@ -951,7 +1366,7 @@ function purgeLockedRules(scope: 'personal' | 'team', io: Io): number {
 export async function runProjectsList(io: Io): Promise<number> {
   const listed = await listTeamProjects(clientContext(io))
   if (!listed.ok) return refused(listed.refusal, io)
-  const { lines, note } = formatProjectsList(listed.value, { surface: 'cli' })
+  const { lines, note } = formatProjectsList(printableAll(listed.value), { surface: 'cli' })
   for (const line of lines) io.stdout(`${line}\n`)
   if (note) io.stderr(`veilio: ${note}\n`)
   return EXIT_OK
@@ -961,9 +1376,9 @@ export async function runProjectsList(io: Io): Promise<number> {
 export async function runProjectsUse(ref: string | null, io: Io): Promise<number> {
   const used = await useProject(clientContext(io), ref)
   if (!used.ok) return refused(used.refusal, io)
-  io.stdout(`${usedSentence(used.value, { surface: 'cli' })}\n`)
-  if (used.value.overriddenBy !== null)
-    io.stderr(`veilio: ${overriddenSentence(used.value, 'shell')}\n`)
+  const shown = printableAll(used.value)
+  io.stdout(`${usedSentence(shown, { surface: 'cli' })}\n`)
+  if (shown.overriddenBy !== null) io.stderr(`veilio: ${overriddenSentence(shown, 'shell')}\n`)
   return EXIT_OK
 }
 
@@ -977,7 +1392,7 @@ export async function runProjectsUse(ref: string | null, io: Io): Promise<number
 export async function runVaultUnlock(io: Io, days?: number): Promise<number> {
   const unlocked = await vaultUnlock(clientContext(io), { days })
   if (!unlocked.ok) return refused(unlocked.refusal, io)
-  const u = unlocked.value
+  const u = printableAll(unlocked.value)
   io.stdout(
     `${u.created ? 'Created and unlocked' : 'Unlocked'} the personal-maps key until ${u.expiresAt}.\n` +
       `Stored in ${u.path}, readable only by you. It opens your personal maps and nothing else; ` +
@@ -993,9 +1408,19 @@ export async function runVaultUnlock(io: Io, days?: number): Promise<number> {
         u.failed.map((f) => `  "${f.name}" (${f.id}): ${f.reason}\n`).join('') +
         'Run `veilio vault unlock` again to retry them; the key itself is unlocked.\n'
     )
-    return EXIT_ERROR
   }
-  return EXIT_OK
+  // One message for a rate limit or a failing instance, not one per map left.
+  if (u.stopped) {
+    const left =
+      u.stopped.left === 1
+        ? '1 personal map was not checked'
+        : `${u.stopped.left} personal maps were not checked`
+    io.stderr(
+      `veilio: stopped re-sealing: ${sentence(u.stopped.reason)} ${left}. ` +
+        `Run \`veilio vault unlock\` again${u.stopped.wait === undefined ? ` in ${retryWait().said}` : ''}; the key itself is unlocked.\n`
+    )
+  }
+  return u.failed.length > 0 || u.stopped ? EXIT_ERROR : EXIT_OK
 }
 
 /** Remove the personal-maps key from this machine, and the personal rules opened with it. */
@@ -1040,7 +1465,7 @@ export async function teamLayerFor(
   const found = await resolveTeamNamespace(home, { deadlineMs: RESTORE_CLOUD_WAIT_MS, env })
   if (found.status === 'refused')
     return { team: null, note: null, refused: renderRefusal(found.refusal) }
-  if (found.status === 'team' && found.conflictDetection)
+  if (found.status === 'team')
     return {
       team: found.analysis,
       note: null,
@@ -1064,20 +1489,7 @@ export async function teamNamespaceForScrub(
   if (found.status === 'team') {
     const credential = readCredential(home)
     const teamId = found.teamId
-    // No teamId means an older self-hosted instance that merged the namespace
-    // server-side. It predates the reservation endpoint too, so there is
-    // nothing to reserve against and a local floor is the only option - said
-    // out loud rather than passed off as safe.
-    if (!credential || !teamId) {
-      return {
-        team: found.analysis,
-        note:
-          teamId === null
-            ? "this Cloud instance is too old to reserve placeholder numbers, so this was numbered from this project's map only and may clash with the team's placeholders."
-            : null,
-        reserve: null,
-      }
-    }
+    if (!credential) return { team: found.analysis, note: null, reserve: null }
     return {
       team: found.analysis,
       note: null,
@@ -1087,6 +1499,7 @@ export async function teamNamespaceForScrub(
         const r = await reservePlaceholders(credential, teamId, requests, undefined, {
           keys: teamKeyBytes(credential, home, teamId),
           keyVersion: teamKeyVersion(credential, home, teamId),
+          unconfirmed: teamKeyUnconfirmed(credential, home, teamId),
           ...(found.reservations ? { reservations: found.reservations } : {}),
         })
         if (r.refused) throw new CloudError('forbidden', r.refused.detail)
@@ -1101,6 +1514,8 @@ export async function teamNamespaceForScrub(
       note: 'the team key is locked on this machine, so names the team already knows may have been given new placeholders; new names were numbered on this machine only (__LOCAL_…). Run `veilio team unlock`, then scrub again.',
     }
   if (found.status === 'unavailable') {
+    // e85: a rate limit refuses; numbering locally would not wait a minute.
+    if (found.refusal) return { team: null, note: null, refused: renderRefusal(found.refusal) }
     const credential = readCredential(home)
     return {
       team: null,

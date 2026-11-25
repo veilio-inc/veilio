@@ -25,9 +25,22 @@ import type { Io } from '../src/commands.js'
  * line was checked to be that change and the renumbering and counts that follow
  * from it, nothing else.
  *
+ * Re-recorded once for spec 078 (founder, strings.md #18-#19): a credential
+ * preview shows no leading characters (`AKIA…MPLE` is `…MPLE`). Every changed
+ * line was checked to be that change, nothing else.
+ *
  * Spec 067 (founder, 1 Nov): `restore` names a redaction it leaves, because
  * text holding one is not the file. One line added by hand to "scrub then
  * restore" - the fixture was not regenerated.
+ *
+ * Spec 092 (the founder approved the wording on 2026-11-11): the stderr comment note
+ * says what is masked in comments. That sentence was replaced by hand in the 13
+ * lines that hold it - the fixture was not regenerated.
+ *
+ * Spec 093 (2026-11-13): `restore` keeps a comment that only begins like
+ * narration - "Settles" is not "Set". In "scrub then restore" the comment line
+ * is back in the output and the count is 0; two lines changed by hand - the
+ * fixture was not regenerated.
  *
  * The one thing normalised is the temp directory's path, which `map` prints.
  */
@@ -147,6 +160,9 @@ async function runCase(steps: (typeof CASES)[number]['steps']): Promise<Recorded
         cwd,
         home,
         stdin: async () => (step.stdin === 'PREV' ? prev : (step.stdin ?? '')),
+        stdinBytes: async function* () {
+          yield Buffer.from(step.stdin === 'PREV' ? prev : (step.stdin ?? ''))
+        },
         stdout: (t) => (out += t),
         stderr: (t) => (err += t),
         prompt: async () => '',

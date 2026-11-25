@@ -57,6 +57,9 @@ async function run(
     cwd,
     home,
     stdin: async () => stdin,
+    stdinBytes: async function* () {
+      yield Buffer.from(stdin)
+    },
     stdout: (t) => (out += t),
     stderr: (t) => (err += t),
     prompt: async () => ME,
@@ -90,6 +93,7 @@ describe.each(cases)('vault open: $vault, team key open: $team, refused rule: $r
       teamLocked: c.team ? 0 : 1,
       unopenable: 0,
       refused: c.vault && c.refused ? 1 : 0,
+      teamUnconfirmed: 0,
     }
     const sentences = rulesSkippedSentences(expected)
 

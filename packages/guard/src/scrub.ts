@@ -14,7 +14,6 @@ import {
   REDACTION_TOKENS,
   REGULATED_BASES,
   anonymize,
-  compileRulePattern,
   credentialsAmong,
   detectSecrets,
   isKeyword,
@@ -24,19 +23,14 @@ import {
   isRolePlaceholder,
   keepRule,
   restore,
+  ruleBudget,
+  safeMatch,
   scanSecrets,
   SECRET_DISPOSITIONS,
   shannonEntropy,
   valueSpans,
 } from './engine.ts'
-import type {
-  CustomRule,
-  FileKind,
-  Language,
-  LanguageOption,
-  RuleBudget,
-  RuleMatcher,
-} from './engine.ts'
+import type { CustomRule, FileKind, Language, LanguageOption, RuleBudget } from './engine.ts'
 import type { Block } from './mapfile.ts'
 
 export type SymbolMap = Record<string, string>
@@ -847,26 +841,360 @@ function learnable(text: string, scan: ReturnType<typeof scanSecrets>, map: Symb
   for (const { start, matched, end, type } of destroyedSpans(text, scan)) {
     const core = text.slice(start, matched)
     if (names.has(core) && HEURISTIC.has(type)) continue
-    for (const v of end > matched ? [core, text.slice(start, end)] : [core])
+    for (const whole of end > matched ? [core, text.slice(start, end)] : [core]) {
+      const v = type === 'private-key' ? pemBody(whole) : whole
       if (carriedForward(type, v)) out.push(v)
+    }
   }
   return out
 }
 
+/** A private key's body: its BEGIN and END lines and its `Name: value`
+ *  headers dropped, which every key of a kind shares (review round 1 item 8),
+ *  and its first 64 base64 characters, where keys of one kind share the
+ *  ASN.1 or OpenSSH header (review round 2). */
+function pemBody(block: string): string {
+  const body = block
+    .replace(/-----(?:BEGIN|END) [A-Z0-9 ]+-----/g, '')
+    .split('\n')
+    .filter((line) => !/^[A-Za-z-]+:/.test(line.trim()))
+    .join('\n')
+    .trim()
+  let at = 0
+  for (let shared = 64; at < body.length && shared > 0; at++) if (!/\s/.test(body[at]!)) shared--
+  // Too short to skip the prefix and keep 16 characters: learned whole
+  // (review round 3), never as an empty string.
+  const rest = body.slice(at).trim()
+  return rest.replace(/\s+/g, '').length >= 16 ? rest : body
+}
+
+/** `text` with each finding of `scan` removed as applyMap removes it: a
+ *  heuristic finding that is a name `names` holds, or a variable's name, is
+ *  left as written. */
+function redactFindings(
+  text: string,
+  scan: ScanResult,
+  names: ReadonlySet<string>,
+  token: (core: string) => string,
+  cuts?: Cut[]
+): string {
+  let redacted = ''
+  let at = 0
+  for (const { start, matched, end, type } of destroyedSpans(text, scan)) {
+    if (start < at) continue
+    const core = text.slice(start, matched)
+    if (HEURISTIC.has(type) && (names.has(core) || referenceName(core, type))) continue
+    redacted += text.slice(at, start)
+    const t = token(core)
+    cuts?.push([redacted.length, redacted.length + t.length, start, end])
+    redacted += t
+    at = end
+  }
+  return redacted + text.slice(at)
+}
+
+/** Where redactFindings put a token: its start and end in the redacted
+ *  text, and the start and end of what it replaced in the text. */
+type Cut = [number, number, number, number]
+
+type ValueSpan = ReturnType<typeof valueSpans>[number]
+
+/** The values of credential-named keys in `redacted` (its findings already
+ *  tokens) that applyMap removes one-way: not a name `held` holds. */
+function keyedSpans(redacted: string, held: ReadonlySet<string>): ValueSpan[] {
+  return credentialsAmong(valueSpans(redacted)).filter((s) => !held.has(s.value))
+}
+
+// Whether a value the key rule removes is learned for the session (work
+// queue e72; reviews of bbaa9d8, 0228a04 and acea47b). All of:
+// - the key the engine matched names a secret: its last part is one of
+//   SECRET_WORD, or two parts make a SECRET_PAIR (`secretKey`), after a
+//   trailing number or version (`DB_PASSWORD_2`, `API_TOKEN_V2`); not a flag
+//   (`is_secret`, `has_password`), not a token that is a cursor or a request
+//   id (`NextToken`, `PaginationToken`, `csrf_token`), not a checksum, hash
+//   or digest of one (`checksum/secret`), not a lookup call whose argument
+//   is a name (`getSecret('stripe-key')`), and not a bare `token`, `pass`,
+//   `pwd` or `secret`. A client token is a credential (Vault's
+//   `client_token`); an AWS `ClientToken` idempotency key is learned too, a
+//   recorded limit;
+// - the value is a literal: quoted, or found by a configuration grammar in
+//   text that is not code. In a file of a known language a configuration
+//   line is an assignment (`self.secret_key = rotateKeyV2`);
+// - not a reference (`$TOKEN`, `${DB_PASSWORD}`, `%(password)s`, `%PASSWORD%`,
+//   `#{password}`, `{{ password }}`), an encrypted property (`ENC(...)`,
+//   `enc(...)`, `ENC[...]`, `{cipher}...`, Mule's `![...]`), KMS or Sealed
+//   Secrets ciphertext (`AQICAH...`, `AgB...` of 200 characters or more), an
+//   AWS resource name (`arn:...`), an environment variable's name (founder
+//   decision 2), or a lowercase kebab-case name (`db-password-v2`);
+// - 16 KB at most: a longer one is removed where it stands, never thrown on;
+// - the scanner's own bar (carriedForward, founder decision #5).
+const SECRET_WORD = /^(?:password|passwd|pwd|pass|passphrase|secret|token|apikey)$/
+const SECRET_PAIR = /^(?:api|private|access|secret|encryption|signing)_key$/
+const FLAG = new Set(['is', 'has'])
+const NOT_A_SECRET_TOKEN = new Set([
+  'next',
+  'page',
+  'pagination',
+  'continuation',
+  'cursor',
+  'starting',
+  'sync',
+  'resume',
+  'change',
+  'idempotency',
+  'cancellation',
+  'csrf',
+  'xsrf',
+  'skip',
+  'delta',
+  'paging',
+  'resumption',
+  'after',
+  'scroll',
+  'lock',
+  'etag',
+  'previous',
+  'prev',
+  'continue',
+  'request',
+])
+const CONFIG: ReadonlySet<string> = new Set([
+  'env',
+  'ini',
+  'shell',
+  'yaml',
+  'k8s',
+  'xml',
+  'pgpass',
+  'inner',
+  'pair',
+])
+// A value that names another, never learned: one that starts with `$` or
+// holds `${` or `$(` anywhere (`${DB_PASSWORD:-}`, `$(vault read ...)`), or
+// is wholly a template's placeholder. Conservative: a literal password that
+// starts with `$` is removed where it stands and not carried forward.
+const REFERENCE =
+  /^\$|\$[{(]|^(?:%\([A-Za-z_]\w*\)s|%[A-Za-z_]\w*%|#\{[^{}]*\}|\{\{[^{}]*\}\})$|^ENC\(.*\)$|^ENC\[.*\]$|^\{cipher\}|^enc\(.*\)$|^!\[.*\]$|^arn:|^AQICAH|^AgB[A-Za-z0-9+/]{197,}={0,2}$/
+// A resource's name (`db-password-v2`, `postgresql-password-2`): like
+// decision #5's weak values, removed where it stands, never carried forward.
+const KEBAB = /^[a-z0-9]+(?:-[a-z0-9]+)+$/
+// A key with one of these parts is about a secret, not one (`checksum/secret`).
+const ABOUT_A_SECRET = new Set(['checksum', 'hash', 'digest'])
+// A call that looks a secret up by name: its argument is the name.
+const LOOKUP = new Set(['get', 'fetch', 'read', 'load', 'lookup', 'find'])
+
+export function namesSecret(key: string | undefined): boolean {
+  if (!key) return false
+  const parts = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+  if (parts.some((p) => ABOUT_A_SECRET.has(p)) || LOOKUP.has(parts[0] ?? '')) return false
+  if (parts.length > 1 && /^v?\d+$/.test(parts[parts.length - 1]!)) parts.pop()
+  const last = parts[parts.length - 1]?.replace(/(?<=[a-z])v?\d+$/, '')
+  const prev = parts[parts.length - 2]
+  if (!last || (prev !== undefined && FLAG.has(prev))) return false
+  if (last === 'token' && prev !== undefined && NOT_A_SECRET_TOKEN.has(prev)) return false
+  // A bare `token`, `pass`, `pwd` or `secret` names no secret: `PWD` is the
+  // working directory, a k8s `secret:` names a resource.
+  if (SECRET_WORD.test(last)) return parts.length > 1 || !/^(?:token|pass|pwd|secret)$/.test(last)
+  return prev !== undefined && SECRET_PAIR.test(`${prev}_${last}`)
+}
+
+// Only a token redactFindings wrote, not any value shaped like a placeholder.
+const REDACTION_ONLY = /^(?:__REDACTED_[A-Z0-9_]+__)+$/
+
+/** What stands in a key's value: a slot that is a finding's token keeps it,
+ *  so one secret reads as one token. (When a credential is learned beside the
+ *  token, it is the slot, and the whole takes its own token.) */
+function slotToken(slot: string, known: Destroyed): string {
+  return REDACTION_ONLY.test(slot) ? slot : known.tokenFor(slot)
+}
+
+/** What a key-rule span is learned as, and the slot its token stands in: its
+ *  value, and for an unquoted one also its `&`, `,` or `;` parts that have no
+ *  key of their own or a key that names a secret (`Host=`, `commit=` and the
+ *  like are not credentials). A part holding a finding's token is never
+ *  learned. The slot is the first part when learned, else the first learned
+ *  value. `code`: the text is a file of a known language. */
+function keyedParts(span: ValueSpan, code: boolean): { slot: string; learned: string[] } {
+  const v = span.value
+  const cut = span.quoted ? -1 : v.search(/[&,;]/)
+  const core = cut > 0 ? v.slice(0, cut) : v
+  if (
+    !namesSecret(span.key) ||
+    !(span.quoted || (!code && CONFIG.has(span.grammar ?? ''))) ||
+    v.length > MAX_VALUE ||
+    REFERENCE.test(v.trim()) ||
+    KEBAB.test(v) ||
+    referenceName(v, 'password-assignment') ||
+    referenceName(v.replace(/_V(\d+)$/, '_$1'), 'password-assignment')
+  )
+    return { slot: core, learned: [] }
+  const parts =
+    cut > 0
+      ? v.split(/[&,;]/).flatMap((x) => {
+          const pair = /^([A-Za-z_][\w.-]*)=(.*)$/s.exec(x)
+          // A part with a key of its own is learned only when that key names a secret.
+          return pair ? (namesSecret(pair[1]) ? [pair[2]!] : []) : [x]
+        })
+      : []
+  const learned = [...new Set([core, v, ...parts])].filter(
+    (x) => !x.includes('__REDACTED_') && carriedForward('password-assignment', x)
+  )
+  return { slot: learned.includes(core) ? core : (learned[0] ?? core), learned }
+}
+
+/** A text's key-rule removal, worked out once: the text with its findings
+ *  removed under their tokens, and the values of credential-named keys in it
+ *  that are not names the map holds. applyMap takes it from the learning
+ *  pass while the text and the map are as they were. */
+export type Keyed = { redacted: string; spans: ValueSpan[] }
+
+function keyedOf(text: string, scan: ScanResult, map: SymbolMap, known: Destroyed): Keyed {
+  const redacted = redactFindings(text, scan, namesOf(readableView(map)), (core) =>
+    known.tokenFor(core)
+  )
+  return { redacted, spans: keyedSpans(redacted, namesOf(map)) }
+}
+
+/** `text` with each cut [from, to) replaced by its token (security review
+ *  of 72e1e4c): cuts that overlap are merged under the first one's token,
+ *  and a cut over line breaks is replaced on each of its lines, the breaks
+ *  and each line's indentation kept, so the text keeps its line count. */
+export function replaceCuts(text: string, cuts: [number, number, string][]): string {
+  const merged: [number, number, string][] = []
+  for (const c of [...cuts].sort((x, y) => x[0] - y[0] || y[1] - x[1])) {
+    const last = merged[merged.length - 1]
+    if (last && c[0] < last[1]) last[1] = Math.max(last[1], c[1])
+    else merged.push([...c])
+  }
+  let out = ''
+  let at = 0
+  for (const [from, to, token] of merged) {
+    const piece = text
+      .slice(from, to)
+      .split('\n')
+      .map((p, i) => (i > 0 ? p.replace(/^(\s*)\S[\s\S]*$/, `$1${token}`) : p === '' ? p : token))
+      .join('\n')
+    out += text.slice(at, from) + piece
+    at = to
+  }
+  return out + text.slice(at)
+}
+
+/** Spec 074 pass 2: the key rule over one file's run of search lines, read
+ *  as that file's own text (`code`: a file of a known language), so a key on
+ *  one line and its value on the next are one span. Each key-rule value is
+ *  replaced where it stands, under its own token as a search line's is,
+ *  except one the per-line masking reads itself: on one line, and found by
+ *  the key rule on that line as printed (`prefixes`: each line's search
+ *  prefix) at the same place with the same value - replaced here, the line
+ *  would be read again differently. Where the line as printed reads an
+ *  overlapping value another way, the two together are replaced, so neither
+ *  reading shows a part the other hides. `everywhere` (the key is the
+ *  file's name) replaces every value. The scanner's findings are left to the
+ *  per-line masking.
+ *  `learned`: the values CE #204's rules carry forward (keyedParts), from
+ *  every span. */
+export function keyedRun(
+  text: string,
+  map: SymbolMap,
+  known: Destroyed,
+  code: boolean,
+  fileKind?: FileKind,
+  everywhere = false,
+  prefixes: readonly string[] = []
+): { text: string; learned: string[] } {
+  const scan = scanSecrets(text, 'redact', fileKind ? { fileKind } : {})
+  const cuts: Cut[] = []
+  const redacted = redactFindings(
+    text,
+    scan,
+    namesOf(readableView(map)),
+    (core) => known.tokenFor(core),
+    cuts
+  )
+  // A position in the redacted text, in the text: one inside a token is the
+  // start (or the end) of what the token replaced.
+  const original = (pos: number, end: boolean) => {
+    let delta = 0
+    for (const [rs, re, os, oe] of cuts) {
+      if (end ? pos <= rs : pos < rs) break
+      if (end ? pos <= re : pos < re) return end ? oe : os
+      delta = oe - re
+    }
+    return pos + delta
+  }
+  const starts = lineStarts(text)
+  /** What to replace for [from, to): null when the per-line masking finds
+   *  that very span itself (security review of bafafe8: by place and value,
+   *  never by the key's text on the line); else it, widened over every span
+   *  the line as printed reads overlapping it. */
+  const extent = (from: number, to: number): [number, number] | null => {
+    const value = text.slice(from, to)
+    if (value.includes('\n')) return [from, to] // replaced on each line (replaceCuts)
+    let n = starts.length - 1
+    while (starts[n]! > from) n--
+    const start = starts[n]!
+    const end = text.indexOf('\n', start)
+    const prefix = prefixes[n] ?? ''
+    const body = text.slice(start, end === -1 ? undefined : end)
+    let [a, b] = [from, to]
+    for (const s of credentialsAmong(valueSpans(prefix + body))) {
+      const [sa, sb] = [start + Math.max(0, s.start - prefix.length), start + s.end - prefix.length]
+      if (sa === from && s.value === value) return null
+      if (sa < to && sb > from) [a, b] = [Math.min(a, sa), Math.max(b, sb)]
+    }
+    return [a, b]
+  }
+  const learned: string[] = []
+  // Every cut first, then merged (security review of 72e1e4c: one that only
+  // partly overlaps the cut before it was dropped).
+  const replace: [number, number, string][] = []
+  for (const span of keyedSpans(redacted, namesOf(map))) {
+    learned.push(...keyedParts(span, code).learned)
+    const from = original(span.start, false)
+    const to = original(span.end, true)
+    const cut = everywhere ? ([from, to] as [number, number]) : extent(from, to)
+    if (cut) replace.push([cut[0], cut[1], known.tokenFor(span.value)])
+  }
+  return { text: replaceCuts(text, replace), learned }
+}
+
+/** Each text's scan and key-rule removal, from the pass that learns from it,
+ *  for its masking to reuse. */
+export type Prepared = Map<
+  string,
+  { scan: ScanResult; keyed: Keyed; code: boolean; fileKind: FileKind | undefined }
+>
+
 /** Every value the scans of a whole result destroy, so that a secret found in
  *  one string of it (a Grep line, a field) is removed from all of them
- *  (security review of 75fe4c0). */
+ *  (security review of 75fe4c0). `known` numbers the tokens, `prepared`
+ *  keeps each text's work for its masking, `code`: the texts are a file of a
+ *  known language. */
 export function destroyedValues(
   texts: readonly string[],
   map: SymbolMap = {},
   scan?: ScanResult,
-  fileKind?: FileKind
+  fileKind?: FileKind,
+  options: { code?: boolean; known?: Destroyed; prepared?: Prepared; keyed?: boolean } = {}
 ): string[] {
   const values = new Set<string>()
-  const options = fileKind ? { fileKind } : {}
-  for (const text of texts)
-    for (const value of learnable(text, scan ?? scanSecrets(text, 'redact', options), map))
-      values.add(value)
+  const scanOptions = fileKind ? { fileKind } : {}
+  const known = options.known ?? new Destroyed()
+  const code = options.code ?? false
+  for (const text of texts) {
+    const found = scan ?? scanSecrets(text, 'redact', scanOptions)
+    for (const value of learnable(text, found, map)) values.add(value)
+    if (options.keyed === false) continue
+    const keyed = keyedOf(text, found, map, known)
+    options.prepared?.set(text, { scan: found, keyed, code, fileKind })
+    for (const span of keyed.spans)
+      for (const value of keyedParts(span, code).learned) values.add(value)
+  }
   return [...values]
 }
 
@@ -887,6 +1215,21 @@ function periodOf(value: string): number {
   return value.length - (border[value.length - 1] ?? 0)
 }
 
+// Spec 078 R3: a removed credential's slices. 16 characters of a value with
+// letters and digits only is high-entropy enough that a chance match in
+// other text is negligible; a name is held to 12.
+const WINDOW = 16
+const NAME_WINDOW = 12
+/** Letters and digits only, lower case: the form two copies of a value share
+ *  whatever separators or case they were printed with. An escape sequence
+ *  written as text (`\\n`, `\\x0a`, `\\u000a`) is a separator too (review
+ *  round 1 item 7): its letters would split a window. */
+const compact = (text: string) =>
+  text
+    .replace(/\\(?:[ntr0]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})/g, '')
+    .replace(/[^A-Za-z0-9]+/g, '')
+    .toLowerCase()
+
 /** The credentials a session has destroyed, held in memory only, each with
  *  one token: the same secret reads as the same token everywhere, two
  *  secrets as two (review of 8aed5e8). Numbered from 1001 so they stay apart
@@ -897,6 +1240,12 @@ export class Destroyed {
   private sweep = new Map<string, number>()
   private list: string[] | null = []
   private next = 1001
+  /** Spec 078 R3: every 16- and 12-character window of each learned value of
+   *  16 or more letters and digits, compacted, forwards and reversed. */
+  private windows16 = new Set<string>()
+  private windows12 = new Set<string>()
+  /** Grows whenever a value with windows is learned. */
+  version = 0
   learn(values: readonly string[]): void {
     // Every value is kept, one too long to search for by its bounded prefix;
     // then a too-long one fails the text that holds it (the caller withholds
@@ -909,8 +1258,40 @@ export class Destroyed {
       this.tokenFor(v)
       this.sweep.set(v, periodOf(v))
       this.list = null
+      const c = compact(v)
+      if (c.length >= WINDOW) {
+        for (const form of [c, [...c].reverse().join('')]) {
+          for (let i = 0; i + WINDOW <= form.length; i++)
+            this.windows16.add(form.slice(i, i + WINDOW))
+          for (let i = 0; i + NAME_WINDOW <= form.length; i++)
+            this.windows12.add(form.slice(i, i + NAME_WINDOW))
+        }
+        this.version++
+      }
     }
     if (tooLong) throw new Error('a destroyed credential too long to remove safely')
+  }
+  /** Whether `text` holds 16 characters of a learned value in another form:
+   *  separators or case changed, sliced, reversed, or base64/hex encoded
+   *  (spec 078 FR-005). Linear in the text. */
+  reshaped(text: string, runs?: () => readonly string[]): boolean {
+    if (this.windows16.size === 0) return false
+    // Compaction joins a column and drops separators; reversed windows are
+    // in the set: only the encoded runs need decoding (`runs`: done already).
+    for (const form of [text, ...(runs ? runs() : decodedRuns(text))]) {
+      const c = compact(form)
+      for (let i = 0; i + WINDOW <= c.length; i++)
+        if (this.windows16.has(c.slice(i, i + WINDOW))) return true
+    }
+    return false
+  }
+  /** Whether a name shares 12 characters with a learned value (FR-006). */
+  sharesWindow(name: string): boolean {
+    if (this.windows12.size === 0) return false
+    const c = compact(name)
+    for (let i = 0; i + NAME_WINDOW <= c.length; i++)
+      if (this.windows12.has(c.slice(i, i + NAME_WINDOW))) return true
+    return false
   }
   /** A name that holds one of these credentials, with the placeholder it is
    *  masked by this session: replaced whole before the credential inside it is
@@ -994,6 +1375,14 @@ export function applyMap(
     /** The file's kind (engine spec 013 R19): its credentials are redacted
      *  here, in place, and only learned when strong (decision 5). */
     fileKind?: FileKind
+    /** The text is a file of a known language: a key's unquoted value on a
+     *  configuration-shaped line is code, not learned. */
+    code?: boolean
+    /** The learning pass's work on this very text and map (destroyedValues). */
+    keyed?: Keyed
+    /** false: a key's value is removed under its own token, never learned
+     *  (a Grep line). */
+    learn?: boolean
   } = {}
 ): string {
   // Already scanned for credentials as written (a field the guard masked
@@ -1014,31 +1403,28 @@ export function applyMap(
   // left as written now, so a credential that is one is redacted (code review).
   const shown = readableView(map)
   known.learn(learnable(text, scan, shown))
-  const names = namesOf(shown)
-  let redacted = ''
-  let at = 0
-  for (const { start, matched, end, type } of destroyedSpans(text, scan)) {
-    if (start < at) continue
-    const core = text.slice(start, matched)
-    if (HEURISTIC.has(type) && (names.has(core) || referenceName(core, type))) continue
-    redacted += text.slice(at, start) + known.tokenFor(core)
-    at = end
-  }
-  redacted += text.slice(at)
+  const keyed = options.keyed ?? keyedOf(text, scan, map, known)
+  let redacted = keyed.redacted
   // The value of a credential-named key - one CONTAINS a credential word -
   // whole, up to its delimiter, whatever the map holds (security review: with
   // an empty map nothing was written over `DB_PASSWORD=sunshine`). A map name
   // keeps its placeholder (withCredentialWords); any other value is removed
   // one-way. Only `$NAME` and `${NAME}` are references: `DB_PASSWORD=
-  // ADMIN_PASSWORD` is a value (round 3). Not learned: the same word
+  // ADMIN_PASSWORD` is a value (round 3). A strong one under a key that
+  // names a secret is learned for the session (keyedParts); a weak one
   // elsewhere is an ordinary word.
-  const held = namesOf(map)
   let unvalued = ''
-  at = 0
-  for (const { start, end, value } of credentialsAmong(valueSpans(redacted))) {
-    if (held.has(value)) continue
-    unvalued += redacted.slice(at, start) + known.tokenFor(value)
-    at = end
+  let at = 0
+  for (const span of keyed.spans) {
+    const { slot, learned } = keyedParts(span, options.code ?? false)
+    if (options.learn !== false) known.learn(learned)
+    // The whole value goes, as before; a slot that is already a finding's
+    // token keeps that token, so one secret reads as one token.
+    // A text the key rule learns nothing from (a Grep line) is masked as
+    // before e72: the whole value under its own token.
+    const token = options.learn === false ? known.tokenFor(span.value) : slotToken(slot, known)
+    unvalued += redacted.slice(at, span.start) + token
+    at = span.end
   }
   redacted = unvalued + redacted.slice(at)
   // Every credential the session has destroyed, wherever it stands as a word.
@@ -1088,25 +1474,17 @@ function keywordIn(name: string, ctx: MaskContext): boolean {
   return languages.some((language) => isKeyword(name, language))
 }
 
-// Custom-rule patterns run on the engine's linear-time matcher, compiled once
-// per pattern (a teammate's pattern cannot freeze the guard; spec 065), and
-// draw on the invocation's budget. Once it is spent no rule keeps a name
-// readable and every name a replace rule might match is masked: the engine's
-// direction (security review).
-const ruleMatchers = new Map<string, RuleMatcher | null>()
+// Custom-rule patterns run on the engine's own matcher (safeMatch), with its
+// compile charge and its cap of MAX_RULES per budget (spec 085 R2-17: the
+// guard had a cache and loop of its own that missed both). Once the budget is
+// spent no rule keeps a name readable and every name a replace rule might
+// match is masked: the engine's direction (security review).
 function ruleMatches(name: string, ctx: MaskContext, type: CustomRule['type']): boolean {
   if (!ctx.rules?.length) return false
-  const stopped = () => ctx.budget?.spent === true && ctx.rules!.some((r) => r.type === type)
+  const budget = ctx.budget ?? ruleBudget()
+  const stopped = () => budget.spent && ctx.rules!.some((r) => r.type === type)
   if (stopped()) return type === 'replace'
-  const hit = ctx.rules.some((r) => {
-    if (r.type !== type) return false
-    let m = ruleMatchers.get(r.pattern)
-    if (m === undefined) {
-      if (ruleMatchers.size > 1000) ruleMatchers.clear()
-      ruleMatchers.set(r.pattern, (m = compileRulePattern(r.pattern)))
-    }
-    return m?.test(name, ctx.budget) ?? false
-  })
+  const hit = ctx.rules.some((r) => r.type === type && safeMatch(r.pattern, name, budget))
   return stopped() ? type === 'replace' : hit
 }
 
@@ -1261,4 +1639,114 @@ export function restoreArgs(
     altered: r.report.altered,
     resolved: r.report.resolved,
   }
+}
+
+// ── spec 078: encoded copies (research R2 option A, R3) ──────────────────────
+
+const BASE64_RUN = /[A-Za-z0-9+/_-]{16,}={0,2}/g
+// Hex digit pairs, optionally spaced or on several lines (xxd -p, od -tx1).
+const HEX_RUN = /[0-9a-fA-F]{2}(?:[ \t\r\n]*[0-9a-fA-F]{2}){7,}/g
+
+const UTF8 = new TextDecoder('utf-8', { fatal: false })
+/** Decoded bytes as text, never judged as a whole: a name padded with binary
+ *  bytes still reads as a word between replacement characters (security
+ *  review of the encoded-name check). */
+function asText(bytes: string): string {
+  const out = new Uint8Array(bytes.length)
+  for (let i = 0; i < bytes.length; i++) out[i] = bytes.charCodeAt(i)
+  return UTF8.decode(out)
+}
+
+function decodeBase64(run: string): string | null {
+  const plain = run.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '')
+  if (plain.length % 4 === 1) return null
+  try {
+    return asText(atob(plain + '='.repeat((4 - (plain.length % 4)) % 4)))
+  } catch {
+    return null
+  }
+}
+
+function decodeHex(run: string): string | null {
+  const digits = run.replace(/\s+/g, '')
+  let out = ''
+  for (let i = 0; i + 1 < digits.length; i += 2)
+    out += String.fromCharCode(parseInt(digits.slice(i, i + 2), 16))
+  return asText(out)
+}
+
+/** The forms a text can carry a copy of a name in that masking does not
+ *  read: base64, base64url and hex runs decoded (lines of a wrapped run
+ *  joined first), each line reversed, and a column of 4 or more lines of 1-3
+ *  characters joined. Linear in the text. */
+export function encodedForms(text: string, runs?: readonly string[]): string[] {
+  const lines = text.split('\n')
+  const out = runs ? [...runs] : decodedRuns(text, lines)
+  out.push(lines.map((l) => [...l].reverse().join('')).join('\n'))
+  let column: string[] = []
+  for (const line of [...lines, '']) {
+    const l = line.replace(/\r$/, '')
+    if (l.length >= 1 && l.length <= 3) column.push(l)
+    else {
+      if (column.length >= 4) out.push(column.join(''))
+      column = []
+    }
+  }
+  return out
+}
+
+/** The base64, base64url and hex runs of a text, decoded. */
+export function decodedRuns(text: string, lines = text.split('\n')): string[] {
+  // The whole text, however long: every step below is linear, and a shell's
+  // output reaches the guard already capped by Claude Code.
+  const out: string[] = []
+  // A wrapped base64 run (base64's 76 columns) is one run: whole lines of
+  // base64 characters joined, line by line (a regex across lines
+  // backtracks quadratically on a long run).
+  const joined: string[] = []
+  for (const line of lines) {
+    const l = line.replace(/\r$/, '')
+    const whole = /^[A-Za-z0-9+/_-]+={0,2}$/.test(l)
+    const last = joined.length - 1
+    if (whole && last >= 0 && joined[last]!.length >= 16 && !/=$/.test(joined[last]!))
+      joined[last] += l
+    else joined.push(whole ? l : '')
+  }
+  for (const source of [text, ...joined.filter((j) => j.length > 76)])
+    for (const m of source.matchAll(BASE64_RUN)) {
+      const d = decodeBase64(m[0])
+      if (d !== null) out.push(d)
+    }
+  for (const m of text.matchAll(HEX_RUN)) {
+    const d = decodeHex(m[0])
+    if (d !== null) out.push(d)
+  }
+  return out
+}
+
+const nameSets = new WeakMap<SymbolMap, ReadonlySet<string>>()
+/** A masked name of 4 or more characters that one of `text`'s encoded forms
+ *  holds, or null. Readable ordinary words (spec 064) are not masked, so
+ *  they are not looked for; no case-folding (FR-018a). */
+export function encodedName(
+  text: string,
+  map: SymbolMap,
+  runs?: () => readonly string[]
+): string | null {
+  const view = readableView(map)
+  let names = nameSets.get(view)
+  if (!names) {
+    names = new Set([...namesOf(view)].filter((n) => n.length >= 4))
+    nameSets.set(view, names)
+  }
+  if (names.size === 0) return null
+  // shortcut: names are matched as whole words of the decoded text, so one
+  // glued to other word characters is missed; upgrade to a substring
+  // automaton if that is shown to matter.
+  for (const form of encodedForms(text, runs?.()))
+    for (const word of form.split(/[^A-Za-z0-9_$.\-/]+/)) {
+      if (names.has(word)) return word
+      for (const piece of word.split(/[.\-/]+/)) if (names.has(piece)) return piece
+    }
+  return null
 }

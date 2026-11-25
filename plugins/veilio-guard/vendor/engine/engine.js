@@ -1,8 +1,10 @@
 import { credentialsAmong, isOrdinaryWord, valueSpans } from './ordinaryWords.js';
 import { isEngineBase } from './rule-checks.js';
-import { compileRulePattern, ruleBudget, } from './rule-pattern.js';
+import { compileRuleProgram, ruleBudget, } from './rule-pattern.js';
 import { classKeywordsFor, commentSyntaxFor, fnKeywordsFor, isKeyword, describeLanguage, guessLanguage, } from './languages.js';
 import { credentialSpans, detectSecrets, hasBlockingSecrets, previewSecret, redactionTokensOf, scanSecrets, fileKindOf, } from './secrets.js';
+import { lineIndex, positionOf } from './lines.js';
+import { languageOfPath } from './imports.js';
 import { PRODUCT_NAME, REDACTION_PREFIX } from './product.js';
 import { blankSpans, inSpan, traceSpans } from './traces.js';
 import { isLocalTag, isRolePlaceholder, isSaneBlock, localBaseOf, MAX_PLACEHOLDER_NUMBER, teamBaseOf, usedInBlock, } from './localFamily.js';
@@ -162,7 +164,273 @@ function isModuleSpecifierContext(code, quotePos) {
 // `default:// note`, a label or an object key followed by a comment must stay
 // a comment. The scheme must not be the tail of a longer word.
 const URL_SCHEME_BEFORE = /(?<![A-Za-z0-9_$])(?:file|https?|wss?|s?ftps?|ssh|git|svn):$/;
-function tokenizeForMasking(code, language = DEFAULT_LANGUAGE) {
+// After one of these words a `/` opens a regex literal, not a division.
+const REGEX_AFTER_WORD = /(?:^|[^\w$])(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
+/** `[true, end]` for the regex literal whose `/` is at `at`; `[false, -1]` when
+ *  that `/` is a division; `[false, lineEnd]` when no regex closes on the line.
+ *  A `/` after a name, a number, a string, `)`, `]`, a postfix `++`/`--` or a
+ *  `<` (a JSX closing tag, `</div>`) divides; anywhere else it opens a regex,
+ *  which ends on the line it began on.
+ *  shortcut: `)` and `}` are guessed (`if (x) /re/` reads as division, a `/`
+ *  after an object literal as a regex); a real parser would know. */
+function regexLiteralEnd(code, at, ignoreGuess = false) {
+    let j = at - 1;
+    if (ignoreGuess)
+        j = -1;
+    while (j >= 0 && /\s/.test(code[j]))
+        j--;
+    if (j >= 0 && (code[j] === '<' || (/[+-]/.test(code[j]) && code[j - 1] === code[j])))
+        return [false, -1];
+    if (j >= 0 &&
+        /[\w$)\]'"`]/.test(code[j]) &&
+        !REGEX_AFTER_WORD.test(code.slice(Math.max(0, j - 10), j + 1)))
+        return [false, -1];
+    let inClass = false;
+    for (let k = at + 1; k < code.length; k++) {
+        const ch = code[k];
+        if (ch === '\n' || ch === '\r')
+            return [false, k];
+        if (ch === '\\') {
+            // Not past a line break: a regex literal never spans lines, escaped or not.
+            if (code[k + 1] !== '\n' && code[k + 1] !== '\r')
+                k++;
+        }
+        else if (ch === '[')
+            inClass = true;
+        else if (ch === ']')
+            inClass = false;
+        else if (ch === '/' && !inClass) {
+            k++;
+            while (k < code.length && /[a-z]/i.test(code[k]))
+                k++;
+            return [true, k];
+        }
+    }
+    return [false, code.length];
+}
+/** Heredoc ids a pass searches for at most; past it, a heredoc reads as before.
+ *  shortcut: a file with more distinct ids than this is not seen in real code;
+ *  an index of terminator lines would lift the cap. */
+const MAX_HEREDOC_IDS = 100;
+/** Words after which a bare `%` starts an expression in Ruby: keywords and the
+ *  output methods real code calls with a literal (`puts %|x|`). A supplement:
+ *  any identifier and a space count too (rubyBarePercentOpens). */
+const RUBY_LITERAL_AFTER = new Set([
+    'return',
+    'puts',
+    'print',
+    'p',
+    'pp',
+    'raise',
+    'yield',
+    'if',
+    'unless',
+    'elsif',
+    'while',
+    'until',
+    'when',
+    'case',
+    'in',
+    'then',
+    'else',
+    'do',
+    'and',
+    'or',
+    'not',
+    'begin',
+]);
+/**
+ * Whether a bare `%` at `at`, with the delimiter after it, opens a literal as
+ * Ruby's lexer reads it (spec 085 R2-11, security review rounds 2 and 3):
+ * - at an expression start - a line start, after `=`, `(`, `,`, `[`, `{`, `;`,
+ *   an operator, or a keyword of RUBY_LITERAL_AFTER - with any delimiter;
+ * - after any other identifier and a space (the ambiguous first argument),
+ *   when the delimiter is not `=` and the character after it is not a space;
+ * - never right after an operand (`a%b`, `f(x) %|y|`): that is modulo.
+ * When unsure it opens: a literal is masked as a string, never read as a comment.
+ */
+function rubyBarePercentOpens(code, at) {
+    let j = at - 1;
+    while (j >= 0 && (code[j] === ' ' || code[j] === '\t'))
+        j--;
+    if (j < 0 || code[j] === '\n' || code[j] === '\r')
+        return true;
+    const before = code[j];
+    if (/[=([{,;+\-*/<>&|!?:~^%]/.test(before))
+        return true;
+    if (j === at - 1 || !/\w/.test(before))
+        return false;
+    let k = j;
+    while (k >= 0 && /\w/.test(code[k]))
+        k--;
+    if (RUBY_LITERAL_AFTER.has(code.slice(k + 1, j + 1)))
+        return true;
+    const delimiter = code[at + 1];
+    const next = code[at + 2];
+    return delimiter !== '=' && next !== undefined && !/\s/.test(next);
+}
+function literalEnd(code, at, kind, memo) {
+    if (code[at] === '<' && code.startsWith('<<', at)) {
+        const head = kind === 'php'
+            ? /<<<[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\r?\n/y
+            : /<<([~-]?)(["'`]?)([A-Z_][A-Za-z0-9_]*)\2/y;
+        head.lastIndex = at;
+        const m = head.exec(code);
+        if (!m)
+            return -1;
+        const id = kind === 'php' ? m[2] : m[3];
+        const indented = kind === 'php' || m[1] !== '';
+        const key = `${indented ? '~' : ''}${id}`;
+        // The body starts on the next line; the terminator is the first line after
+        // it that is the id (PHP: followed by a non-word; Ruby: alone).
+        const body = code.indexOf('\n', head.lastIndex - 1) + 1;
+        if (body === 0)
+            return -1;
+        const known = memo.terminators.get(key);
+        if (known !== undefined && (known === -1 || known >= body))
+            return known;
+        if (known === undefined && memo.terminators.size >= MAX_HEREDOC_IDS)
+            return -1;
+        const terminator = new RegExp(`^${indented ? '[ \\t]*' : ''}${id}${kind === 'php' ? '\\b' : '[ \\t]*$'}`, 'gm');
+        terminator.lastIndex = body;
+        const found = terminator.exec(code);
+        const end = found ? found.index + found[0].length : -1;
+        memo.terminators.set(key, end);
+        return end;
+    }
+    if (kind === 'ruby' && code[at] === '%') {
+        // A letter form (`%w(`, `%q[`) with any non-word, non-space delimiter, or a
+        // bare `%` where Ruby's lexer opens one (rubyBarePercentOpens); never `% `,
+        // nor a `%` right after an operand (security review rounds 1-3).
+        const m = /%(?:[qQwWiIrsx][^\w\s]|([^\w\s]))/y;
+        m.lastIndex = at;
+        const found = m.exec(code);
+        if (found === null || /[\w)\]]/.test(code[at - 1] ?? ''))
+            return -1;
+        if (found[1] !== undefined && !rubyBarePercentOpens(code, at))
+            return -1;
+        const open = found[0].slice(-1);
+        if (memo.unclosed.has(open))
+            return -1;
+        const close = { '(': ')', '[': ']', '{': '}', '<': '>' }[open] ?? open;
+        let depth = 1;
+        for (let k = m.lastIndex; k < code.length; k++) {
+            if (code[k] === '\\')
+                k++;
+            else if (code[k] === close && --depth === 0)
+                return k + 1;
+            else if (code[k] === open && open !== close)
+                depth++;
+        }
+        // One that never closes: a later one of that delimiter reads as before too.
+        memo.unclosed.add(open);
+        return -1;
+    }
+    return -1;
+}
+/** The offset just past the template literal that opens at `at`, following
+ *  its `${ }`: a template or a quoted string inside one ends nothing outside
+ *  it, and neither does a comment there. -1 when it never closes (spec 093).
+ *  shortcut: a regex literal inside `${ }` is read as code, so a quote, brace
+ *  or backtick in one miscounts; a lexer with state fixes it. */
+function templateEnd(code, at) {
+    // One entry per open `${`: the `{` still open inside it.
+    const open = [];
+    let inText = true;
+    for (let i = at + 1; i < code.length; i++) {
+        const c = code[i];
+        if (c === '\\')
+            i++;
+        else if (inText) {
+            if (c === '`') {
+                if (open.length === 0)
+                    return i + 1;
+                inText = false;
+            }
+            else if (c === '$' && code[i + 1] === '{') {
+                open.push(0);
+                inText = false;
+                i++;
+            }
+        }
+        else if (c === '`')
+            inText = true;
+        else if (c === '{')
+            open[open.length - 1]++;
+        else if (c === '}') {
+            if (open[open.length - 1] === 0) {
+                open.pop();
+                inText = true;
+            }
+            else
+                open[open.length - 1]--;
+        }
+        else if (c === '/' && code[i + 1] === '*') {
+            const close = code.indexOf('*/', i + 2);
+            if (close === -1)
+                return -1;
+            i = close + 1;
+        }
+        else if (c === '/' && code[i + 1] === '/') {
+            while (i + 1 < code.length && code[i + 1] !== '\n')
+                i++;
+        }
+        else if (c === '"' || c === "'") {
+            // '…' and "…" end at their quote or, unterminated, at the line break.
+            for (i++; i < code.length && code[i] !== c && code[i] !== '\n'; i++)
+                if (code[i] === '\\')
+                    i++;
+        }
+    }
+    return -1;
+}
+/** A line terminator other than `\n` at `at`: a `\r` no `\n` follows, U+2028, U+2029. */
+function endsLine(code, at) {
+    const c = code[at];
+    return c === '\u2028' || c === '\u2029' || (c === '\r' && code[at + 1] !== '\n');
+}
+// The first word of a Python `def` or `class` header.
+const HEADER_START = /(?:async[ \t]+def|def|class)(?![\w$])/y;
+// A text that begins with a triple-quoted literal: read as a module's
+// docstring. A fragment cut out of a file cannot tell an opening quote from a
+// closing one; set this to false to read it as a string instead.
+const TEXT_MAY_START_WITH_DOCSTRING = true;
+// A markdown fence line: three or more backticks or tildes at a line start.
+const FENCE_LINE = /[ \t]*(?:`{3,}|~{3,})[^\n]*/y;
+const READ_EVERY_OPENER = [];
+/** File kinds that are not source code: a glob there (`build/*`, `src/**`) or
+ *  a `//` in a path is text, never a comment. */
+const NOT_SOURCE = new Set(['shell', 'yaml', 'dotenv', 'ini', 'text']);
+/** The comment openers that open nothing in this text. `//` and `/*` are
+ *  comments of some languages only, and reading one where it is none leaves
+ *  the rest of the line, or of the file, as written:
+ *  - in a shell script, a Dockerfile, YAML, `.env`, INI and plain-text files
+ *    neither opens a comment, whatever language is named with the file;
+ *  - where the language is only detected (none named, and no file extension
+ *    that names one) `/*` opens none; `//` ends with its line and still does.
+ *  The tokenizer reads such a run as code of the same extent, so nothing
+ *  after it is read differently. Masking only: restore reads as before. */
+function plainReading(opts) {
+    const kind = opts.fileKind ?? (opts.path ? fileKindOf(opts.path) : undefined);
+    if (kind && NOT_SOURCE.has(kind))
+        return ['//', '/*'];
+    const named = (opts.language ?? 'auto') !== 'auto' || (opts.path && languageOfPath(opts.path));
+    return named ? READ_EVERY_OPENER : ['/*'];
+}
+/** `forRestore`: the reading restore's JSDoc search needs, for code that may sit
+ *  in a markdown answer. Masking does not ask for it, and reads as it always did
+ *  except for a regex literal holding a comment opener, which is code there too.
+ *  - A regex literal is code, so a quote or comment opener inside it starts nothing.
+ *  - A fence line in code is code: its backticks open no template literal. One
+ *    inside a comment is part of it.
+ *  - A quote that never closes (a stray backtick in prose), or that reaches a
+ *    fence line first, opens nothing; neither does a later one of that quote
+ *    character before the end, or before that fence line.
+ *    shortcut: two stray backticks still pair up, and a `~~~` line inside a
+ *    template literal ends it, which flips which backticks open and close
+ *    until the next fence line; only a parser of the prose around the code
+ *    could tell them apart. */
+function tokenizeForMasking(code, language = DEFAULT_LANGUAGE, forRestore = false, plain = READ_EVERY_OPENER) {
     const syntax = commentSyntaxFor(language);
     const segments = [];
     let buf = '';
@@ -175,26 +443,99 @@ function tokenizeForMasking(code, language = DEFAULT_LANGUAGE) {
     };
     const startsWithAt = (token, at) => code.startsWith(token, at);
     let i = 0;
+    let noRegexBefore = -1;
+    let templateWork = 0;
+    const literalMemo = { terminators: new Map(), unclosed: new Set() };
+    // Block closers that do not occur again before the end of the text.
+    const neverClosed = new Set();
+    // A quote character opens nothing before this offset (see `forRestore`).
+    const proseBefore = new Map();
+    /** The end of the fence line starting at `at`, or -1 when none does. */
+    const fenceEnd = (at) => {
+        FENCE_LINE.lastIndex = at;
+        return FENCE_LINE.test(code) ? FENCE_LINE.lastIndex : -1;
+    };
     const n = code.length;
+    // Where a docstring may stand: at the start of the text, and after the `:`
+    // that closes a `def` or `class` header - until anything but white space
+    // and comments is read. A prefix letter (`f"""`, `r"""`) is such a thing.
+    let docstringPosition = TEXT_MAY_START_WITH_DOCSTRING;
+    // Inside a `def` or `class` header, and how many of its brackets are open.
+    let header = false;
+    let depth = 0;
+    let lineStart = true;
+    /** One character of code, for `docstringPosition`. */
+    const readCode = (c, at) => {
+        if (c === '\n')
+            lineStart = true;
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f')
+            return;
+        if (lineStart) {
+            lineStart = false;
+            // A header goes on over its lines only inside its brackets.
+            if (!header || depth <= 0) {
+                HEADER_START.lastIndex = at;
+                header = HEADER_START.test(code);
+                depth = 0;
+            }
+        }
+        docstringPosition = false;
+        if (!header)
+            return;
+        if (c === '(' || c === '[' || c === '{')
+            depth++;
+        else if (c === ')' || c === ']' || c === '}')
+            depth--;
+        else if (c === ':' && depth === 0) {
+            header = false;
+            docstringPosition = true;
+        }
+    };
+    /** Only white space or a `#` comment stands between `at` and its line's end. */
+    const lineEndsAfter = (at) => {
+        while (at < n && (code[at] === ' ' || code[at] === '\t' || code[at] === '\r'))
+            at++;
+        return at >= n || code[at] === '\n' || code[at] === '#';
+    };
     while (i < n) {
         const c = code[i];
-        // Triple-quoted prose (Python docstrings) is documentation, not data —
-        // treat it as a comment so its sentences survive intact.
-        const doc = syntax.docstring.find((d) => startsWithAt(d, i));
-        if (doc !== undefined) {
-            flush(true);
-            buf += doc;
-            i += doc.length;
-            while (i < n && !startsWithAt(doc, i))
-                buf += code[i++];
-            if (i < n) {
-                buf += doc;
-                i += doc.length;
-            }
-            flush(false);
+        const fence = forRestore && (i === 0 || code[i - 1] === '\n') ? fenceEnd(i) : -1;
+        if (fence !== -1) {
+            buf += code.slice(i, fence);
+            i = fence;
             continue;
         }
-        const lineOpener = syntax.line.find((o) => startsWithAt(o, i));
+        // Triple-quoted prose (Python docstrings) is documentation, not data —
+        // treat it as a comment so its sentences survive intact. Only where a
+        // docstring stands (`docstringPosition`): any other triple-quoted literal
+        // is a string, masked like one - an assigned query, an f-string, an
+        // argument - and so is one that never closes. Restore reads as before.
+        const doc = syntax.docstring.find((d) => startsWithAt(d, i));
+        if (doc !== undefined) {
+            const close = code.indexOf(doc, i + doc.length);
+            const end = close === -1 ? n : close + doc.length;
+            const documentation = forRestore || (docstringPosition && close !== -1 && lineEndsAfter(end));
+            flush(documentation);
+            if (documentation)
+                buf = code.slice(i, end);
+            else
+                segments.push({ text: code.slice(i, end), isComment: false, isString: true });
+            flush(false);
+            docstringPosition = false;
+            lineStart = false;
+            i = end;
+            continue;
+        }
+        if (!forRestore && syntax.heredoc) {
+            const end = literalEnd(code, i, syntax.heredoc, literalMemo);
+            if (end !== -1) {
+                flush(false);
+                segments.push({ text: code.slice(i, end), isComment: false, isString: true });
+                i = end;
+                continue;
+            }
+        }
+        const lineOpener = syntax.line.find((o) => startsWithAt(o, i) && !syntax.notLineOpener?.some((t) => startsWithAt(t, i)));
         if (lineOpener === '//' &&
             syntax.lineBounded.length > 0 &&
             URL_SCHEME_BEFORE.test(code.slice(Math.max(0, i - 16), i))) {
@@ -205,33 +546,112 @@ function tokenizeForMasking(code, language = DEFAULT_LANGUAGE) {
             continue;
         }
         if (lineOpener !== undefined) {
-            flush(true);
-            while (i < n && code[i] !== '\n')
+            // An opener that opens nothing here (`plain`): the same run of text,
+            // read as code. It ends where the comment would, and no quote in it
+            // opens a string, so every string after it is the string it was.
+            const isCode = plain.includes(lineOpener);
+            if (!isCode)
+                flush(true);
+            // To the end of the line, whichever character ends it: a line feed, a
+            // carriage return standing alone, U+2028, U+2029. The `\r` of a CRLF
+            // stays in the comment, and restore reads as before.
+            while (i < n && code[i] !== '\n' && (forRestore || !endsLine(code, i)))
                 buf += code[i++];
-            flush(false);
+            if (!isCode)
+                flush(false);
             continue;
         }
-        const blockPair = syntax.block.find(([open]) => startsWithAt(open, i));
-        if (blockPair !== undefined) {
+        // Ruby's `=begin`/`=end` only at a line start: `state=begin_x(...)` is code.
+        const delimiterAt = (token, at) => startsWithAt(token, at) && (!syntax.blockAtLineStart || at === 0 || code[at - 1] === '\n');
+        const blockPair = syntax.block.find(([open]) => delimiterAt(open, i));
+        if (blockPair !== undefined && !neverClosed.has(blockPair[1])) {
             const [open, close] = blockPair;
-            flush(true);
-            buf += open;
-            i += open.length;
-            while (i < n && !startsWithAt(close, i))
-                buf += code[i++];
-            if (i < n) {
-                buf += close;
-                i += close.length;
+            let end = i + open.length;
+            while (end < n && !delimiterAt(close, end))
+                end++;
+            // An opener with no closer after it opens nothing (`build/*`, a `/*` in
+            // JSX text): what follows is code, and is masked. No later opener of
+            // this pair has a closer either, so none is looked for again (linear).
+            // Restore reads as before.
+            if (end >= n && !forRestore)
+                neverClosed.add(close);
+            else {
+                end = Math.min(n, end + close.length);
+                // As for a line opener: one that opens nothing here is code, whole.
+                const isCode = plain.includes(open);
+                if (!isCode)
+                    flush(true);
+                buf += code.slice(i, end);
+                if (!isCode)
+                    flush(false);
+                i = end;
+                continue;
             }
-            flush(false);
-            continue;
         }
-        if (syntax.quotes.includes(c)) {
+        if ((forRestore || syntax.regexLiterals) && c === '/' && i >= noRegexBefore) {
+            let [closed, end] = regexLiteralEnd(code, i);
+            const holdsOpener = (to) => {
+                const inside = code.slice(i + 1, to);
+                return (syntax.line.some((o) => inside.includes(o)) ||
+                    syntax.block.some(([o]) => inside.includes(o)));
+            };
+            // Spec 085 R2-11: the position guess reads `/` after `)` as a division
+            // (`if (ok(p)) /\/*$/`). A literal that closes on the line and holds a
+            // comment opener is read as code anyway: fail toward code.
+            // Only where the openers are `//` and `/*` (JavaScript, TypeScript): a
+            // Ruby `#` comment after a division often holds a `/` (review).
+            if (!forRestore && !closed && end === -1 && syntax.line.includes('//')) {
+                const [anyway, to] = regexLiteralEnd(code, i, true);
+                if (anyway && holdsOpener(to))
+                    [closed, end] = [true, to];
+                // None closes on this line: no later `/` on it is retried (linear).
+                else if (!anyway)
+                    end = to;
+            }
+            // Masking consumes only a literal that holds a comment opener (spec 085
+            // L7: `/^https?:\/\//`, `/\/*$/`), which it would otherwise read as a
+            // comment; any other literal reads exactly as it always did.
+            if (closed && (forRestore || holdsOpener(end))) {
+                buf += code.slice(i, end);
+                i = end;
+                continue;
+            }
+            // No regex closed before the line end: the rest of the line's `/`s read
+            // as divisions, or a line of them is quadratic. shortcut: a `[` in the
+            // failed scan can hide a later regex's close; a lexer with state fixes it.
+            noRegexBefore = end;
+        }
+        if (syntax.quotes.includes(c) && i >= (proseBefore.get(c) ?? 0)) {
             // Emit the whole string/template literal as its own tagged segment so
             // role classification can tell string words and module specifiers apart.
             // Still maskable (isComment: false); escape handling unchanged.
             flush(false);
+            docstringPosition = false;
+            lineStart = false;
             const isModuleSpecifier = isModuleSpecifierContext(code, i);
+            // A JavaScript template literal runs to its own closing backtick, past
+            // the templates inside its `${ }` (spec 093). One that never closes
+            // reads as before, and costs a scan to the end: past a few such scans'
+            // worth of work the rest reads as before too, or a file of them is
+            // quadratic. Masking only: restore's reading of a markdown answer is
+            // unchanged.
+            const nested = c === '`' && language === 'typescript' && !forRestore && templateWork <= 8 * n
+                ? templateEnd(code, i)
+                : -1;
+            if (nested !== -1) {
+                segments.push({
+                    text: code.slice(i, nested),
+                    isComment: false,
+                    isString: true,
+                    isModuleSpecifier,
+                });
+                i = nested;
+                continue;
+            }
+            if (c === '`')
+                templateWork += n - i;
+            const opened = i;
+            let closed = false;
             let str = c;
             i++;
             const bounded = syntax.lineBounded.includes(c);
@@ -239,6 +659,8 @@ function tokenizeForMasking(code, language = DEFAULT_LANGUAGE) {
                 // An unterminated '…' in a language where it cannot span lines ends at
                 // the line break, which stays outside the string.
                 if (bounded && code[i] === '\n')
+                    break;
+                if (forRestore && !bounded && code[i - 1] === '\n' && fenceEnd(i) !== -1)
                     break;
                 str += code[i];
                 if (code[i] === '\\') {
@@ -248,14 +670,23 @@ function tokenizeForMasking(code, language = DEFAULT_LANGUAGE) {
                     continue;
                 }
                 if (code[i] === c) {
+                    closed = true;
                     i++;
                     break;
                 }
                 i++;
             }
+            if (forRestore && !closed && !bounded) {
+                proseBefore.set(c, i);
+                buf += c;
+                i = opened + 1;
+                continue;
+            }
             segments.push({ text: str, isComment: false, isString: true, isModuleSpecifier });
             continue;
         }
+        if (syntax.docstring.length > 0)
+            readCode(c, i);
         buf += c;
         i++;
     }
@@ -264,8 +695,8 @@ function tokenizeForMasking(code, language = DEFAULT_LANGUAGE) {
 }
 /** Replace comment characters with spaces (newlines kept) so identifier
  *  extraction skips comments while preserving token boundaries and line counts. */
-function blankComments(code, language = DEFAULT_LANGUAGE) {
-    return tokenizeForMasking(code, language)
+function blankComments(code, language, plain) {
+    return tokenizeForMasking(code, language, false, plain)
         .map((s) => (s.isComment ? s.text.replace(/[^\n]/g, ' ') : s.text))
         .join('');
 }
@@ -363,19 +794,20 @@ function summarizeComments(segments) {
 /**
  * How much comment prose this source would send unmasked.
  *
- * `anonymize` returns the same measurement for the text it produced, which is
- * the number to prefer. This entry point exists for the moments after that,
+ * Reads the text as given, with no map: a name `anonymize` would replace in a
+ * comment is counted here. `anonymize` returns the measurement for the text it
+ * produced, which is the number to prefer. This entry point exists for the moments after that,
  * when a manual mark has just moved a name out of a comment — or an unmark has
  * put one back — and the figure on screen would otherwise describe the previous
  * version of the text.
  */
-export function measureCommentExposure(code, language = 'auto') {
+export function measureCommentExposure(code, language = 'auto', where = {}) {
     // `describeLanguage`, not `resolveLanguage`: one path decides the language in
     // this file. The fallback flag is dropped here because the caller already has
     // it from the `anonymize` that produced this text — and it qualifies this
     // number too. A Ruby file read as TypeScript has its `#` comments scanned as
     // code, so the count would be honestly derived and wrong about the file.
-    return summarizeComments(tokenizeForMasking(code, describeLanguage(code, language).language));
+    return summarizeComments(tokenizeForMasking(code, describeLanguage(code, language).language, false, plainReading({ ...where, language })));
 }
 // ─── Role classification ─────────────────────────────────────────────────────
 //
@@ -585,6 +1017,9 @@ function isCallParen(text, pos) {
  *  its strongest observed role. `language` selects the keyword and role-hint
  *  sets; it defaults to TypeScript so standalone callers keep prior behavior. */
 export function classifyIdentifiers(code, language = DEFAULT_LANGUAGE) {
+    return rolesIn(code, language, READ_EVERY_OPENER);
+}
+function rolesIn(code, language, plain) {
     // No prototype: keyed by identifier, and `__proto__` is an identifier.
     const roles = Object.create(null);
     const classKeywords = classKeywordsFor(language);
@@ -595,7 +1030,7 @@ export function classifyIdentifiers(code, language = DEFAULT_LANGUAGE) {
             roles[name] = role;
         }
     };
-    for (const seg of tokenizeForMasking(code, language)) {
+    for (const seg of tokenizeForMasking(code, language, false, plain)) {
         if (seg.isComment)
             continue;
         const regex = /(?<![a-zA-Z0-9_$])([a-zA-Z_$][a-zA-Z0-9_$]*)(?![a-zA-Z0-9_$])/g;
@@ -651,23 +1086,31 @@ export function isPlaceholder(token) {
  * `language` selects the keyword set; it defaults to TypeScript so standalone
  * callers keep prior behavior.
  */
+/** Whether a word is taken as a name at all: longer than two characters, not
+ *  a keyword of the language, not written entirely in capitals, not shaped
+ *  like a placeholder. One rule for code and for a held name in a comment. */
+function isNameShaped(name, language) {
+    return (name.length > 2 &&
+        !isKeyword(name, language) &&
+        !/^[A-Z][A-Z0-9_]*$/.test(name) &&
+        !PLACEHOLDER_TOKEN.test(name));
+}
 export function extractIdentifiers(code, language = DEFAULT_LANGUAGE) {
+    return identifiersIn(code, language, READ_EVERY_OPENER);
+}
+function identifiersIn(code, language, plain) {
     const seen = new Set();
     // Blank out comments first so their prose words are never extracted; strings
     // are left intact (identifiers in them are masked on purpose).
-    const scannable = blankComments(code, language);
+    const scannable = blankComments(code, language, plain);
     // `\b` doesn't treat `$` as a word char, so use explicit negative look-around
     // to capture identifiers like `$myStore` while avoiding partial matches.
     const regex = /(?<![a-zA-Z0-9_$])([a-zA-Z_$][a-zA-Z0-9_$]*)(?![a-zA-Z0-9_$])/g;
     let match;
     while ((match = regex.exec(scannable)) !== null) {
         const name = match[1];
-        if (name.length > 2 &&
-            !isKeyword(name, language) &&
-            !/^[A-Z][A-Z0-9_]*$/.test(name) &&
-            !PLACEHOLDER_TOKEN.test(name)) {
+        if (isNameShaped(name, language))
             seen.add(name);
-        }
     }
     return Array.from(seen).sort((a, b) => b.length - a.length);
 }
@@ -676,15 +1119,68 @@ function isRunnableRule(r) {
 }
 // Custom-rule patterns run on the engine's linear-time matcher, never on
 // RegExp: a teammate's pattern cannot freeze the tool applying it (spec 065).
-// Compiled once per pattern.
-const ruleMatchers = new Map();
-function safeMatch(pattern, name, budget) {
-    let m = ruleMatchers.get(pattern);
+// Compiled once per process, keeping what compiling cost; each budget (one
+// anonymize call, or what a caller shares one budget across) is charged that
+// cost on its first use of the pattern (spec 085 L8, review round 1), so a
+// cached pattern costs a call what a fresh one would, without the work. Only
+// the program is shared: each budget gets matchers of its own, and their
+// memo of answers goes with the budget.
+// A list of whole names (the keep rule) is parsed per call and never kept:
+// it needs no compiling, and may be long (review round 2).
+const compiledRules = new Map();
+/** Patterns kept compiled, at most, and their characters, at most; the least
+ *  recently used goes first. */
+const COMPILED_MAX = 512;
+const COMPILED_CHARS = 128 * 1024;
+let compiledChars = 0;
+const ruleMatchers = new WeakMap();
+/** Rules one call applies, at most; past it the call's rules stop (rulesStopped). */
+const MAX_RULES = 1000;
+/**
+ * Whether a custom rule's `pattern` matches `name`, on the engine's linear
+ * matcher, compile work and matching charged to `budget`, at most MAX_RULES
+ * patterns per budget. Exported so the guard matches exactly as anonymize does
+ * (spec 085 R2-17).
+ */
+export function safeMatch(pattern, name, budget) {
+    // Stopped rules compile nothing more (security review of L8).
+    if (budget.spent)
+        return false;
+    let cache = ruleMatchers.get(budget);
+    if (!cache)
+        ruleMatchers.set(budget, (cache = new Map()));
+    let m = cache.get(pattern);
     if (m === undefined) {
-        m = compileRulePattern(pattern);
-        if (ruleMatchers.size > 1000)
-            ruleMatchers.clear();
-        ruleMatchers.set(pattern, m);
+        // One budget compiles at most MAX_RULES patterns, even shared across calls.
+        if (cache.size >= MAX_RULES) {
+            budget.spent = true;
+            return false;
+        }
+        let compiled = compiledRules.get(pattern);
+        if (compiled) {
+            compiledRules.delete(pattern); // set again: now the most recent
+            compiledRules.set(pattern, compiled);
+        }
+        else {
+            const meter = ruleBudget(Number.MAX_SAFE_INTEGER);
+            const program = compileRuleProgram(pattern, meter);
+            compiled = { make: program?.make ?? null, cost: Number.MAX_SAFE_INTEGER - meter.left };
+            if (program?.compiled !== false) {
+                while (compiledRules.size > 0 &&
+                    (compiledRules.size >= COMPILED_MAX || compiledChars + pattern.length > COMPILED_CHARS)) {
+                    const oldest = compiledRules.keys().next().value;
+                    compiledRules.delete(oldest);
+                    compiledChars -= oldest.length;
+                }
+                compiledRules.set(pattern, compiled);
+                compiledChars += pattern.length;
+            }
+        }
+        budget.left -= compiled.cost;
+        if (budget.left < 0)
+            budget.spent = true;
+        m = compiled.make?.() ?? null;
+        cache.set(pattern, m);
     }
     if (m === null)
         return false;
@@ -753,6 +1249,12 @@ const RESTORE_OPTIONS = optionKeys({ strip: true });
 /** `map` without the entries whose real value is a credential: one that is a
  *  credential on its own, or one the rules found in the text being masked, in
  *  any mode and context (round 3 of the review of #166, finding 1). */
+function placeholderKeyed(map) {
+    const keys = Object.keys(map);
+    return keys.every(isPlaceholder)
+        ? map
+        : Object.fromEntries(keys.filter(isPlaceholder).map((k) => [k, map[k]]));
+}
 function withoutCredentials(map, found) {
     let out = null;
     for (const [placeholder, real] of Object.entries(map)) {
@@ -961,8 +1463,16 @@ function highestRedaction(text, base) {
 function overlapsAny(spans, start, end) {
     return spans.some(([a, b]) => start < b && a < end);
 }
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+/** A whole identifier as the engine extracts one (spec 085 R2-6: what a map
+ *  may hold under an identifier kind). ASCII until spec 082 widens it. */
+export const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 const WORDS = /[A-Za-z_$][\w$]*/g;
+/** A word of a comment that may be a name: ASCII as in code (spec 082), and
+ *  whole only when no letter or digit of any script stands beside it - in
+ *  prose `fooBar` inside `żfooBar` is part of another word. */
+const COMMENT_WORD = /(?<![\p{L}\p{N}_$])[A-Za-z_$][A-Za-z0-9_$]*(?![\p{L}\p{N}_$])/gu;
+/** A placeholder of the string role, in either family. */
+const STRING_ROLE = /^__(?:LOCAL_[A-Z0-9]{6}_)?STR__\d+$/;
 /** The grammar values are read by: the file's kind; a file in a language
  *  the engine reads, a language the caller names, or text that reads as
  *  code, is code. A `text` file (`.md`, `.txt`, `.tfvars`, `.bat`)
@@ -986,20 +1496,19 @@ function valueKind(code, opts) {
 export function valuePositions(code, opts = {}) {
     const kind = valueKind(code, opts);
     const language = describeLanguage(code, opts.language).language;
-    return valuesIn(code, language, kind, guessedCode(opts));
+    return valuesIn(code, language, kind, guessedCode(opts), plainReading(opts));
 }
 /** `detectSecrets`, and every credential value `anonymize` would redact that
  *  its rules do not report (security review, round 4): `password:
  *  Summer2024!` in text of no kind is reported, never passed over. */
 export function detectCredentials(code, options = {}) {
-    const { language, ...scan } = options;
-    const found = detectSecrets(code, scan);
-    const spans = credentialSpans(code, scan);
+    const found = detectSecrets(code, options);
+    const spans = credentialSpans(code, options);
     const starts = [0];
     for (let i = 0; i < code.length; i++)
         if (code[i] === '\n')
             starts.push(i + 1);
-    for (const v of credentialsAmong(valuePositions(code, { ...scan, language }))) {
+    for (const v of credentialsAmong(valuePositions(code, options))) {
         if (spans.some((s) => s.start < v.end && v.start < s.end))
             continue;
         let line = 0;
@@ -1021,14 +1530,21 @@ export function detectCredentials(code, options = {}) {
 }
 /** The value positions in `text` (ordinaryWords.ts), with the tokenizer's
  *  string literals: contents only, a module specifier as a path. */
-function valuesIn(text, language, kind, net = false) {
+function valuesIn(text, language, kind, net, plain) {
     const strings = [];
+    const triple = commentSyntaxFor(language).docstring;
     let at = 0;
-    for (const s of tokenizeForMasking(text, language)) {
+    for (const s of tokenizeForMasking(text, language, false, plain)) {
         if (s.isString) {
-            const closed = s.text.length > 1 && s.text.endsWith(s.text[0]);
-            const end = at + s.text.length - (closed ? 1 : 0);
-            strings.push({ start: at + 1, end, ...(s.isModuleSpecifier ? { module: true } : {}) });
+            // A triple-quoted string's contents start after all three quotes.
+            const quote = triple.find((q) => s.text.startsWith(q)) ?? s.text[0];
+            const closed = s.text.length >= 2 * quote.length && s.text.endsWith(quote);
+            const end = at + s.text.length - (closed ? quote.length : 0);
+            strings.push({
+                start: at + quote.length,
+                end,
+                ...(s.isModuleSpecifier ? { module: true } : {}),
+            });
         }
         at += s.text.length;
     }
@@ -1091,12 +1607,19 @@ export function anonymize(code, options = {}) {
     const opts = resolveAnonymizeOptions(options);
     if (opts.team !== undefined && !isLocalTag(opts.team?.tag))
         throw new TypeError(`anonymize: team.tag names the checkout, six of A-Z0-9 - got ${JSON.stringify(opts.team?.tag)}`);
-    const where = { path: opts.path, root: opts.root, fileKind: opts.fileKind };
+    const where = {
+        path: opts.path,
+        root: opts.root,
+        fileKind: opts.fileKind,
+        language: opts.language,
+    };
     // Every credential in the text as given, whatever the policy.
     const found = credentialSpans(code, where);
     // A credential never goes into the map, in any `secrets` mode (founder
     // decision 2026-10-26): an entry an older map holds for one is dropped.
-    const givenMap = opts.existingMap ?? {};
+    // Only placeholder-keyed entries (spec 085 R2-6): a key that is a name, or any
+    // other text, from a team map or a caller, would leave that name unmasked.
+    const givenMap = placeholderKeyed(opts.existingMap ?? {});
     const existingMap = withoutCredentials(givenMap, 
     // An ambiguous word an older map already holds keeps its entry: it was
     // mapped as a name, and the guard relies on it round-tripping.
@@ -1105,10 +1628,18 @@ export function anonymize(code, options = {}) {
     // cannot see it, so the engine skips a replace rule under an engine base,
     // whoever sealed it. A pattern its matcher cannot run never matches
     // (safeMatch), so it needs no filter here.
-    const rules = (opts.rules ?? []).filter(isRunnableRule);
+    const runnable = (opts.rules ?? []).filter(isRunnableRule);
     // One allowance of matching steps for every rule and name in this call
     // (security audit); once spent, rule tests answer no match.
     const budget = opts.ruleBudget ?? ruleBudget();
+    // A rule set past the cap is skipped whole: every name masked as usual, and
+    // the call says the rules stopped.
+    const rules = runnable.length > MAX_RULES ? [] : runnable;
+    if (runnable.length > MAX_RULES)
+        budget.spent = true;
+    // Whether a replace rule was given, dropped set included: then a spent
+    // budget turns the ordinary-word exemption off (fail closed).
+    const hadReplacers = runnable.some((r) => r.type === 'replace' && r.enabled);
     const { language, fallback: languageFallback } = describeLanguage(code, opts.language);
     // Redact BEFORE extraction: a credential that reaches extractIdentifiers
     // becomes a reversible map value, which is worse than leaving it alone.
@@ -1226,6 +1757,8 @@ export function anonymize(code, options = {}) {
     // written by the user's choice.
     const kind = valueKind(code, opts);
     const net = guessedCode(opts);
+    // One reading of the comment openers for every pass below (`plainReading`).
+    const plain = plainReading(opts);
     const policy = opts.secrets ?? 'redact';
     const reported = policy === 'redact' ? [] : credentialSpans(marked, where).map((s) => [s.start, s.end]);
     let unvalued;
@@ -1234,7 +1767,7 @@ export function anonymize(code, options = {}) {
         const tokens = new Map();
         let out = '';
         let at = 0;
-        for (const { start, end, value } of credentialsAmong(valuesIn(marked, language, kind, net))) {
+        for (const { start, end, value } of credentialsAmong(valuesIn(marked, language, kind, net, plain))) {
             if (mapped.has(value) || destroyed.has(value) || overlapsAny(reported, start, end))
                 continue;
             if (!tokens.has(value))
@@ -1252,7 +1785,7 @@ export function anonymize(code, options = {}) {
         if (words.length > 0) {
             out = '';
             at = 0;
-            for (const [start, end] of mergedRanges(valuesIn(unvalued, language, kind, net))) {
+            for (const [start, end] of mergedRanges(valuesIn(unvalued, language, kind, net, plain))) {
                 let part = unvalued.slice(start, end);
                 for (const [value, token] of words)
                     part = replaceWholeWord(part, value, token);
@@ -1273,7 +1806,7 @@ export function anonymize(code, options = {}) {
     // in `source`, so the offsets are the ones substitution sees.
     const secretSpans = credentialSpans(source, where).map((s) => [s.start, s.end]);
     // Every value position but a path's: an ordinary word there is masked.
-    const valued = valuesIn(source, language, kind, net).filter((s) => !s.path);
+    const valued = valuesIn(source, language, kind, net, plain).filter((s) => !s.path);
     const values = mergedRanges(valued);
     // A name the existing map already holds may still be substituted inside one:
     // that writes nothing new, and the guard relies on it for a plain word
@@ -1296,7 +1829,7 @@ export function anonymize(code, options = {}) {
     const scannable = blankSpans(blankSpans(source, [...verbatim, ...unextracted]), secretSpans);
     // A credential value the extractor passes over (`PASSWORD=SUNSHINE` reads as
     // a constant) is a name here all the same, where it is still in the text.
-    const extractedNames = extractIdentifiers(scannable, language);
+    const extractedNames = identifiersIn(scannable, language, plain);
     const missed = credentialsAmong(valued)
         .filter((s) => IDENTIFIER.test(s.value) && scannable.slice(s.start, s.end) === s.value)
         .map((s) => s.value)
@@ -1305,10 +1838,28 @@ export function anonymize(code, options = {}) {
     for (const [start, end] of values)
         for (const [w] of scannable.slice(start, end).matchAll(WORDS))
             valueWords.add(w);
-    const identifiers = missed.length === 0
+    // One tokenize pass feeds the comment names, the substitution and the
+    // exposure count, so the spans reported are the spans written.
+    const segments = tokenizeForMasking(source, language, false, plain);
+    // Names the map already holds that this text uses in comments only. They go
+    // through the loop below like a held name of the code - whitelist, ordinary
+    // words - and nothing is minted for them: a comment adds nothing to the map.
+    const inCode = new Set(extractedNames);
+    const commentOnly = new Set();
+    let segmentStart = 0;
+    for (const s of segments) {
+        if (s.isComment)
+            for (const [w] of scannable
+                .slice(segmentStart, segmentStart + s.text.length)
+                .matchAll(COMMENT_WORD))
+                if (reverseExisting[w] && !inCode.has(w) && isNameShaped(w, language))
+                    commentOnly.add(w);
+        segmentStart += s.text.length;
+    }
+    const identifiers = missed.length === 0 && commentOnly.size === 0
         ? extractedNames
-        : [...new Set([...extractedNames, ...missed])].sort((a, b) => b.length - a.length);
-    const roleOf = classifyIdentifiers(scannable, language);
+        : [...new Set([...extractedNames, ...missed, ...commentOnly])].sort((a, b) => b.length - a.length);
+    const roleOf = rolesIn(scannable, language, plain);
     // Split rules by type, sort by sort_order ASC (lower = earlier)
     const whitelist = rules
         .filter((r) => r.type === 'whitelist' && r.enabled)
@@ -1350,7 +1901,7 @@ export function anonymize(code, options = {}) {
         // its codename: the word is masked rather than shown.
         if (isOrdinaryWord(name) &&
             !replacers.some((r) => safeMatch(r.pattern, name, budget)) &&
-            !(replacers.length > 0 && budget.spent)) {
+            !(hadReplacers && budget.spent)) {
             ordinary.add(name);
             if (!valueWords.has(name))
                 continue;
@@ -1360,10 +1911,13 @@ export function anonymize(code, options = {}) {
         // placeholder of its own (the old entry still restores old text). Without
         // this the engine's entry would win, and a masking that leaves ordinary
         // words readable would show the codename (code review, spec 064).
+        // A name that stands only in comments keeps the entry it has: a replace
+        // rule does not reach a word of a comment.
         if (reverseExisting[name] &&
-            !(isRolePlaceholder(reverseExisting[name]) &&
-                isOrdinaryWord(name) &&
-                replacers.some((r) => safeMatch(r.pattern, name, budget))))
+            (commentOnly.has(name) ||
+                !(isRolePlaceholder(reverseExisting[name]) &&
+                    isOrdinaryWord(name) &&
+                    replacers.some((r) => safeMatch(r.pattern, name, budget)))))
             continue; // already mapped
         // 2. Replace: first match wins
         const matched = replacers.find((r) => safeMatch(r.pattern, name, budget));
@@ -1402,11 +1956,11 @@ export function anonymize(code, options = {}) {
     // so it adds nothing to the map - but if the map already holds it, it is a
     // user's name and is masked like anywhere else.
     const extracted = new Set(identifiers);
-    const knownInFrames = extractIdentifiers(unextracted.map(([start, end]) => source.slice(start, end)).join('\n'), language).filter((n) => reverseExisting[n] &&
+    const knownInFrames = identifiersIn(unextracted.map(([start, end]) => source.slice(start, end)).join('\n'), language, plain).filter((n) => reverseExisting[n] &&
         !extracted.has(n) &&
         !whitelist.some((r) => safeMatch(r.pattern, n, budget)));
     // Likewise inside a credential: only names the existing map already holds.
-    const knownInSecrets = extractIdentifiers(secretSpans.map(([start, end]) => source.slice(start, end)).join('\n'), language).filter((n) => alreadyMapped.has(n) &&
+    const knownInSecrets = identifiersIn(secretSpans.map(([start, end]) => source.slice(start, end)).join('\n'), language, plain).filter((n) => alreadyMapped.has(n) &&
         !extracted.has(n) &&
         !whitelist.some((r) => safeMatch(r.pattern, n, budget)));
     const substitutable = [...new Set([...identifiers, ...knownInFrames, ...knownInSecrets])]
@@ -1417,6 +1971,16 @@ export function anonymize(code, options = {}) {
     const pattern = inAlternation.length === 0
         ? null
         : new RegExp(`(?<![a-zA-Z0-9_$])(?:${inAlternation.map(escapeRegex).join('|')})(?![a-zA-Z0-9_$])`, 'g');
+    // Outside a credential and a value position: where an ordinary word, and in
+    // a comment a lowercase literal word, is left readable.
+    const isFree = (at, end) => !overlapsAny(secretSpans, at, end) && !covers(values, at, end);
+    // What is written for the substitutable name `m` standing at `at` in
+    // `source`: the one decision for code and comments.
+    const placeholderAt = (m, at) => inSpan(verbatim, at) ||
+        (!alreadyMapped.has(m) && overlapsAny(secretSpans, at, at + m.length)) ||
+        (ordinary.has(m) && isFree(at, at + m.length))
+        ? m
+        : (reverseExisting[m] ?? m);
     // `start` is the segment's offset in `source`, so a match can be checked
     // against the verbatim spans. Oversized tokens skip that check: no span
     // holds a word anywhere near MAX_REGEX_ATOM characters long.
@@ -1425,30 +1989,35 @@ export function anonymize(code, options = {}) {
         : (text, start) => {
             let out = pattern === null
                 ? text
-                : text.replace(pattern, (m, offset) => inSpan(verbatim, start + offset) ||
-                    (!alreadyMapped.has(m) &&
-                        overlapsAny(secretSpans, start + offset, start + offset + m.length)) ||
-                    (ordinary.has(m) &&
-                        !overlapsAny(secretSpans, start + offset, start + offset + m.length) &&
-                        !covers(values, start + offset, start + offset + m.length))
-                    ? m
-                    : (reverseExisting[m] ?? m));
+                : text.replace(pattern, (m, offset) => placeholderAt(m, start + offset));
             for (const name of oversized) {
                 out = replaceWholeWord(out, name, reverseExisting[name]);
             }
             return out;
         };
-    // One tokenize pass feeds both the substitution and the exposure count, so
-    // the spans reported are by construction the spans left verbatim.
-    const segments = tokenizeForMasking(source, language);
+    // A comment is prose: one fixed word pattern and a lookup, so a word next to
+    // a letter of any script is never cut, and nothing is compiled per call.
+    // A lowercase word held as a one-word string literal stays readable there.
+    const held = new Set(substitutable);
+    const substituteComment = held.size === 0
+        ? (text) => text
+        : (text, start) => text.replace(COMMENT_WORD, (m, offset) => {
+            if (!held.has(m))
+                return m;
+            const at = start + offset;
+            return STRING_ROLE.test(reverseExisting[m]) &&
+                /^[a-z]+$/.test(m) &&
+                isFree(at, at + m.length)
+                ? m
+                : placeholderAt(m, at);
+        });
     let offset = 0;
-    const anonymized = segments
-        .map((s) => {
+    const written = segments.map((s) => {
         const start = offset;
         offset += s.text.length;
-        return s.isComment ? s.text : substitute(s.text, start);
-    })
-        .join('');
+        return { ...s, text: (s.isComment ? substituteComment : substitute)(s.text, start) };
+    });
+    const anonymized = written.map((s) => s.text).join('');
     return {
         anonymized,
         map,
@@ -1456,28 +2025,49 @@ export function anonymize(code, options = {}) {
         language,
         languageFallback,
         secrets: scan.findings,
-        // Measured on `source` — post-redaction and post-manual-mask — because that
-        // is the text whose comments are copied into `anonymized`. Measuring the
-        // raw input would keep charging for a name the user has already marked.
-        comments: summarizeComments(segments),
+        // Measured on the comments as written to `anonymized` - after redaction,
+        // manual marks and the names the map holds. Measuring the input would keep
+        // charging for a name that no longer leaves.
+        comments: summarizeComments(written),
         ...(budget.spent ? { rulesStopped: true } : {}),
     };
 }
+/** Where each JSDoc block in `text` is: a closed block comment whose `/**`
+ *  opens in code - not in a string, a template or regex literal, or another
+ *  comment (e69). `/**` closed at once by `/` is an empty block comment, not
+ *  a JSDoc. What counts as code is a lexical guess (tokenizeForMasking's
+ *  `forRestore` reading), not a parse. */
+function jsdocSpans(text) {
+    const spans = [];
+    // Runs on every restore: most text has no `/**` to look for.
+    if (!text.includes('/**'))
+        return spans;
+    let at = 0;
+    for (const s of tokenizeForMasking(text, 'typescript', true)) {
+        const t = s.text;
+        if (s.isComment && t.length >= 5 && t.startsWith('/**') && t.endsWith('*/'))
+            spans.push([at, at + t.length]);
+        at += t.length;
+    }
+    return spans;
+}
 /** Strip patterns in application order — larger blocks before line-level ones,
  *  so a JSDoc block isn't half-eaten by an inline-annotation match. */
+// A // item runs to the end of its line: `.*` stops at \n, \r, U+2028 and U+2029,
+// where a // comment ends.
 const STRIP_PATTERNS = [
-    ['jsdoc', /\/\*\*[\s\S]*?\*\//g],
-    ['todo', /^[ \t]*\/\/[ \t]*(TODO|FIXME|HACK|REVIEW)[^\n]*/gm],
-    ['step-marker', /^[ \t]*\/\/[ \t]*Step\s+\d+[:.][^\n]*/gm],
+    ['jsdoc', jsdocSpans],
+    ['todo', /^[ \t]*\/\/[ \t]*(TODO|FIXME|HACK|REVIEW).*/gm],
+    ['step-marker', /^[ \t]*\/\/[ \t]*Step\s+\d+[:.].*/gm],
     [
         'narration',
-        /^[ \t]*\/\/[ \t]*(Handle|Validate|Initialize|Process|Check|Update|Create|Delete|Get|Set|Return|Log|Send|Fetch|Load|Save|Build|Parse|Format|Convert|Calculate|Generate|Execute|Run|Start|Stop|Connect|Disconnect|Register|Authenticate|Authorize)[^\n]*/gm,
+        /^[ \t]*\/\/[ \t]*(Handle|Validate|Initialize|Process|Check|Update|Create|Delete|Get|Set|Return|Log|Send|Fetch|Load|Save|Build|Parse|Format|Convert|Calculate|Generate|Execute|Run|Start|Stop|Connect|Disconnect|Register|Authenticate|Authorize)(?![\p{L}\p{N}_]).*/gmu,
     ],
-    ['separator', /^[ \t]*\/\/[ \t]*[-=*]{3,}[^\n]*/gm],
+    ['separator', /^[ \t]*\/\/[ \t]*[-=*]{3,}.*/gm],
     ['section-header', /^[ \t]*\/\/[ \t]*\*{2}.*\*{2}[ \t]*$/gm],
     [
         'inline-annotation',
-        /^[ \t]*\/\/[ \t]*@(param|returns?|type|throws?|deprecated|see|example)[^\n]*/gm,
+        /^[ \t]*\/\/[ \t]*@(param|returns?|type|throws?|deprecated|see|example).*/gm,
     ],
 ];
 /** Every category `restore` knows how to remove. */
@@ -1490,6 +2080,218 @@ function resolveStripSet(option) {
     return new Set(option);
 }
 /**
+ * Remove the wanted noise from `text`, leaving everything else as written
+ * (e44). Items are found in the original text, so line numbers are the AI
+ * response's own. Each later pattern sees the earlier items blanked to spaces,
+ * so a `// TODO` after a removed JSDoc still starts its line. Then, line by
+ * line:
+ * - a line that held only stripped items goes, newline and all;
+ * - an item at the start of a line takes the spaces after it, and one at the
+ *   end takes the spaces before it, so no stray whitespace is left;
+ * - an item inside a line leaves the spacing around it.
+ * Where removed lines sat between blank lines, the gap becomes the larger of
+ * the two sides, not their sum. Nothing else is touched: the writer's own
+ * blank lines - Python's two between top-level definitions (PEP 8) included -
+ * and whitespace stay as they were. The old version collapsed every pair of
+ * blank lines file-wide to hide the gaps its stripping left.
+ */
+function stripNoise(text, wanted) {
+    if (wanted.size === 0)
+        return { text, items: [] };
+    const starts = lineIndex(text);
+    const isSpace = (c) => c === ' ' || c === '\t';
+    // owner[k] is 1 + the index of the item that removes text[k], 0 where kept.
+    // Allocated on the first match only. A plain number array: it holds item ids,
+    // which a Uint8Array would wrap past 255 (and typed arrays made the README
+    // type check take minutes under its settings).
+    let owner = null;
+    const items = [];
+    /** Where each item's own text begins: its first character no earlier item took. */
+    const itemStart = [];
+    let view = text;
+    // Where the string and template literals are, read once and only when a line
+    // pattern matches: a line inside one is the program's text, not a comment
+    // (spec 093). shortcut: restore's reading, which ends a template at the first
+    // backtick; one nested in `${ }` flips the reading until the next backtick.
+    let literals;
+    const inLiteral = (offset) => {
+        if (literals === undefined) {
+            literals = [];
+            let at = 0;
+            for (const s of tokenizeForMasking(text, 'typescript', true)) {
+                if (s.isString)
+                    literals.push([at, at + s.text.length]);
+                at += s.text.length;
+            }
+        }
+        return inSpan(literals, offset);
+    };
+    for (const [type, pattern] of STRIP_PATTERNS) {
+        if (!wanted.has(type))
+            continue;
+        const found = [];
+        const spans = typeof pattern === 'function'
+            ? pattern(view)
+            : Array.from(view.matchAll(pattern), (m) => [
+                m.index,
+                m.index + m[0].length,
+            ]);
+        for (const [start, end] of spans) {
+            if (start === end || (typeof pattern !== 'function' && inLiteral(start)))
+                continue;
+            let own = start;
+            while (own < end && isSpace(view[own]))
+                own++;
+            found.push([start, end]);
+            itemStart.push(own);
+            // From the original text: an earlier item inside this one is shown as written.
+            items.push({
+                type,
+                content: text.slice(own, end).trim(),
+                lineNumber: positionOf(starts, own).line,
+            });
+        }
+        if (found.length === 0)
+            continue;
+        owner ??= new Array(text.length).fill(0);
+        const parts = [];
+        let at = 0;
+        let id = items.length - found.length;
+        for (const [start, end] of found) {
+            id++;
+            for (let k = start; k < end; k++)
+                if (owner[k] === 0)
+                    owner[k] = id;
+            parts.push(view.slice(at, start), view.slice(start, end).replace(/[^\n]/g, ' '));
+            at = end;
+        }
+        parts.push(view.slice(at));
+        view = parts.join('');
+    }
+    if (owner === null)
+        return { text, items };
+    const gone = owner;
+    /** The leading spaces and tabs of the line holding `offset`. */
+    const indentAt = (offset) => {
+        const from = starts[positionOf(starts, offset).line - 1];
+        let to = from;
+        while (to < text.length && isSpace(text[to]))
+            to++;
+        return text.slice(from, to);
+    };
+    const lines = starts.map((start, i) => {
+        const next = i + 1 < starts.length ? starts[i + 1] - 1 : text.length;
+        const cr = next > start && text[next - 1] === '\r' ? 1 : 0;
+        const end = next - cr;
+        const eol = text.slice(end, i + 1 < starts.length ? next + 1 : next);
+        let firstGone = -1;
+        let lastGone = -1;
+        for (let k = start; k < end; k++)
+            if (gone[k] !== 0) {
+                if (firstGone === -1)
+                    firstGone = k;
+                lastGone = k;
+            }
+        const original = text.slice(start, end);
+        if (firstGone === -1) {
+            // An empty line inside a multi-line item: its newlines on both sides are the
+            // item's. Holds while the only multi-line item (jsdoc) owns its newlines.
+            const inside = start > 0 && gone[start - 1] !== 0 && next < text.length && gone[next] !== 0;
+            if (inside)
+                return { body: '', eol, dropped: true, blank: false };
+            return { body: original, eol, dropped: false, blank: /^[ \t]*$/.test(original) };
+        }
+        let kept = '';
+        for (let k = start; k < end; k++)
+            if (gone[k] === 0)
+                kept += text[k];
+        if (/^[ \t]*$/.test(kept))
+            return { body: '', eol, dropped: true, blank: false };
+        let body = kept;
+        if (/^[ \t]*$/.test(text.slice(start, firstGone))) {
+            // An item at the start takes the space after it and keeps the indent - the
+            // indent of the line it began on, when it began on an earlier one.
+            const began = itemStart[gone[firstGone] - 1];
+            const indent = began < start ? indentAt(began) : text.slice(start, firstGone);
+            body = indent + kept.replace(/^[ \t]+/, '');
+        }
+        if (/^[ \t]*$/.test(text.slice(lastGone + 1, end))) {
+            // A loop, not /[ \t]+$/: that regex is quadratic on a long run of spaces.
+            let to = body.length;
+            while (to > 0 && isSpace(body[to - 1]))
+                to--;
+            body = body.slice(0, to);
+        }
+        return { body, eol, dropped: false, blank: false };
+    });
+    // A run of blank and removed lines keeps the longest stretch of the writer's
+    // blank lines in it, counted once - at the start of the text, only those
+    // before the first removed line; at the end, only those after the last.
+    for (let i = 0; i < lines.length;) {
+        if (!lines[i].blank && !lines[i].dropped) {
+            i++;
+            continue;
+        }
+        let j = i;
+        let removed = false;
+        while (j < lines.length && (lines[j].blank || lines[j].dropped)) {
+            if (lines[j].dropped)
+                removed = true;
+            j++;
+        }
+        if (removed) {
+            const stretches = [];
+            for (let k = i; k < j;) {
+                if (lines[k].dropped) {
+                    k++;
+                    continue;
+                }
+                const from = k;
+                while (k < j && lines[k].blank)
+                    k++;
+                stretches.push([from, k]);
+            }
+            const keep = j === lines.length
+                ? stretches.at(-1)?.[1] === j
+                    ? stretches.at(-1)
+                    : undefined
+                : i === 0
+                    ? stretches[0]?.[0] === 0
+                        ? stretches[0]
+                        : undefined
+                    : stretches.reduce((best, s) => (!best || s[1] - s[0] > best[1] - best[0] ? s : best), undefined);
+            for (const [from, to] of stretches)
+                if (from !== keep?.[0])
+                    for (let k = from; k < to; k++)
+                        lines[k].dropped = true;
+        }
+        i = j;
+    }
+    return {
+        text: lines
+            .filter((l) => !l.dropped)
+            .map((l) => l.body + l.eol)
+            .join(''),
+        items,
+    };
+}
+/**
+ * The entries of `map` that `restore` puts back: a placeholder key with a text
+ * value, and never a redaction token. A map may be someone else's, and any
+ * other key would be substituted wherever it stands in the text - a word, one
+ * letter, the empty string between every two characters.
+ */
+function restorable(map) {
+    const put = ([key, value]) => isPlaceholder(key) && typeof value === 'string' && !key.startsWith(REDACTION_PREFIX);
+    const entries = Object.entries(map);
+    return entries.every(put) ? map : Object.fromEntries(entries.filter(put));
+}
+/** How deep `restore` reads a map value that holds placeholders, how long one
+ *  may become, and how many times the map's own length one call may build. */
+const NESTED_DEPTH = 5;
+const NESTED_LENGTH = 64 * 1024;
+const NESTED_ALLOWANCE = 4;
+/**
  * Restore an AI response: strip AI-generated noise, then swap placeholders back.
  *
  * `options.strip` selects what counts as noise. It matters most for `'jsdoc'`:
@@ -1498,34 +2300,12 @@ function resolveStripSet(option) {
  */
 export function restore(aiResponse, map, options = {}) {
     assertKnownOptions('restore', options, RESTORE_OPTIONS);
+    map = restorable(map);
     const strippedItems = [];
     const wanted = resolveStripSet(options.strip);
-    let result = aiResponse;
-    function strip(pattern, type) {
-        if (!wanted.has(type))
-            return;
-        result = result.replace(pattern, (match) => {
-            const before = result.slice(0, result.indexOf(match));
-            const lineNumber = before.split('\n').length;
-            strippedItems.push({ type, content: match.trim(), lineNumber });
-            return '';
-        });
-    }
-    for (const [type, pattern] of STRIP_PATTERNS)
-        strip(pattern, type);
-    // Tidy up after stripping. Gated on whether stripping is enabled at all, not
-    // on whether anything matched: `strip: 'none'` means "restore placeholders and
-    // change nothing else", so it must not reformat.
-    if (wanted.size > 0) {
-        // Removing a comment leaves its indentation behind, so a stripped block
-        // becomes a line of spaces rather than a blank line — invisible in the UI,
-        // trailing whitespace in the editor it gets pasted into, and a lint error in
-        // any project with no-trailing-spaces. Blanked before the run collapse below
-        // so those lines can actually be collapsed.
-        result = result.replace(/^[ \t]+$/gm, '');
-        // Collapse 3+ consecutive blank lines to 2.
-        result = result.replace(/\n{3,}/g, '\n\n');
-    }
+    const stripped = stripNoise(aiResponse, wanted);
+    strippedItems.push(...stripped.items);
+    let result = stripped.text;
     // Restore placeholders in one pass, longest-first.
     //
     // Same reasoning as the substitution in anonymize: a replace per placeholder
@@ -1541,9 +2321,84 @@ export function restore(aiResponse, map, options = {}) {
     const seen = new Set();
     if (placeholders.length > 0) {
         const pattern = new RegExp(`(?:${placeholders.map(escapeRegex).join('|')})(?!\\d)`, 'g');
+        const reads = new Map();
+        let allowance;
+        const readThrough = (first) => {
+            // An explicit stack: a chain of values as long as the map must not
+            // become a chain of calls.
+            const stack = [first];
+            const open = new Set();
+            while (stack.length > 0) {
+                const key = stack[stack.length - 1];
+                if (reads.has(key)) {
+                    stack.pop();
+                    continue;
+                }
+                const own = map[key];
+                const held = own.includes('__') ? [...own.matchAll(pattern)] : [];
+                if (!open.has(key)) {
+                    // First the values it holds; then, back here, this one.
+                    open.add(key);
+                    const below = stack.length;
+                    for (const m of held)
+                        if (!reads.has(m[0]) && !open.has(m[0]))
+                            stack.push(m[0]);
+                    if (stack.length > below)
+                        continue;
+                }
+                let read = { value: own, through: [], depth: 0 };
+                if (held.length > 0) {
+                    if (allowance === undefined) {
+                        allowance = aiResponse.length;
+                        for (const k of placeholders)
+                            allowance += NESTED_ALLOWANCE * map[k].length;
+                    }
+                    // What it would come to and cost, before any of it is built. A
+                    // value held here and not read by now is this value holding itself.
+                    let length = own.length;
+                    let work = 0;
+                    let depth = 0;
+                    let whole = true;
+                    for (const m of held) {
+                        const part = reads.get(m[0]);
+                        if (part == null) {
+                            whole = false;
+                            break;
+                        }
+                        length += part.value.length - m[0].length;
+                        work += 1 + part.through.length;
+                        depth = Math.max(depth, part.depth + 1);
+                    }
+                    if (!whole || depth > NESTED_DEPTH || length > NESTED_LENGTH || length + work > allowance)
+                        read = null;
+                    else {
+                        allowance -= length + work;
+                        const through = new Set();
+                        for (const m of held) {
+                            through.add(m[0]);
+                            for (const k of reads.get(m[0]).through)
+                                through.add(k);
+                        }
+                        read = {
+                            value: own.replace(pattern, (m) => reads.get(m).value),
+                            through: [...through],
+                            depth,
+                        };
+                    }
+                }
+                reads.set(key, read);
+                stack.pop();
+            }
+            return reads.get(first);
+        };
         result = result.replace(pattern, (match) => {
             seen.add(match);
-            return map[match] ?? match;
+            const read = readThrough(match);
+            if (read === null)
+                return map[match] ?? match;
+            for (const key of read.through)
+                seen.add(key);
+            return read.value;
         });
     }
     return {

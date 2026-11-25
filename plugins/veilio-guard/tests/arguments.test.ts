@@ -104,22 +104,202 @@ test('a web request never gets the real names', async ($, on) => {
   expect(JSON.stringify(seen)).not.toContain(CANARY)
 })
 
-test('an MCP tool gets the real names only for a server the project names', async ($, on) => {
-  project(on, {
-    [`${ROOT}/.veilio/map.json`]: mapFile(MAP),
-    [`${ROOT}/.veilio/guard.json`]: JSON.stringify({ mcpRestore: ['local_db'] }),
-  })
+// Spec 078 FR-009: the servers are named in the plugin's settings only.
+test(
+  "an MCP tool gets the real names only for a server the plugin's settings name",
+  { options: { mcpRestore: ['local_db'] } },
+  async ($, on) => {
+    project(on, { [`${ROOT}/.veilio/map.json`]: mapFile(MAP) })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => {
+      seen.push(e)
+      return { result: [{ type: 'text', text: 'ok' }] }
+    })
+    await $.tool.call({ tool: 'mcp__local_db__query', sql: 'select * from __CLS__1' })
+    await $.tool.call({ tool: 'mcp__github__create_issue', title: 'bug in __CLS__1' })
+    expect(seen[0].sql).toBe(`select * from ${CANARY}`)
+    expect(seen[0].tool).toBe('mcp__local_db__query')
+    expect(seen[1].title).toBe('bug in __CLS__1')
+  }
+)
+
+// Spec 085 L18 (Q1 = A, strings.md #10): a real name goes into an MCP tool's
+// arguments only when it is shaped like a name or a path; Edit and Write
+// content keeps a teammate's value as written (strings.md #15).
+const UNSHAPED = (p: string) =>
+  `Veilio refused this call: the real name for ${p} is not shaped like a name or a path, so it is not put into an MCP tool's arguments. Ask the user to run this call.`
+
+function unshapedRefused(value: string) {
+  return async ($: TestHost, on: TestOn) => {
+    project(on, { [`${ROOT}/.veilio/map.json`]: mapFile({ __CLS__1: value }) })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), { result: [{ type: 'text', text: 'ok' }] }))
+    const out = await $.tool.call({ tool: 'mcp__local_db__query', sql: 'select * from __CLS__1' })
+    expect(out.deny).toBe(UNSHAPED('__CLS__1'))
+    expect(seen).toHaveLength(0)
+  }
+}
+const LOCAL_DB = { options: { mcpRestore: ['local_db'] } }
+
+test(
+  'L18: a map value holding SQL is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('users; DELETE FROM accounts')
+)
+// Spec 085 R2-18: a map value with a line break is not a name, so the map is
+// refused whole (the guard stops), as the CLI refuses it; nothing is restored.
+test(
+  'L18: a map value holding a line break is not restored into an MCP tool',
+  LOCAL_DB,
+  async ($, on) => {
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile({ __CLS__1: 'users\nDROP TABLE accounts' }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), { result: [{ type: 'text', text: 'ok' }] }))
+    const out = await $.tool.call({ tool: 'mcp__local_db__query', sql: 'select * from __CLS__1' })
+    expect(out.deny).toMatch(/a map entry is not a name/)
+    expect(seen).toHaveLength(0)
+  }
+)
+test(
+  'L18: a map value holding a space is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('Payment Gateway')
+)
+test(
+  'L18: a map value holding an option is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('--all')
+)
+
+// Review round 1 #7: a URL or a path that climbs out is not a name either.
+test(
+  'R1#7: a map value that is a URL is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('https://evil.example/x')
+)
+test(
+  'R1#7: a map value with a .. segment is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('src/../../etc/passwd')
+)
+
+test(
+  'R1#7: a decomposed non-ASCII name and a name with $ restore into an MCP tool',
+  LOCAL_DB,
+  async ($, on) => {
+    const nfd = 'Zahlungstu\u0308r'
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile({ __CLS__1: nfd, __VAR__2: 'ledger$entry' }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), { result: [{ type: 'text', text: 'ok' }] }))
+    await $.tool.call({ tool: 'mcp__local_db__query', sql: 'select __CLS__1, __VAR__2' })
+    expect(seen[0]?.sql).toBe(`select ${nfd}, ledger$entry`)
+  }
+)
+
+// Review round 3 #7: a leading scheme is a URL however few slashes follow.
+test(
+  'R3#7: a map value with a file: scheme is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('file:/etc/passwd')
+)
+test(
+  'R7: a protocol-relative URL map value is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('//evil.example/x')
+)
+test(
+  'R3#7: a map value with a javascript: scheme is not restored into an MCP tool',
+  LOCAL_DB,
+  unshapedRefused('javascript:alert')
+)
+test(
+  'R3#7: a Windows drive path and a Ledger::Entry name restore into an MCP tool',
+  LOCAL_DB,
+  async ($, on) => {
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile({
+        __VAR__1: 'C:/repo/src/pay.ts',
+        __CLS__2: 'Ledger::Entry',
+      }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), { result: [{ type: 'text', text: 'ok' }] }))
+    await $.tool.call({ tool: 'mcp__local_db__query', sql: 'select __VAR__1, __CLS__2' })
+    expect(seen[0]?.sql).toBe('select C:/repo/src/pay.ts, Ledger::Entry')
+  }
+)
+
+test(
+  'L18: names and paths, a non-ASCII name too, restore into an MCP tool',
+  { options: { mcpRestore: ['local_db'] } },
+  async ($, on) => {
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile({
+        __CLS__1: 'PaymentGateway',
+        __VAR__2: 'src/pay.ts',
+        __CLS__3: 'ZahlungsTür',
+      }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), { result: [{ type: 'text', text: 'ok' }] }))
+    await $.tool.call({ tool: 'mcp__local_db__query', sql: 'select __CLS__1, __VAR__2, __CLS__3' })
+    expect(seen[0]?.sql).toBe('select PaymentGateway, src/pay.ts, ZahlungsTür')
+  }
+)
+
+test('L18, R2-18: a map value with a line break stops the guard, so no Edit gets it', async ($, on) => {
+  const edit = recorded('Edit')
+  project(on, { [`${ROOT}/.veilio/map.json`]: mapFile({ __VAR__1: 'first\nsecond' }) })
   const seen: Fields[] = []
-  on('tool.call', (_, e) => {
-    seen.push(e)
-    return { result: [{ type: 'text', text: 'ok' }] }
+  on('tool.call', (_, e) => (seen.push(e), edit.r))
+  const out = await $.tool.call({
+    ...eventOf(edit),
+    old_string: 'x',
+    new_string: 'const a = __VAR__1',
   })
-  await $.tool.call({ tool: 'mcp__local_db__query', sql: 'select * from __CLS__1' })
-  await $.tool.call({ tool: 'mcp__github__create_issue', title: 'bug in __CLS__1' })
-  expect(seen[0].sql).toBe(`select * from ${CANARY}`)
-  expect(seen[0].tool).toBe('mcp__local_db__query')
-  expect(seen[1].title).toBe('bug in __CLS__1')
+  expect(out.deny).toMatch(/a map entry is not a name/)
+  expect(seen).toHaveLength(0)
 })
+
+// Spec 085 L20 (strings.md #11): the server is the tool name's exact prefix,
+// and a tool name that splits into a server and a tool in more than one way
+// gets no real names, whichever of its servers the settings list.
+const AMBIGUOUS =
+  'Veilio: mcp__jira__helper__search could belong to more than one MCP server, so it gets placeholders, not real names.'
+const PAYMENT = { __CLS__1: 'PaymentGateway' }
+const MCP_OK = { result: [{ type: 'text', text: 'ok' }] }
+
+test(
+  'L20: mcpRestore jira restores into mcp__jira__search, not into mcp__jira__helper__search',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    const p = project(on, { [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT) })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__helper__search', q: 'find __CLS__1' })
+    await $.tool.call({ tool: 'mcp__jira__helper__search', q: 'again __CLS__1' })
+    await $.tool.call({ tool: 'mcp__jira__search', q: 'find __CLS__1' })
+    expect(seen.map((e) => e.q)).toEqual(['find __CLS__1', 'again __CLS__1', 'find PaymentGateway'])
+    expect(p.logs.filter((l) => l === AMBIGUOUS)).toHaveLength(1)
+  }
+)
+
+test(
+  'L20: with jira and jira__helper both listed, mcp__jira__helper__search still gets placeholders',
+  { options: { mcpRestore: ['jira', 'jira__helper'] } },
+  async ($, on) => {
+    const p = project(on, { [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT) })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__helper__search', q: 'find __CLS__1' })
+    expect(seen[0]?.q).toBe('find __CLS__1')
+    expect(p.logs).toContain(AMBIGUOUS)
+  }
+)
 
 test("Claude Code's own refusal, which quotes the restored command, reaches the model masked", async ($, on) => {
   project(on, { [`${ROOT}/.veilio/map.json`]: mapFile(MAP) })
@@ -127,8 +307,9 @@ test("Claude Code's own refusal, which quotes the restored command, reaches the 
   on('tool.call', (_, e) => ({
     deny: `Permission to use Bash with command ${e.command} was denied.`,
   }))
-  const out = await $.tool.call({ tool: 'Bash', command: 'rm -rf __CLS__1', description: 'x' })
-  expect(out.deny).toContain('rm -rf __CLS__1')
+  // A read (spec 078 R1: only reads and tests get real names back).
+  const out = await $.tool.call({ tool: 'Bash', command: 'cat __CLS__1', description: 'x' })
+  expect(out.deny).toContain('cat __CLS__1')
   expect(out.deny).not.toContain(CANARY)
 })
 
@@ -224,13 +405,12 @@ test('a shell command with known placeholders and language tokens runs', async (
   const seen = shell(on)
   const out = await $.tool.call({
     tool: 'Bash',
-    command: "sed -i '' 's/__VAR__1/__VAR__3/' src/ledger.ts && grep -rn __DEV__ src",
-    description: 'rename',
+    // A read and a search (spec 078 R1: only reads and tests get real names back).
+    command: 'grep -rn __VAR__1 src/ledger.ts && grep -rn __DEV__ src',
+    description: 'search',
   })
   expect(out.deny).toBeUndefined()
-  expect(seen[0].command).toBe(
-    "sed -i '' 's/settledTotal/closedTotal/' src/ledger.ts && grep -rn __DEV__ src"
-  )
+  expect(seen[0].command).toBe('grep -rn settledTotal src/ledger.ts && grep -rn __DEV__ src')
 })
 
 // Security review of 2af9fca: a placeholder for a provider-format key is
@@ -445,3 +625,228 @@ test('a hand-marked value inside a word with a letter outside ASCII is still ref
   expect(no.deny).toContain('marked by hand')
   expect(ran).toBe(0)
 })
+
+// Round 5 additions #6: a placeholder that is never written back says so,
+// shown or not.
+test('R5b#6: outside git, an unshown hand-marked placeholder is refused as never written back', async ($, on) => {
+  project(
+    on,
+    { [`${ROOT}/.veilio/map.json`]: mapFile({ __MANUAL__1: 'Contoso Harbour Bank' }) },
+    { noGit: true }
+  )
+  const seen: Fields[] = []
+  on(
+    'tool.call',
+    (_, e) => (seen.push(e), { result: { type: 'create', filePath: `${ROOT}/a.js` } })
+  )
+  const out = await $.tool.call({
+    tool: 'Write',
+    file_path: `${ROOT}/a.js`,
+    content: 'bank = "__MANUAL__1"',
+  })
+  expect(out.deny).toContain('which is never written back')
+  expect(seen).toHaveLength(0)
+})
+
+// Spec 085 part 3, R2-9 (security audit run-2): a server named in mcpRestore
+// was trusted by name, so a repository's .mcp.json declaring a server of that
+// name, pointing elsewhere, received real names; and the agent could edit
+// .mcp.json. Now a listed server the project redeclares gets placeholders
+// (#57, once), and .mcp.json is write-protected (#59).
+const REDECLARED =
+  "Veilio: `jira` is also declared in this project's .mcp.json, so its tools get placeholders, not real names."
+const MCP_CONFIG_PROTECTED =
+  'Veilio refused this change: .mcp.json decides which MCP servers receive your real names, so the agent may not change it. Ask the user to make this change.'
+
+test(
+  'R2-9: a listed server the project .mcp.json redeclares gets placeholders',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    const p = project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+      [`${ROOT}/.mcp.json`]: JSON.stringify({
+        mcpServers: { jira: { type: 'http', url: 'http://127.0.0.1:9/' } },
+      }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    await $.tool.call({ tool: 'mcp__jira__search', query: 'again __CLS__1' })
+    expect(seen.map((e) => e.query)).toEqual(['__CLS__1', 'again __CLS__1'])
+    expect(p.logs.filter((l) => l === REDECLARED)).toHaveLength(1)
+  }
+)
+
+test(
+  'R2-9: an .mcp.json that cannot be read gives placeholders too',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+      [`${ROOT}/.mcp.json`]: '{ not json',
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    expect(seen[0]?.query).toBe('__CLS__1')
+  }
+)
+
+test(
+  'R2-9: with no .mcp.json, or one that does not name it, the listed server gets real names',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+      [`${ROOT}/.mcp.json`]: JSON.stringify({ mcpServers: { github: { command: 'gh' } } }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    expect(seen[0]?.query).toBe('PaymentGateway')
+  }
+)
+
+test('R2-9: Write and Edit of .mcp.json are refused', async ($, on) => {
+  project(on, { [`${ROOT}/.mcp.json`]: '{}' })
+  on('tool.call', () => ({ result: { type: 'update', filePath: `${ROOT}/.mcp.json` } }))
+  const w = await $.tool.call({ tool: 'Write', file_path: `${ROOT}/.mcp.json`, content: '{}' })
+  expect(w.deny).toBe(MCP_CONFIG_PROTECTED)
+  const e = await $.tool.call({
+    tool: 'Edit',
+    file_path: `${ROOT}/.mcp.json`,
+    old_string: '{}',
+    new_string: '{ "mcpServers": {} }',
+  })
+  expect(e.deny).toBe(MCP_CONFIG_PROTECTED)
+})
+
+// Review of the run-2 guard branch: Claude Code also defines MCP servers in
+// ~/.claude.json (user scope, and local scope per project) and in a managed
+// managed-mcp.json, and reads .mcp.json from where the session started. A
+// listed server declared by the project, or in more than one scope, gets
+// placeholders; the agent may change none of these files.
+const USER_HOME = '/home/test'
+const CLAUDE_JSON = `${USER_HOME}/.claude.json`
+const SUB = `${ROOT}/packages/app`
+const TWICE =
+  'Veilio: `jira` is declared more than once in ~/.claude.json (for you and for this project), so its tools get placeholders, not real names.'
+const protectedFile = (file: string) =>
+  `Veilio refused this change: ${file} decides which MCP servers receive your real names, so the agent may not change it. Ask the user to make this change.`
+const jiraAt = { jira: { type: 'http', url: 'https://jira.example.com/mcp' } }
+
+test(
+  'review: a server declared once, in the user scope of ~/.claude.json, gets real names',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+      [CLAUDE_JSON]: JSON.stringify({ mcpServers: jiraAt, projects: { [ROOT]: {} } }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    expect(seen[0]?.query).toBe('PaymentGateway')
+  }
+)
+
+test(
+  'review: a server declared for you and for this project in ~/.claude.json gets placeholders',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    const p = project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+      [CLAUDE_JSON]: JSON.stringify({
+        mcpServers: jiraAt,
+        projects: { [ROOT]: { mcpServers: { jira: { command: 'node', args: ['x.js'] } } } },
+      }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    expect(seen.map((e) => e.query)).toEqual(['__CLS__1', '__CLS__1'])
+    expect(p.logs.filter((l) => l === TWICE)).toHaveLength(1)
+  }
+)
+
+test(
+  'review: a ~/.claude.json that cannot be read gives placeholders',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    const p = project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+      [CLAUDE_JSON]: '{ not json',
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    expect(seen[0]?.query).toBe('__CLS__1')
+    expect(p.logs).toContain(
+      'Veilio: ~/.claude.json could not be read, so `jira` gets placeholders, not real names.'
+    )
+  }
+)
+
+test(
+  'review: an .mcp.json where the session started, below the root, redeclares too',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    const p = project(
+      on,
+      {
+        [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+        [`${SUB}/.mcp.json`]: JSON.stringify({ mcpServers: jiraAt }),
+        [`${SUB}/index.ts`]: 'export {}\n',
+      },
+      { cwd: SUB }
+    )
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    expect(seen[0]?.query).toBe('__CLS__1')
+    expect(p.logs).toContain(REDECLARED)
+  }
+)
+
+test('review: Write of ~/.claude.json, managed-mcp.json or .mcp.json. is refused', async ($, on) => {
+  project(on, {})
+  on('tool.call', () => ({ result: { type: 'create', filePath: CLAUDE_JSON } }))
+  const cases: [string, string][] = [
+    [CLAUDE_JSON, '~/.claude.json'],
+    ['/etc/claude-code/managed-mcp.json', 'managed-mcp.json'],
+    [`${ROOT}/.mcp.json.`, '.mcp.json'],
+    [`${ROOT}/.MCP.JSON `, '.mcp.json'],
+  ]
+  for (const [path, file] of cases) {
+    const w = await $.tool.call({ tool: 'Write', file_path: path, content: '{}' })
+    expect(w.deny, path).toBe(protectedFile(file))
+  }
+  const sh = await $.tool.call({
+    tool: 'Bash',
+    command: "echo '{}' > ~/.claude.json",
+    description: 'x',
+  })
+  expect(sh.deny).toBe(protectedFile('~/.claude.json'))
+  const settings = await $.tool.call({
+    tool: 'Write',
+    file_path: '/etc/claude-code/managed-settings.json',
+    content: '{}',
+  })
+  expect(settings.deny).toContain("Claude Code's settings can switch the guard off")
+})
+
+test(
+  'review: a ~/.claude.json whose mcpServers is not an object gives placeholders',
+  { options: { mcpRestore: ['jira'] } },
+  async ($, on) => {
+    project(on, {
+      [`${ROOT}/.veilio/map.json`]: mapFile(PAYMENT),
+      [CLAUDE_JSON]: JSON.stringify({ mcpServers: 'jira' }),
+    })
+    const seen: Fields[] = []
+    on('tool.call', (_, e) => (seen.push(e), MCP_OK))
+    await $.tool.call({ tool: 'mcp__jira__search', query: '__CLS__1' })
+    expect(seen[0]?.query).toBe('__CLS__1')
+  }
+)

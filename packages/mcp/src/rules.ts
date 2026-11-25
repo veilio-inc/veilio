@@ -9,8 +9,15 @@
 
 import { readCredential } from '@veilio-inc/cli/credential'
 import { CloudError, listRules } from '@veilio-inc/cli/cloud'
-import { mergeRules, readRules, removeRules, writeRules } from '@veilio-inc/cli/rules'
-import { openFetchedRules } from '@veilio-inc/cli/rules-open'
+import {
+  RulesUnreadable,
+  mergeRules,
+  newTeamWhitelists,
+  readRules,
+  removeRules,
+  writeRules,
+} from '@veilio-inc/cli/rules'
+import { openFetchedRules, type RulesWaiting } from '@veilio-inc/cli/rules-open'
 import { NO_RULES_SKIPPED, type RulesSkipped } from '@veilio-inc/cli/client'
 import type { CustomRule } from '@veilio-inc/engine'
 
@@ -23,12 +30,23 @@ export interface ResolvedRules {
   /** Served but not applied, by cause (spec 065): a locked vault or team key,
    *  or a rule that would not open or must not be applied. */
   skipped: RulesSkipped
+  /** Team whitelists new to this member, told once (spec 085 R2-7): on every
+   *  result of the session that first saw them. */
+  notices?: string[]
+  /** Team rules held back until a key is confirmed (spec 092). Only for
+   *  'cloud': the cache keeps the count alone. */
+  waiting?: RulesWaiting[]
+  /** Cloud did not answer and the cache is there but cannot be read (spec 093
+   *  item 5): what to tell the person. Nothing is masked while it is set. */
+  unreadable?: string
 }
 
 const NONE: ResolvedRules = { source: 'none', rules: [], skipped: NO_RULES_SKIPPED }
 
 let current: ResolvedRules = NONE
 let priming: Promise<ResolvedRules> | null = null
+// Set while the cache is unreadable (spec 093 item 5): how to read it again.
+let again: (() => ResolvedRules) | null = null
 
 async function fetchRules(home: string | undefined): Promise<ResolvedRules> {
   const credential = readCredential(home)
@@ -38,8 +56,9 @@ async function fetchRules(home: string | undefined): Promise<ResolvedRules> {
     const fetched = await listRules(credential)
     // Opened with the keys on this machine, as `veilio rules pull` opens them:
     // this server has no passphrase to ask for.
-    const { personal, team, skipped } = await openFetchedRules(fetched, credential, home)
+    const { personal, team, skipped, waiting } = await openFetchedRules(fetched, credential, home)
     const rules = mergeRules(personal, team)
+    const told = newTeamWhitelists(rules, home)
     // Refresh the CLI's cache too, so `veilio scrub` on this machine agrees
     // with the agent. A failed write costs nothing here.
     try {
@@ -50,13 +69,14 @@ async function fetchRules(home: string | undefined): Promise<ResolvedRules> {
           pulledAt: new Date().toISOString(),
           rules,
           skipped,
+          shownWhitelists: told.shown,
         },
         home
       )
     } catch {
       // ignore
     }
-    return { source: 'cloud', rules, skipped }
+    return { source: 'cloud', rules, skipped, notices: told.notices, waiting }
   } catch (err) {
     // The plan no longer includes rules: stop applying the old ones, here and
     // in the CLI, rather than letting a stale whitelist keep names readable.
@@ -68,17 +88,34 @@ async function fetchRules(home: string | undefined): Promise<ResolvedRules> {
       }
       return NONE
     }
-    const cached = readRules(credential, home)
-    const skipped = cached?.skipped ?? NO_RULES_SKIPPED
-    if (cached && (cached.rules.length > 0 || rulesSkippedAny(skipped))) {
-      return { source: 'cached', rules: cached.rules, pulledAt: cached.pulledAt, skipped }
-    }
-    return NONE
+    return fromCache(credential, home)
   }
 }
 
+/** What the last pull left on this machine, when Cloud did not answer. */
+function fromCache(
+  credential: { instance: string; account: string },
+  home: string | undefined
+): ResolvedRules {
+  let cached: ReturnType<typeof readRules>
+  try {
+    cached = readRules(credential, home)
+  } catch (err) {
+    if (!(err instanceof RulesUnreadable)) throw err
+    // Read again at the next call (getRules): the sentence tells the person to
+    // pull the rules or log out, and either must do without a restart.
+    again = () => fromCache(credential, home)
+    return { ...NONE, unreadable: err.message }
+  }
+  const skipped = cached?.skipped ?? NO_RULES_SKIPPED
+  if (cached && (cached.rules.length > 0 || rulesSkippedAny(skipped))) {
+    return { source: 'cached', rules: cached.rules, pulledAt: cached.pulledAt, skipped }
+  }
+  return NONE
+}
+
 function rulesSkippedAny(s: RulesSkipped): boolean {
-  return s.vaultLocked + s.teamLocked + s.unopenable + s.refused > 0
+  return s.vaultLocked + s.teamLocked + s.unopenable + s.refused + s.teamUnconfirmed > 0
 }
 
 /** Resolve once per process; concurrent callers share the one request. */
@@ -94,6 +131,11 @@ export function primeRules(home?: string): Promise<ResolvedRules> {
 
 /** The resolved rules. 'none' until primed - the safe default for offline tests. */
 export function getRules(): ResolvedRules {
+  if (current.unreadable && again) {
+    const read = again
+    again = null
+    current = read()
+  }
   return current
 }
 
@@ -101,4 +143,5 @@ export function getRules(): ResolvedRules {
 export function resetRulesCache(): void {
   current = NONE
   priming = null
+  again = null
 }

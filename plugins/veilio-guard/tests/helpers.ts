@@ -9,6 +9,7 @@ import type { TestOn } from './kit.ts'
 ;(globalThis as { __veilioStrictMaps?: boolean }).__veilioStrictMaps = true
 
 export const ROOT = '/work/project'
+
 export const CANARY = 'QuasarLedgerReconciler'
 export const STRIPE = 'sk_live_' + '51HbFakeFakeFake0123456789abcdefABCDEF'
 
@@ -23,6 +24,13 @@ export type Project = {
   reads: string[]
   /** What $.fs.stat answers as a file's mtimeMs (0 when not set). */
   mtimes: Record<string, number>
+  /** Each file's permission bits, as `stat` reports them: a new file is
+   *  0644 (umask 022), `chmod 600` makes it 0600 (spec 078 R6). */
+  modes: Record<string, number>
+  /** Writes and chmods, in order: `write <path> <text>` / `chmod <path>`. */
+  ops: string[]
+  /** Every git command line the guard ran. */
+  git: string[][]
 }
 
 export type Options = {
@@ -37,18 +45,55 @@ export type Options = {
   inject?: { path: string; beforeExistsCall: number; text: string }
   /** The organisation's managed settings, as $.settings.read({ source: 'policy' }) answers. */
   policy?: Record<string, unknown>
+  /** $.settings.read({ source: 'policy' }) rejects: the policy cannot be read. */
+  failPolicy?: boolean
   /** `git ls-files` is refused, as in a project that is not a git checkout. */
   noGit?: boolean
   /** Files under .veilio/ that git tracks (committed to the repository). */
   trackedVeilio?: string[]
+  /** The session's working directory ($.session.cwd); ROOT when absent. A
+   *  function: asked on every call, as the host reports the shell's
+   *  directory as each call starts (spec 086). */
+  cwd?: string | (() => string)
+  /** `git ls-files` (the whole project) answers with its output cut short. */
+  listTruncated?: boolean
+  /** `git ls-files -- ':(icase).veilio'` answers with its output cut short. */
+  veilioListTruncated?: boolean
+  /** `git ls-files` lists nothing: a folder inside a repository that tracks
+   *  none of its files. Otherwise the checkout also tracks a README.md, as a
+   *  real one tracks something (review round 1 #2: an empty listing is none). */
+  emptyListing?: boolean
   /** Leave $.clock to the test (mock.clock): no never-ending sleep, no
    *  recorded timers. */
   ownClock?: boolean
   /** Answer $.fs.read for a path only after this resolves: a slow disk. */
   slowRead?: (path: string) => Promise<void> | undefined
+  /** `chmod` runs but leaves the mode as it was (a file system that ignores it). */
+  chmodIgnored?: boolean
+  /** The machine is Windows ($.env OS=Windows_NT): no chmod, no stat. */
+  windows?: boolean
+  /** $.env HOME: where ~/.veilio is (spec 078).
+   *  `/home/test` when not given. */
+  home?: string
+  /** Spec 085 R2-3: by default ~/.veilio/written.json records the map and
+   *  aliases the project starts with, as Veilio wrote them. True: no record
+   *  (a map that came with the files). */
+  unrecorded?: boolean
+  /** $.env CDPATH (spec 086): a bare cd is also looked up under it. */
+  cdpath?: string
+  /** Removing a file fails (rm, or PowerShell's Remove-Item). */
+  rmFails?: boolean
+  /** The test registers its own env.get handler. */
+  ownEnv?: boolean
 }
 
-const abs = (p: string) => (p.startsWith('/') ? p : `${ROOT}/${p.replace(/^\.\//, '')}`)
+// A drive path (`C:\\Users\\dev`) is absolute too: a Windows home. A host
+// that is not Windows may hand it back resolved against its own directory.
+const abs = (p: string) => {
+  const drive = /(?:^|[\\/])([A-Za-z]:[\\/].*)$/.exec(p)
+  if (drive) return drive[1]!
+  return p.startsWith('/') ? p : `${ROOT}/${p.replace(/^\.\//, '')}`
+}
 
 export function project(
   on: TestOn,
@@ -63,12 +108,27 @@ export function project(
     timers: [],
     reads: [],
     mtimes: {},
+    modes: {},
+    ops: [],
+    git: [],
   }
+  // Spec 085 R2-3: the maps a project starts with were written by Veilio on
+  // this machine, unless the test says otherwise.
+  const home = opts.home ?? '/home/test'
+  const record = `${home}/.veilio/written.json`
+  const initial = {
+    map: p.files[`${ROOT}/.veilio/map.json`] ?? '',
+    aliases: p.files[`${ROOT}/.veilio/aliases.json`] ?? '',
+  }
+  let virtualRecord = !opts.unrecorded && !(record in p.files)
   const exists = (path: string) => {
     const a = abs(path)
+    if (a === record && virtualRecord) return true
     return a in p.files || Object.keys(p.files).some((f) => f.startsWith(`${a}/`))
   }
-  on('session.cwd', () => ({ value: ROOT }))
+  on('session.cwd', () => ({
+    value: typeof opts.cwd === 'function' ? opts.cwd() : (opts.cwd ?? ROOT),
+  }))
   let existsCalls = 0
   on('fs.exists', (_, e) => {
     if (
@@ -83,25 +143,54 @@ export function project(
   on('fs.read', async (_, e) => {
     const a = abs(e.path)
     p.reads.push(a)
+    if (a === record && virtualRecord && !(a in p.files)) {
+      virtualRecord = false
+      p.files[a] = JSON.stringify({
+        [ROOT]: `${await sha256(initial.map)}:${await sha256(initial.aliases)}`,
+      })
+    }
     await opts.slowRead?.(a)
     if (opts.failRead?.(a)) return { deny: 'EIO: the disk said no' }
-    const text = p.files[a]
+    const to = opts.links?.[a]
+    const text = p.files[to ? abs(to) : a]
     return text !== undefined ? { value: text } : { deny: `ENOENT: ${a}` }
   })
   on('fs.write', (_, e) => {
     const a = abs(e.path)
     if (opts.failWrite?.(a)) return { deny: 'EACCES: read-only file system' }
+    if (!(a in p.files)) p.modes[a] = 0o644
     p.files[a] = e.text
     p.writes.push({ path: a, text: e.text })
+    p.ops.push(`write ${a} ${e.text}`)
     return { value: undefined }
   })
   on('fs.stat', (_, e) => {
     const a = abs(e.path)
     const link = opts.links?.[a] ?? opts.links?.[e.path]
-    if (link) return { value: { kind: 'file', size: 1, mtimeMs: 0, isLink: true, realPath: link } }
+    // A link answers for what it leads to (T024 review: it said `file` for a
+    // folder too); one that leads nowhere is not there.
+    if (link) {
+      const t = abs(link)
+      // Not resolved (an lstat): the link itself, whether or not it leads anywhere.
+      if (!(e as { resolve?: boolean }).resolve)
+        return { value: { kind: 'link', size: 0, mtimeMs: 0, isLink: true, realPath: a } }
+      if (!exists(t)) return { deny: `ENOENT: ${a}` }
+      const kind = t in p.files ? 'file' : 'directory'
+      return {
+        value: { kind, size: p.files[t]?.length ?? 0, mtimeMs: 0, isLink: true, realPath: t },
+      }
+    }
     if (!exists(a)) return { deny: `ENOENT: ${a}` }
+    // A path that only leads to files is a directory, as on disk.
+    const kind = a in p.files ? 'file' : 'directory'
     return {
-      value: { kind: 'file', size: 1, mtimeMs: p.mtimes[a] ?? 0, isLink: false, realPath: a },
+      value: {
+        kind,
+        size: p.files[a]?.length ?? 0,
+        mtimeMs: p.mtimes[a] ?? 0,
+        isLink: false,
+        realPath: a,
+      },
     }
   })
   on('ui.log', (_, e) => {
@@ -116,17 +205,62 @@ export function project(
   // `git ls-files -z`, as a checkout of these files answers it: every file under
   // the root but git's own and Veilio's.
   on('process.run', (_, e) => {
-    if (opts.noGit || e.argv[0] !== 'git') return { deny: 'spawn git ENOENT' }
+    const ok = (stdout: string) => ({
+      value: {
+        exitCode: 0,
+        stdout,
+        stderr: '',
+        isStdoutTruncated: false,
+        isStderrTruncated: false,
+      },
+    })
+    // Spec 078 R6: `chmod 600 <path>` and `stat -f %Lp <path>`, as macOS answers.
+    if (e.argv[0] === 'chmod' && !opts.windows) {
+      const a = abs(e.argv[e.argv.length - 1]!)
+      if (!(a in p.files)) return { value: { exitCode: 1, stdout: '', stderr: 'No such file' } }
+      p.ops.push(`chmod ${a}`)
+      if (!opts.chmodIgnored) p.modes[a] = 0o600
+      return ok('')
+    }
+    if (e.argv[0] === 'stat' && !opts.windows) {
+      const a = abs(e.argv[e.argv.length - 1]!)
+      if (!(a in p.files)) return { value: { exitCode: 1, stdout: '', stderr: 'No such file' } }
+      return ok(`${(p.modes[a] ?? 0o644).toString(8)}\n`)
+    }
+    // Removing an older version's leftovers: `rm -f <path>`, or on Windows
+    // PowerShell's Remove-Item with the path as a literal.
+    if ((e.argv[0] === 'rm' && !opts.windows) || (e.argv[0] === 'powershell' && opts.windows)) {
+      p.ops.push(`run ${e.argv.join(' ')}`)
+      if (opts.rmFails) return { value: { exitCode: 1, stdout: '', stderr: 'denied' } }
+      const last = e.argv[e.argv.length - 1]!
+      const literal = /^Remove-Item -LiteralPath '(.*)' -Force$/.exec(last)?.[1]
+      // On Windows `\\` and `/` both separate: the file is found by either spelling.
+      const named = (literal ?? last).replace(/''/g, "'").replace(/\\/g, '/')
+      for (const f of Object.keys(p.files))
+        if ([named, abs(named)].includes(f.replace(/\\/g, '/'))) delete p.files[f]
+      return ok('')
+    }
+    if (opts.noGit || e.argv[0] !== 'git') return { deny: `spawn ${e.argv[0]} ENOENT` }
+    p.git.push([...e.argv])
     const tracked = Object.keys(p.files)
       .filter((f) => f.startsWith(`${ROOT}/`) && !/\/\.(git|veilio)\//.test(f))
       .map((f) => f.slice(ROOT.length + 1))
       .concat(opts.trackedVeilio ?? [])
+      .concat(opts.emptyListing ? [] : ['README.md'])
+      // `-- ':(icase).veilio'`: what git tracks under .veilio, any case.
+      .filter((f) => !e.argv.includes(':(icase).veilio') || /^\.veilio(?:\/|$)/i.test(f))
+    const cut = e.argv.includes(':(icase).veilio')
+      ? opts.veilioListTruncated === true
+      : opts.listTruncated === true
     return {
       value: {
         exitCode: 0,
-        stdout: tracked.map((f) => `${f}\0`).join(''),
+        // Cut short as the host cuts it: the first entry, then a partial one.
+        stdout: cut
+          ? `${tracked.filter((f) => !/^\.veilio/i.test(f))[0] ?? ''}\0part`
+          : tracked.map((f) => `${f}\0`).join(''),
         stderr: '',
-        isStdoutTruncated: false,
+        isStdoutTruncated: cut,
         isStderrTruncated: false,
       },
     }
@@ -140,9 +274,29 @@ export function project(
       return { value: undefined }
     })
   }
+  // Every name answers, as the host does (undefined when not set), unless
+  // the test answers env.get itself.
+  if (!opts.ownEnv)
+    on('env.get', (_, e) => ({
+      value:
+        e.name === 'OS' && opts.windows
+          ? 'Windows_NT'
+          : e.name === 'HOME'
+            ? home
+            : e.name === 'CDPATH'
+              ? opts.cdpath
+              : undefined,
+    }))
   const policy = opts.policy ?? {}
-  on('settings.read', () => ({ value: policy }))
+  on('settings.read', () =>
+    opts.failPolicy ? { deny: 'EACCES: managed settings unreadable' } : { value: policy }
+  )
   return p
+}
+
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 export function mapFile(map: Record<string, string>, extra: Record<string, unknown> = {}): string {

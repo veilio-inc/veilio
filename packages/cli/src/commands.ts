@@ -6,7 +6,8 @@
 //   2. Summaries, warnings and errors go to stderr, so they stay visible without
 //      corrupting that pipe.
 
-import { readFileSync } from 'node:fs'
+import { BlobsError, parseListing, scanListedBlobs } from './staged-blobs.js'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import {
@@ -34,7 +35,7 @@ import {
 } from '@veilio-inc/engine'
 import type { ParsedArgs } from './args.js'
 import { allCommandsHelp, optionsHelp } from './flags.js'
-import { clearMap, loadMap, resolveMapPath, saveMap } from './store.js'
+import { StoreRefusal, adoptStore, clearMap, loadMap, resolveMapPath, saveMap } from './store.js'
 import {
   contestedNote,
   misattributedNote,
@@ -45,16 +46,24 @@ import {
   localNumbering,
   redactedNote,
   redactionsIn,
+  readAliases,
 } from './reservations.js'
 import { readCredential } from './credential.js'
-import { describeAge, readRules } from './rules.js'
+import { RulesUnreadable, describeAge, readRules } from './rules.js'
 import { NO_RULES_SKIPPED, rulesSkippedSentences } from './client/rules-skipped.js'
-import { anonymizeOverTeam, reservedAnonymizeOverTeam, type Reserve } from './team-anonymize.js'
-import { thirdPartyNames } from './third-party.js'
+import {
+  anonymizeOverTeam,
+  reservedAnonymizeFilesOverTeam,
+  type Reserve,
+} from './team-anonymize.js'
+import { PROJECT_TOO_LARGE_NOTE, thirdPartyNames } from './third-party.js'
 
 export interface Io {
   cwd: string
   stdin: () => Promise<string>
+  /** Stdin as a stream of bytes (`scan --blobs`: git's blob stream holds any
+   *  byte, and is read as it arrives). */
+  stdinBytes: () => AsyncIterable<Buffer>
   stdout: (text: string) => void
   stderr: (text: string) => void
   /**
@@ -75,6 +84,9 @@ export interface Io {
    * process's environment. Injectable so tests never depend on the shell's.
    */
   env?: Readonly<Record<string, string | undefined>>
+  /** Wait this many milliseconds. Undefined: a timer. Only `vault unlock`
+   *  waits, once, for a rate limit; tests pass their own and never sleep. */
+  sleep?: (ms: number) => Promise<void>
 }
 
 /** Exit codes are the contract for CI and pre-commit hooks:
@@ -125,7 +137,17 @@ export async function runScrub(
   // The account's custom rules, as last pulled. Read from disk, never fetched.
   // Signed out means no rules, whatever the cache holds.
   const credential = readCredential(io.home)
-  const cached = credential ? readRules(credential, io.home) : null
+  let read: ReturnType<typeof readRules>
+  try {
+    read = credential ? readRules(credential, io.home) : null
+  } catch (err) {
+    // Spec 093 item 5: a cache that cannot be read stops the run, before
+    // anything is masked, printed or stored.
+    if (!(err instanceof RulesUnreadable)) throw err
+    io.stderr(`${BIN_NAME}: ${err.message}\n`)
+    return EXIT_ERROR
+  }
+  const cached = read
 
   // Signed in to a team: the team's namespace, as the web app and the MCP server
   // number (spec 030, F11). Signed out: no request - scrub stays offline.
@@ -165,37 +187,11 @@ export async function runScrub(
   //
   // So the person who is about to publish says so, and `maps push --team`
   // refuses a map that conflicts anyway - naming this flag as the remedy.
-  const mask = async (
-    source: string,
-    map: Record<string, string>,
-    options: Parameters<typeof anonymizeOverTeam>[3]
-  ): Promise<ReturnType<typeof anonymizeOverTeam> | null> => {
-    if (args.team && found.team && found.reserve) {
-      try {
-        return await reservedAnonymizeOverTeam(source, map, found.team, options, found.reserve)
-      } catch (err) {
-        // Nothing is written and nothing is printed. Numbering locally instead
-        // would hand back placeholders that look correct and collide — the
-        // failure this path exists to prevent. Retrying without reservation is
-        // deliberately NOT offered.
-        const why = err instanceof Error ? err.message : String(err)
-        io.stderr(
-          `${BIN_NAME}: could not reserve placeholder numbers from the team (${why}), ` +
-            `so nothing was masked and nothing was written. ` +
-            `Numbering locally here would produce placeholders that clash with a ` +
-            `teammate's without either side noticing.\n`
-        )
-        return null
-      }
-    }
-    return anonymizeOverTeam(
-      source,
-      map,
-      found.team ?? { namespace: {}, highest: {} },
-      options,
-      numbering
-    )
-  }
+  //
+  // One reservation for the whole call, every file together - more only past
+  // what one request may ask (e40: one per file met Cloud's rate limit on a
+  // 164-file project).
+  const reserveTeam = args.team && found.team && found.reserve ? found.reserve : null
 
   // Each file in its own language: the flag's, else its extension's, else a
   // guess from that file alone (spec 050 FR-004).
@@ -203,14 +199,9 @@ export async function runScrub(
     args.language !== 'auto' ? args.language : ((name ? languageOfPath(name) : null) ?? 'auto')
   // What the team's maps hold counts as known code too (security review of 8adc729).
   const keep = thirdPartyNames(inputs, [existingMap, found.team?.namespace ?? {}], io.cwd)
+  if (keep.tooLarge) io.stderr(`${PROJECT_TOO_LARGE_NOTE}\n`)
 
-  let toPersist: Record<string, string> = existingMap
-  const outputs: string[] = []
-  const added = new Map<string, number>()
-  const results: { name: string | null; result: ReturnType<typeof anonymizeOverTeam>['result'] }[] =
-    []
-  for (const input of inputs) {
-    const language = languageFor(input.name)
+  const optionsFor = (input: (typeof inputs)[number]): Parameters<typeof anonymizeOverTeam>[3] => {
     const own = keep.get(input) ?? new Set<string>()
     const rules = [
       ...(cached?.rules ?? []),
@@ -219,19 +210,67 @@ export async function runScrub(
     // The file's kind, never its path (engine spec 013 R19): the
     // environment-style credential rules apply, the test-file relaxation does not.
     const fileKind = input.name ? fileKindOf(input.name) : undefined
-    const masked = await mask(input.text, toPersist, {
-      language,
+    return {
+      language: languageFor(input.name),
       secrets: args.secrets,
       rules: rules.length ? rules : undefined,
       ...(fileKind ? { fileKind } : {}),
-    })
-    if (!masked) return EXIT_ERROR
-    const before = Object.keys(toPersist).length
-    toPersist = masked.toPersist
-    const label = LANGUAGE_LABELS[masked.result.language]
-    added.set(label, (added.get(label) ?? 0) + Object.keys(toPersist).length - before)
-    outputs.push(masked.result.anonymized)
-    results.push({ name: input.name, result: masked.result })
+    }
+  }
+
+  let toPersist: Record<string, string> = existingMap
+  const outputs: string[] = []
+  const added = new Map<string, number>()
+  const results: { name: string | null; result: ReturnType<typeof anonymizeOverTeam>['result'] }[] =
+    []
+  const record = (
+    input: (typeof inputs)[number],
+    result: ReturnType<typeof anonymizeOverTeam>['result'],
+    newEntries: number
+  ): void => {
+    const label = LANGUAGE_LABELS[result.language]
+    added.set(label, (added.get(label) ?? 0) + newEntries)
+    outputs.push(result.anonymized)
+    results.push({ name: input.name, result })
+  }
+  if (reserveTeam && found.team) {
+    let batch: Awaited<ReturnType<typeof reservedAnonymizeFilesOverTeam>>
+    try {
+      batch = await reservedAnonymizeFilesOverTeam(
+        inputs.map((input) => ({ source: input.text, options: optionsFor(input) })),
+        existingMap,
+        found.team,
+        reserveTeam
+      )
+    } catch (err) {
+      // Nothing is written and nothing is printed. Numbering locally instead
+      // would hand back placeholders that look correct and collide — the
+      // failure this path exists to prevent. Retrying without reservation is
+      // deliberately NOT offered.
+      const why = err instanceof Error ? err.message : String(err)
+      io.stderr(
+        `${BIN_NAME}: could not reserve placeholder numbers from the team (${why}), ` +
+          `so nothing was masked and nothing was written. ` +
+          `Numbering locally here would produce placeholders that clash with a ` +
+          `teammate's without either side noticing.\n`
+      )
+      return EXIT_ERROR
+    }
+    inputs.forEach((input, i) => record(input, batch.results[i]!, batch.added[i]!))
+    toPersist = batch.toPersist
+  } else {
+    for (const input of inputs) {
+      const masked = anonymizeOverTeam(
+        input.text,
+        toPersist,
+        found.team ?? { namespace: {}, highest: {} },
+        optionsFor(input),
+        numbering
+      )
+      const before = Object.keys(toPersist).length
+      toPersist = masked.toPersist
+      record(input, masked.result, Object.keys(toPersist).length - before)
+    }
   }
 
   saveMap(mapPath, toPersist, { force: args.force })
@@ -303,7 +342,8 @@ export async function runScrub(
     // has a comment beside code, so this fires on almost every run; surviving
     // --quiet would defeat the flag and teach people to stop passing it. The
     // engine reports it on every result either way, so nothing is hidden from a
-    // caller that wants it.
+    // caller that wants it. The figure is the comment text left as written: a
+    // name the map holds is masked in a comment and not counted.
     const comments = results.reduce(
       (sum, { result }) => ({
         total: sum.total + result.comments.total,
@@ -316,8 +356,8 @@ export async function runScrub(
       const { total, inline, characters } = comments
       const where = inline === 0 ? 'above the code' : `${inline} inside the body`
       io.stderr(
-        `${BIN_NAME}: ${total} comment${total === 1 ? '' : 's'} (${where}) left as written — ` +
-          `${characters} characters of prose are NOT masked. Names and ticket numbers in them go out as typed.\n`
+        `${BIN_NAME}: ${total} comment${total === 1 ? '' : 's'} (${where}) hold${total === 1 ? 's' : ''} text left as written — ` +
+          `${characters} characters. Names the map holds are masked in comments; people, customers, ticket numbers and other words go out as typed.\n`
       )
     }
     const secrets = results.flatMap(({ name, result }) => result.secrets.map((f) => ({ f, name })))
@@ -540,22 +580,43 @@ export async function runRestore(
 
 /** Detect-only pass for pre-commit hooks and CI. Never rewrites anything. */
 export async function runScan(args: ParsedArgs, io: Io): Promise<number> {
-  const targets =
-    args.files.length > 0
-      ? args.files.map((f) => ({ name: f, text: readFileSync(resolve(io.cwd, f), 'utf8') }))
-      : [{ name: '<stdin>', text: await io.stdin() }]
-
+  if (args.stdinName !== null && args.files.length > 0) {
+    io.stderr(
+      `${BIN_NAME}: --name names what comes on stdin, so it cannot be used with file names.\n`
+    )
+    return EXIT_ERROR
+  }
+  if (args.blobsFile !== null && (args.files.length > 0 || args.stdinName !== null)) {
+    io.stderr(
+      `${BIN_NAME}: --blobs reads its files from stdin, so it cannot be used with file names or --name.\n`
+    )
+    return EXIT_ERROR
+  }
   const all: { file: string; finding: SecretFinding }[] = []
-  for (const target of targets) {
-    const fileKind = target.name === '<stdin>' ? undefined : fileKindOf(target.name)
-    const language = target.name === '<stdin>' ? null : languageOfPath(target.name)
-    for (const finding of detectCredentials(target.text, {
+  const scanOne = (name: string, text: string) => {
+    const fileKind = name === '<stdin>' ? undefined : fileKindOf(name)
+    const language = name === '<stdin>' ? null : languageOfPath(name)
+    for (const finding of detectCredentials(text, {
       ...(fileKind ? { fileKind } : {}),
       ...(language ? { language } : {}),
-    })) {
-      all.push({ file: target.name, finding })
-    }
+    }))
+      all.push({ file: name, finding })
   }
+  if (args.blobsFile !== null) {
+    // Each listed blob is scanned as it arrives (review round 2): the stream
+    // is never held whole.
+    try {
+      const listing = parseListing(readFileSync(resolve(io.cwd, args.blobsFile), 'utf8'))
+      await scanListedBlobs(listing, io.stdinBytes(), scanOne)
+    } catch (err) {
+      if (!(err instanceof BlobsError)) throw err
+      io.stderr(`${BIN_NAME}: ${err.message}, so nothing was checked.\n`)
+      return EXIT_ERROR
+    }
+  } else if (args.files.length > 0)
+    for (const f of args.files) scanOne(f, readFileSync(resolve(io.cwd, f), 'utf8'))
+  // `--name`: stdin is scanned as that file would be (spec 085 L1).
+  else scanOne(args.stdinName ?? '<stdin>', await io.stdin())
 
   if (args.json) {
     io.stdout(
@@ -620,9 +681,64 @@ EXIT CODES
 EXAMPLES
   ${BIN_NAME} scrub src/billing.ts | pbcopy
   pbpaste | ${BIN_NAME} restore
-  git diff --cached | ${BIN_NAME} scan       # pre-commit gate
-  ${BIN_NAME} scan 'src/**/*.ts' --json > findings.json
+  git show :.env | ${BIN_NAME} scan --name .env   # one staged file, as the hook does
+  ${BIN_NAME} scan src/*.ts --json > findings.json
 
 Transformed code goes to stdout; everything else goes to stderr, so the CLI
 composes in a pipe.
 `
+
+/**
+ * `veilio maps adopt` (spec 085 R2-3, founder 2026-11-09): trust the map
+ * already in this project as one this machine wrote, so the guard puts its
+ * names back without asking to see them first. Shows the path and the entry
+ * count and asks, unless --yes. The only way a map Veilio did not record
+ * becomes trusted: no read, scrub or MCP call does it.
+ */
+export async function runMapsAdopt(
+  mapPath: string,
+  io: Io,
+  opts: { yes: boolean }
+): Promise<number> {
+  try {
+    if (!existsSync(mapPath)) {
+      io.stderr(`veilio: there is no map at ${mapPath} to adopt.\n`)
+      return EXIT_ERROR
+    }
+    const count = Object.keys(loadMap(mapPath)).length
+    // The record covers aliases.json too: shown, and refused unread (security review).
+    const aliases = readAliases(mapPath)
+    if (aliases.unreadable) {
+      io.stderr(
+        'veilio: .veilio/aliases.json is not a readable aliases file, so nothing was adopted.\n'
+      )
+      return EXIT_FINDINGS
+    }
+    const named = Object.keys(aliases.aliases).length
+    io.stdout(
+      `veilio: ${mapPath} holds ${count} ${count === 1 ? 'entry' : 'entries'} and ${named} ${named === 1 ? 'alias' : 'aliases'}. Adopting it tells the guard this map is yours, so its names are put back without being shown first.\n`
+    )
+    if (!opts.yes) {
+      if (!io.prompt) {
+        io.stderr(
+          'veilio: maps adopt asks before it adopts; run it in a terminal, or pass --yes.\n'
+        )
+        return EXIT_ERROR
+      }
+      const answer = (await io.prompt('Adopt this map? [y/N] ')).trim().toLowerCase()
+      if (answer !== 'y' && answer !== 'yes') {
+        io.stdout('veilio: nothing was adopted.\n')
+        return EXIT_OK
+      }
+    }
+    adoptStore(mapPath)
+    io.stdout(`veilio: adopted ${mapPath}.\n`)
+    return EXIT_OK
+  } catch (err) {
+    if (err instanceof StoreRefusal) {
+      io.stderr(`veilio: ${err.message}\n`)
+      return EXIT_FINDINGS
+    }
+    throw err
+  }
+}

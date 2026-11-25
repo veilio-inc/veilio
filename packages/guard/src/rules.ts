@@ -2,9 +2,10 @@
 // (spec 065 R10). The guard stays offline: it never fetches, it reads the CLI's
 // cache, `~/.veilio/rules.json`, and only when the cache belongs to the account
 // `~/.veilio/credential.json` is signed in as. It does not import the CLI, so
-// both files are read here with the CLI's tolerance: absent or damaged reads
-// as no rules, never as a failed load.
-import { isEngineBase, isSafeRegex, STORE_DIR } from './engine.ts'
+// both files are read here: absent or damaged reads as no rules, never as a
+// failed load, and a damaged cache is told apart for the band (the CLI stops
+// on one; the guard goes on masking without the rules and says so).
+import { isEngineBase, isSafeRegex, ruleRefusal, STORE_DIR } from './engine.ts'
 import type { CustomRule } from './engine.ts'
 
 export type RulesSkipped = {
@@ -12,16 +13,25 @@ export type RulesSkipped = {
   teamLocked: number
   unopenable: number
   refused: number
+  /** Team rules whose team key's sender this member has not confirmed (spec 085 R2-8). */
+  teamUnconfirmed: number
 }
 
 export type GuardRules = {
   /** In the CLI's order, the ones this guard may apply. */
   rules: CustomRule[]
   skipped: RulesSkipped
-  state: 'applied' | 'none-pulled' | 'other-account'
+  /** 'unreadable': rules.json is there and is not one the guard can apply. */
+  state: 'applied' | 'none-pulled' | 'other-account' | 'unreadable'
 }
 
-const zero = (): RulesSkipped => ({ vaultLocked: 0, teamLocked: 0, unopenable: 0, refused: 0 })
+const zero = (): RulesSkipped => ({
+  vaultLocked: 0,
+  teamLocked: 0,
+  unopenable: 0,
+  refused: 0,
+  teamUnconfirmed: 0,
+})
 export const NO_RULES: GuardRules = { rules: [], skipped: zero(), state: 'none-pulled' }
 
 type Json = Record<string, unknown>
@@ -61,7 +71,7 @@ async function keysHeld(
   dir: string,
   credential: Json,
   now: number
-): Promise<{ personal: boolean; team: string | null }> {
+): Promise<{ personal: boolean; team: string | null; teamConfirmed: boolean }> {
   const usable = (key: unknown): boolean => {
     try {
       return typeof key === 'string' && key !== '' && atob(key).length === 32
@@ -99,6 +109,15 @@ async function keysHeld(
       (keys as Json[]).some((k) => usable(k.key))
         ? (team.teamId as string)
         : null,
+    // The CLI's rule (withWritable): writable, and judged with a granter.
+    teamConfirmed:
+      Array.isArray(keys) &&
+      (keys as Json[]).some(
+        (k) =>
+          usable(k.key) &&
+          k.writable === true &&
+          typeof (k.granter as Json | undefined)?.publicKey === 'string'
+      ),
   }
 }
 
@@ -115,14 +134,23 @@ export async function readGuardRules(
   if (!home) return NO_RULES
   const dir = `${home.replace(/[\\/]+$/, '')}/${STORE_DIR}`
   const cache = await readJson(read, `${dir}/rules.json`)
+  const credential = await readJson(read, `${dir}/credential.json`)
   if (
     !cache ||
     typeof cache.pulledAt !== 'string' ||
     !Array.isArray(cache.rules) ||
     !cache.rules.every(isRule)
-  )
-    return NO_RULES
-  const credential = await readJson(read, `${dir}/credential.json`)
+  ) {
+    // Spec 093 (review round 1): no rule is applied either way, but a cache
+    // that is there and damaged is said apart from none pulled, to someone
+    // signed in. A read that fails is taken as no file: the host's read does
+    // not say why it failed.
+    const there = await read(`${dir}/rules.json`).then(
+      () => true,
+      () => false
+    )
+    return there && credential ? { ...NO_RULES, state: 'unreadable' } : NO_RULES
+  }
   const owner = (k: string) =>
     typeof credential?.[k] === 'string' && credential[k] !== '' && credential[k] === cache[k]
   if (!owner('instance') || !owner('account')) return { ...NO_RULES, state: 'other-account' }
@@ -132,6 +160,7 @@ export async function readGuardRules(
     teamLocked: count(s.teamLocked),
     unopenable: count(s.unopenable),
     refused: count(s.refused),
+    teamUnconfirmed: count(s.teamUnconfirmed),
   }
   // What the engine would skip silently (a pattern its matcher refuses, a
   // replace rule under its own base) is counted, so the band says so.
@@ -144,7 +173,18 @@ export async function readGuardRules(
       skipped[r.scope === 'team' ? 'teamLocked' : 'vaultLocked']++
       continue
     }
-    if (!isSafeRegex(r.pattern) || (r.type === 'replace' && isEngineBase(r.placeholder)))
+    // Spec 085 R2-8: a team rule only under a key whose sender was confirmed.
+    if (r.scope === 'team' && !held.teamConfirmed) {
+      skipped.teamUnconfirmed++
+      continue
+    }
+    // Spec 085 R2-7: judged again as the engine judges an opened rule - a
+    // team whitelist must name exact identifiers.
+    if (
+      !isSafeRegex(r.pattern) ||
+      (r.type === 'replace' && isEngineBase(r.placeholder)) ||
+      ruleRefusal(r, r.scope === 'team' ? 'team' : 'personal') !== null
+    )
       skipped.refused++
     else rules.push(r)
   }

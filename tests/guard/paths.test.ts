@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_RAW_ONLY, isRawOnly, pathsInCommand } from '../../packages/guard/src/paths.ts'
+import {
+  cdTargets,
+  DEFAULT_RAW_ONLY,
+  isRawOnly,
+  normalisePath,
+  normaliseRawOnlyPattern,
+  pathsInCommand,
+  rawOnlyDirectories,
+  shortNameAlias,
+  windowsAlias,
+} from '../../packages/guard/src/paths.ts'
 
 // FR-004: files that must never reach the model are refused before the tool
 // runs. A project can add patterns; it cannot remove the built-in ones.
@@ -139,4 +149,154 @@ describe('isRawOnly: case', () => {
       expect(isRawOnly(p, [])).toBe(true)
     }
   )
+})
+
+// Spec 078 R4: `.`/`..` resolved, and the directories a cd may not enter,
+// derived from the patterns (never a hand-kept list).
+describe('normalisePath, rawOnlyDirectories, cdTargets (spec 078)', () => {
+  it.each([
+    ['.aws/sso/../credentials', '.aws/credentials'],
+    ['./.kube/./config', '.kube/config'],
+    ['a/../../.veilio', '../.veilio'],
+    ['/x/../.aws', '/.aws'],
+    ['~/.aws/', '~/.aws'],
+    ['..', '..'],
+    ['.', '.'],
+  ])('normalises %j to %j', (path, want) => {
+    expect(normalisePath(path)).toBe(want)
+  })
+
+  it('derives the directories of the slash patterns, with each leading part', () => {
+    const dirs = rawOnlyDirectories([...DEFAULT_RAW_ONLY, 'secrets/**', 'config/prod/*.yaml'])
+    for (const d of ['.veilio', '.kube', '.aws', '.azure', '.config', '.config/gcloud', '.docker'])
+      expect(dirs).toContain(d)
+    expect(dirs).toContain('secrets')
+    expect(dirs).toContain('config/prod')
+    expect(dirs).toContain('config')
+    expect(dirs).not.toContain('.env')
+  })
+
+  it.each([
+    ['cd .aws', ['.aws']],
+    ['ls && cd a; pushd b', ['a', 'b']],
+    ['cd -P x', ['x']],
+    ['cd', []],
+    ['grep cd src', []],
+    ['ls & cd y', ['y']],
+    ['(cd z)', ['z']],
+  ])('finds the cd targets of %j', (command, want) => {
+    expect(cdTargets(command)).toEqual(want)
+  })
+})
+
+// Security review of the MCP raw-only refusal: Windows spellings of a
+// raw-only file. NTFS opens `.env::$DATA`, `.env:x` and `.env.` as `.env`, and
+// `ENV~1` is its 8.3 short name. String-level here; a live Windows check is
+// still owed.
+describe('Windows spellings of a raw-only path (spec 078)', () => {
+  it.each([
+    '.env::$DATA',
+    '.env:x',
+    '.env.',
+    '.env. .',
+    'C:\\work\\.env::$DATA',
+    'keys/id_rsa.',
+    '.veilio./map.json',
+  ])('isRawOnly(%j)', (path) => {
+    expect(isRawOnly(path, [])).toBe(true)
+  })
+  it.each(['C:\\work\\a:b.txt', 'src/x.ts:stream', 'ENV~1', 'C:\\PROGRA~1\\x', 'keys/ID_RSA~2'])(
+    'windowsAlias(%j): a stream or a short name, which no name match can judge',
+    (path) => {
+      expect(windowsAlias(path)).toBe(true)
+    }
+  )
+  it.each(['C:\\work\\src\\a.ts', 'src/a.ts', '/home/dev/notes~.md', 'a~b/c.ts'])(
+    'windowsAlias(%j) is false',
+    (path) => {
+      expect(windowsAlias(path)).toBe(false)
+    }
+  )
+})
+
+// Review round 2 #2: an 8.3 short name is a Windows thing; elsewhere `~1` in
+// a shell word is git's or a backup's (`HEAD~1`, `main~3`).
+describe('shortNameAlias is Windows-only (spec 078 review round 2)', () => {
+  it.each(['HEAD~1', 'main~3', 'ENV~1'])('%j is not a short name off Windows', (word) => {
+    expect(shortNameAlias(word, false)).toBe(false)
+  })
+  it.each(['ENV~1', 'C:\\PROGRA~1\\x'])('%j is a short name on Windows', (word) => {
+    expect(shortNameAlias(word, true)).toBe(true)
+  })
+  it('defaults to the platform it runs on', () => {
+    expect(shortNameAlias('ENV~1')).toBe(process.platform === 'win32')
+  })
+})
+
+// Spec 085 L19: the audit's spellings. Each component is read as the file it
+// names on NTFS (stream and trailing dots or spaces dropped), not only the last.
+describe('Windows names of a raw-only path (spec 085 L19)', () => {
+  it.each([
+    'C:/repo/.npmrc::$DATA',
+    'C:/repo/.env::$DATA',
+    'C:/repo/.veilio::$INDEX_ALLOCATION/map.json',
+    'C:/repo/.npmrc.',
+    'C:/repo/.env:notes',
+    '/repo/.env. ',
+  ])('isRawOnly(%j)', (path) => {
+    expect(isRawOnly(path, [])).toBe(true)
+  })
+  it.each(['src/a.ts', 'C:/repo/src/time:12.ts'])('isRawOnly(%j) is false', (path) => {
+    expect(isRawOnly(path, [])).toBe(false)
+  })
+})
+
+// Spec 085 part 3, R2-15 (security audit run-2): a rawOnly pattern written
+// with a leading `/` or `./`, a trailing `/`, or backslashes protected
+// nothing, and the cd check read it differently. One normaliser, in the
+// engine, for every reader; a pattern that can never match is reported.
+describe('rawOnly patterns are read the way paths are (R2-15)', () => {
+  it.each([
+    ['/work/p/secrets/db.yml', 'secrets/'],
+    ['/work/p/config/prod.yml', '/config/prod.yml'],
+    ['/work/p/secrets/x', './secrets/x'],
+    ['C:\\p\\secrets\\a.yml', 'secrets\\**'],
+  ])('%s is raw-only under %s', (path, pattern) => {
+    expect(isRawOnly(path, [pattern])).toBe(true)
+  })
+
+  it('the cd check reads them the same way', () => {
+    expect(rawOnlyDirectories(['/config/prod.yml'])).toEqual(
+      rawOnlyDirectories(['config/prod.yml'])
+    )
+    expect(rawOnlyDirectories(['secrets/'])).toEqual(rawOnlyDirectories(['secrets/**']))
+    expect(rawOnlyDirectories(['secrets\\**'])).toEqual(rawOnlyDirectories(['secrets/**']))
+  })
+
+  it('a pattern that can never match is reported, and still applied as written', () => {
+    for (const p of ['../x', 'C:/x', '.', '/', './', '~/.ssh/**', 'a/../..'])
+      expect(normaliseRawOnlyPattern(p), p).toBeNull()
+    expect(normaliseRawOnlyPattern('/config/prod.yml')).toBe('config/prod.yml')
+    // As on main: a reported pattern loses nothing it matched before.
+    expect(isRawOnly('/work/p/~/.ssh/id', ['~/.ssh/**'])).toBe(true)
+    expect(rawOnlyDirectories(['~/.ssh/**'])).toEqual(['~', '~/.ssh'])
+  })
+
+  // Review of the run-2 guard branch: `**` stays match-all, and `..` inside
+  // a pattern is resolved rather than refused.
+  it.each([
+    ['**', '/work/p/src/a.ts', true],
+    ['/**', '/work/p/src/a.ts', true],
+    ['secrets/../config/**', '/work/p/config/prod.yml', true],
+    ['secrets/../config/**', '/work/p/secrets/db.yml', false],
+  ])('%s against %s: %s', (pattern, path, raw) => {
+    expect(isRawOnly(path, [pattern])).toBe(raw)
+  })
+
+  it('normal forms of **, /** and secrets/../config/**', () => {
+    expect(normaliseRawOnlyPattern('**')).toBe('**')
+    expect(normaliseRawOnlyPattern('/**')).toBe('**')
+    expect(normaliseRawOnlyPattern('secrets/../config/**')).toBe('config/**')
+    expect(rawOnlyDirectories(['secrets/../config/**'])).toEqual(['config'])
+  })
 })
