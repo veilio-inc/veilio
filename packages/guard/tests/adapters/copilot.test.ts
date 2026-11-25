@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -14,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Adapter } from '../../src/hook/adapter.ts'
 import type { Answer } from '../../src/hook/failclosed.ts'
+import { removedFileFor } from '../../src/adapters/copilot.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
 // (T002, Copilot 1.0.105). Each test runs a recorded payload through the
@@ -296,6 +300,83 @@ describe('Copilot: the session', () => {
       })
     )
     expect(second.out).not.toContain(secret)
+  })
+})
+
+// Audit of 2026-11-25, security finding 3 (T022y7): the next event's process
+// learns what the session removed from a file of the values, outside the
+// project. The forms it is then recognised in are the core's (parity.test.ts).
+describe('Copilot: the credentials a session removed, kept for its next events (T022y7)', () => {
+  const secret = 'Tr0ub4dor&3xq'
+  const shell = (text: string) =>
+    recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  const file = () => removedFileFor(root, 's1')
+  const remove = async () =>
+    expect((await answer(shell(`password = "${secret}"\n`))).out).not.toContain(secret)
+
+  it('kept under the home folder, private, and not in the project', async () => {
+    await remove()
+    expect(file().startsWith(join(home, '.veilio'))).toBe(true)
+    expect(JSON.parse(readFileSync(file(), 'utf8'))).toContain(secret)
+    expect(statSync(file()).mode & 0o777).toBe(0o600)
+    const inProject = readFileSync(join(root, '.veilio', 'sessions', 'copilot-s1.json'), 'utf8')
+    expect(inProject).not.toContain(secret)
+  })
+
+  it('glued to other text in a later event, it is removed again', async () => {
+    await remove()
+    // No key beside it: only the memory of the first event can find it.
+    const { out } = await answer(shell(`connecting as admin with (${secret}zz) now\n`))
+    expect(out).not.toContain(secret)
+  })
+
+  it('once that file is gone, nothing more is passed on: the session does not start over', async () => {
+    await remove()
+    rmSync(file())
+    const { answer: a, out } = await answer(shell(`connecting as admin with ${secret}\n`))
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(secret)
+    expect(out).toContain('Start a new Copilot session')
+    expect((await answer(recorded('preToolUse-view'))).answer.kind).toBe('refuse')
+  })
+
+  it('a file that has lost one of the removed values is not trusted either', async () => {
+    await remove()
+    writeFileSync(file(), '[]')
+    const { answer: a, out } = await answer(shell(`connecting as admin with ${secret}\n`))
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(secret)
+  })
+
+  it('a value put into that file by someone else is not taken for a removed one', async () => {
+    await remove()
+    writeFileSync(file(), JSON.stringify([secret, 'settlement-report']))
+    const { answer: a, out } = await answer(shell('the settlement-report is ready\n'))
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain('settlement-report')
+  })
+
+  it('a file readable by others is not trusted', async () => {
+    await remove()
+    chmodSync(file(), 0o644)
+    expect((await answer(shell('ok\n'))).answer.kind).toBe('withhold')
+  })
+
+  it("at a session's start, another session's file untouched for a day is removed", async () => {
+    await remove()
+    const old = removedFileFor(root, 'gone')
+    const recent = removedFileFor(root, 'other')
+    for (const f of [old, recent]) writeFileSync(f, '["x"]', { mode: 0o600 })
+    const twoDaysAgo = new Date(Date.now() - 48 * 3600_000)
+    utimesSync(old, twoDaysAgo, twoDaysAgo)
+    utimesSync(file(), twoDaysAgo, twoDaysAgo)
+    await copilot.run(recorded('sessionStart', (p) => (p.source = 'resume')))
+    expect(existsSync(old)).toBe(false)
+    expect(existsSync(recent)).toBe(true)
+    // The session's own is kept, whatever its age: its hashes still need it.
+    expect(existsSync(file())).toBe(true)
   })
 })
 

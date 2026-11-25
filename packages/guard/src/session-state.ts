@@ -3,9 +3,14 @@
 // Claude Code keeps the guard in its process for the whole session. Copilot,
 // Codex, Cursor and Antigravity start the hook program anew for every event,
 // so the session's state lives in .veilio/sessions/<agent>-<session>.json:
-// the credentials destroyed so far (as salted hashes, never values: one
-// redacted in a result must stay redacted when it comes back), the
-// placeholders minted, and the files already indexed. Only startSession
+// the credentials destroyed so far (as salted hashes: one redacted in a
+// result must stay redacted when it comes back), the placeholders minted, and
+// the files already indexed. The destroyed values themselves are kept too, in
+// a file of the caller's choosing outside the project (`removed`, 0600): the
+// core recognises one again in another form (reversed, encoded, spaced, a
+// slice) only from the value, which a hash cannot give back (audit of
+// 2026-11-25; before it, hashes only). The hashes say which values that file
+// must hold, so losing it cannot reset what the session has destroyed. Only startSession
 // creates the file, at the agent's session start; any later event that finds
 // it missing, or any doubt about it (a link, loose permissions, corrupt or
 // foreign content), is an error: the caller refuses or withholds until a new
@@ -24,7 +29,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { STORE_DIR } from './engine.ts'
 
 export type Agent = 'copilot' | 'codex' | 'cursor' | 'antigravity'
@@ -169,6 +174,57 @@ export function loadSession(root: string, agent: Agent, session: string): Loaded
   }
 }
 
+/** The values in `path` that `state` destroyed. One of its hashes without a
+ *  value, or any doubt about the file, is an error: the caller fails closed. */
+export function loadRemoved(
+  path: string,
+  state: SessionState
+): { ok: true; values: string[] } | { ok: false; reason: string } {
+  if (state.destroyed.length === 0) return { ok: true, values: [] }
+  try {
+    const st = lstatSync(path)
+    if (!st.isFile() || (st.mode & 0o077) !== 0)
+      return { ok: false, reason: 'the file of removed credentials is not a private regular file' }
+    const all: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    if (!isStringArray(all))
+      return { ok: false, reason: 'the file of removed credentials is malformed' }
+    // A value with no hash is left from an update that did not finish: not this session's.
+    const values = [...new Set(all)].filter((v) => hasDestroyed(state, v))
+    if (values.length < state.destroyed.length)
+      return { ok: false, reason: 'a credential this session removed is no longer on record' }
+    return { ok: true, values }
+  } catch (e) {
+    return {
+      ok: false,
+      reason: `the file of removed credentials cannot be read (${code(e) ?? 'error'})`,
+    }
+  }
+}
+
+/** Under the session's lock: `values` added to those in `path`, written whole
+ *  (beside, 0600, rename) on every update, so the file is as fresh as the
+ *  session's own. */
+function saveRemoved(path: string, values: readonly string[]): void {
+  let kept: unknown = []
+  try {
+    kept = JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    // none yet, or unreadable: what this update marks is written, and a hash
+    // left without its value fails the next load
+  }
+  const all = [...new Set([...(isStringArray(kept) ? kept : []), ...values])]
+  if (all.length === 0) return
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+  const fd = openSync(tmp, 'wx', 0o600)
+  try {
+    writeSync(fd, JSON.stringify(all))
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, path)
+}
+
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 type Held = { release: () => void; held: () => boolean }
@@ -255,15 +311,17 @@ export async function withLock<T>(path: string, fn: () => Promise<T>): Promise<T
 
 /** Read, change and write the session's state under a lock, so two hook
  *  processes of one session keep both their changes. `mark` records a
- *  destroyed credential by its salted hash. */
+ *  destroyed credential by its salted hash, and its value in `removed` when
+ *  the caller names that file (see loadRemoved). */
 export function updateSession(
   root: string,
   agent: Agent,
   session: string,
   change: (state: SessionState, mark: (value: string) => void) => void,
-  now: number
+  now: number,
+  removed?: string
 ): Loaded {
-  return write(root, agent, session, change, now, 'update')
+  return write(root, agent, session, change, now, 'update', removed)
 }
 
 /** At the agent's session start (Antigravity: its first model call): create
@@ -301,7 +359,8 @@ function write(
   session: string,
   change: (state: SessionState, mark: (value: string) => void) => void,
   now: number,
-  mode: 'start' | 'resume' | 'update'
+  mode: 'start' | 'resume' | 'update',
+  removed?: string
 ): Loaded {
   const bad = idProblem(session)
   if (bad) return { ok: false, reason: bad }
@@ -320,10 +379,14 @@ function write(
           : loadSession(root, agent, session)
       if (!loaded.ok) return loaded
       const state = loaded.state
+      const marked: string[] = []
       change(state, (value) => {
         const h = hashOf(state.salt, value)
         if (!state.destroyed.includes(h)) state.destroyed.push(h)
+        marked.push(value)
       })
+      // Values first: a hash is never on record without its value.
+      if (removed !== undefined) saveRemoved(removed, marked)
       const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
       const fd = openSync(tmp, 'wx', 0o600)
       try {

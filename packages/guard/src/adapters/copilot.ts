@@ -9,7 +9,7 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { readFile, readdir, realpath } from 'node:fs/promises'
+import { readFile, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
@@ -28,7 +28,13 @@ import {
   type Check,
   type Stash,
 } from '../restore-on-disk.ts'
-import { hasDestroyed, loadSession, startSession, updateSession } from '../session-state.ts'
+import {
+  hasDestroyed,
+  loadRemoved,
+  loadSession,
+  startSession,
+  updateSession,
+} from '../session-state.ts'
 import {
   PLACEHOLDER,
   insideProject,
@@ -74,6 +80,10 @@ const short = (text: string) => createHash('sha256').update(text).digest('hex').
 export function stashDirFor(root: string, session: string): string {
   return join(homedir(), '.veilio', 'stash', short(root), `copilot-${short(session)}.stash`)
 }
+
+/** Where the credentials a session removed are kept (session-state.ts), beside its stashes. */
+export const removedFileFor = (root: string, session: string): string =>
+  stashDirFor(root, session).replace(/\.stash$/, '.removed')
 
 /** Where a session's placeholder-named links are recorded (R13), beside its stashes. */
 export const linksDirFor = (root: string, session: string): string =>
@@ -259,8 +269,11 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
 }
 
 /**
- * The strings in `texts` that could be a credential destroyed earlier in the
- * session, to check against its salted hashes: each word between spaces, with
+ * For the restore of a written file, which also runs where no session's
+ * removed values have been learned (the sweeps at a turn's end and a
+ * session's start, another session's stash): the strings in `texts` that
+ * could be a credential the stash's session destroyed, to check against its
+ * salted hashes: each word between spaces, with
  * the quotes, brackets and punctuation around it trimmed, and its pieces
  * between `=`, `:`, `,` and `;`. A credential may hold any character, so a
  * word is never cut at a character inside it.
@@ -385,6 +398,17 @@ export async function run(payload: unknown): Promise<Answer> {
       if (name.endsWith('.stash'))
         await sweepStashes(join(stashes, name), checkFor, dead, inProject)
       else if (name.endsWith('.links')) await removeLinks(join(stashes, name), dead, g.root)
+      else if (
+        name.includes('.removed') &&
+        join(stashes, name) !== removedFileFor(g.root, session)
+      ) {
+        // Written at each of its session's events: a day untouched, like the
+        // session file itself (session-state.ts), and its session is over. A
+        // write cut short left a `.tmp` beside it, removed the same way.
+        const st = await stat(join(stashes, name)).catch(() => null)
+        if (st && Date.now() - st.mtimeMs > 24 * 3600_000)
+          await rm(join(stashes, name), { force: true })
+      }
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -395,15 +419,20 @@ export async function run(payload: unknown): Promise<Answer> {
       at,
       `Veilio could not read this session's state (${loaded.reason}). Start a new Copilot session.`
     )
+  // A credential destroyed earlier in this session stays destroyed, in any
+  // form the core recognises: this process learns each one before it reads
+  // anything (T022y7).
+  const removedFile = removedFileFor(g.root, session)
+  const removed = loadRemoved(removedFile, loaded.state)
+  if (!removed.ok)
+    return no(
+      at,
+      `Veilio could not read this session's state (${removed.reason}). Start a new Copilot session.`
+    )
+  g.destroyed.learn(removed.values)
   g.rememberShown(loaded.state.shown ?? {})
   const budget = g.invocation()
 
-  // A credential destroyed earlier in this session stays destroyed: the
-  // session keeps it as a salted hash, so each candidate value is checked.
-  const recall = (texts: string[]) => {
-    const known = candidatesIn(texts).filter((w) => hasDestroyed(loaded.state, w))
-    if (known.length) g.destroyed.learn(known)
-  }
   // ...and one destroyed now is kept for the rest of the session. If that
   // cannot be saved, nothing of this event is passed on.
   const keep = (): boolean =>
@@ -416,7 +445,8 @@ export async function run(payload: unknown): Promise<Answer> {
         // ...and what it showed, for the events after this one (T022d).
         state.shown = { ...state.shown, ...g.shownNames() }
       },
-      Date.now()
+      Date.now(),
+      removedFile
     ).ok
 
   const tool = typeof p.toolName === 'string' ? p.toolName : ''
@@ -436,7 +466,6 @@ export async function run(payload: unknown): Promise<Answer> {
     const state = g.index?.state
     if (state === 'new' || state === 'indexing')
       await g.indexProject(deadline, budget).catch(() => undefined)
-    recall([text])
     const [scan] = g.learnTogether([text])
     await g.learnRuleNames([text], budget)
     const masked = g.applyText(text, 'prompt', scan, budget)
@@ -446,9 +475,6 @@ export async function run(payload: unknown): Promise<Answer> {
 
   if (at === 'before-tool') {
     if (SUBAGENT.has(tool)) return { kind: 'refuse', reason: NO_SUBAGENT }
-    // What this session destroyed counts in the checks below (a placeholder
-    // standing for it is never put back).
-    recall([typeof args === 'string' ? args : JSON.stringify(args ?? null)])
     // A path holding placeholders is followed to its real file (R13); the
     // links it needs are made only once every check below has passed.
     const named = placeholderPaths(tool, args, cwd)
@@ -610,7 +636,6 @@ export async function run(payload: unknown): Promise<Answer> {
         at,
         'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'
       )
-    recall([text])
     const r = await restoreOnDisk(before, restoreCheck(loaded.state))
     // Only once every file is done: a restore cut short is finished at the turn's end.
     await dropStash(stash)
@@ -622,7 +647,6 @@ export async function run(payload: unknown): Promise<Answer> {
       ),
     ]
   }
-  recall([text])
   // A search whose paths could not be read (refused before it ran, unless
   // the hook failed open) is still masked as a search, not as shell output.
   const events =

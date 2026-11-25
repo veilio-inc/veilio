@@ -213,3 +213,81 @@ it.each<[string, string, string]>([
   expect(viaCopilot.text).toBe(text)
   expect(viaCopilot.map).toEqual(claude.map)
 })
+
+// Audit of 2026-11-25, security finding 3 (T022y7): a credential the session
+// removed is caught again in another form. Claude Code holds one guard for
+// the session; Copilot starts a process per event, so what was removed has to
+// be there for the next one. Each row: the form, and what both agents do.
+const REMOVED = ['AKIA', 'IOSFODNN7EXAMPLE'].join('')
+const rot13 = (s: string) =>
+  s.replace(/[A-Z]/g, (c) => String.fromCharCode(((c.charCodeAt(0) - 65 + 13) % 26) + 65))
+const FORMS: [string, string, 'withheld' | 'passed on'][] = [
+  ['reversed', [...REMOVED].reverse().join(''), 'withheld'],
+  ['base64', Buffer.from(REMOVED).toString('base64'), 'withheld'],
+  ['hex', Buffer.from(REMOVED).toString('hex'), 'withheld'],
+  ['spaced', [...REMOVED].join(' '), 'withheld'],
+  ['punctuated', [...REMOVED].join('-'), 'withheld'],
+  ['lower case', REMOVED.toLowerCase(), 'withheld'],
+  ['a 16-character slice', REMOVED.slice(2, 18), 'withheld'],
+  // What the core does not catch, on either agent (declared in Copilot's COVERAGE.md).
+  ['a 12-character slice', REMOVED.slice(2, 14), 'passed on'],
+  ['rot13', rot13(REMOVED), 'passed on'],
+]
+it.each(FORMS)(
+  'a removed credential shown later %s: the same on both agents',
+  async (_name, form, expected) => {
+    const file = join(root, 'src', 'pay.ts')
+    const notes = join(root, 'notes.txt')
+    const source = `const k = "${REMOVED}"\n`
+    writeFileSync(file, source)
+    const read = (path: string, content: string) => ({
+      type: 'text',
+      file: { filePath: path, content, numLines: 1, startLine: 1, totalLines: 1 },
+    })
+    const verdict = (withheld: boolean, text: string) =>
+      withheld ? 'withheld' : text.includes(form) ? 'passed on' : 'removed'
+
+    // Claude Code: the read that removes it, then the form from the shell and from a file.
+    freshHome()
+    const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
+    await g.load(root, home)
+    const first = await g.afterTool(
+      'Read',
+      { tool: 'Read', file_path: file },
+      { result: read(file, source) }
+    )
+    expect(JSON.stringify(first)).not.toContain(REMOVED)
+    const viaClaude = []
+    for (const [tool, args, result] of [
+      ['Bash', { tool: 'Bash', command: 'cat notes.txt' }, { stdout: `${form}\n`, stderr: '' }],
+      ['Read', { tool: 'Read', file_path: notes }, read(notes, `${form}\n`)],
+    ] as const) {
+      const out = await g.afterTool(tool, args, { result })
+      viaClaude.push(verdict('deny' in out, JSON.stringify('deny' in out ? '' : out.result)))
+    }
+
+    // Copilot: each of the three is a new process.
+    freshHome()
+    const event = { sessionId: 's1', timestamp: 1, cwd: root }
+    const after = (toolName: string, toolArgs: unknown, text: string) =>
+      copilot.run({
+        ...event,
+        toolName,
+        toolArgs,
+        toolResult: { resultType: 'success', textResultForLlm: text },
+      })
+    await copilot.run({ ...event, source: 'new' })
+    expect(JSON.stringify(await after('view', { path: file }, source))).not.toContain(REMOVED)
+    const viaCopilot = []
+    for (const [tool, args, text] of [
+      ['bash', { command: 'cat notes.txt' }, `${form}\n${DONE}`],
+      ['view', { path: notes }, `${form}\n`],
+    ] as const) {
+      const a = await after(tool, args, text)
+      viaCopilot.push(verdict(a.kind === 'withhold', a.kind === 'replace-result' ? a.text : ''))
+    }
+
+    expect(viaClaude).toEqual([expected, expected])
+    expect(viaCopilot).toEqual(viaClaude)
+  }
+)
