@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Adapter } from '../../src/hook/adapter.ts'
-import type { Answer } from '../../src/hook/failclosed.ts'
+import { FAILED, type Answer } from '../../src/hook/failclosed.ts'
+import { runHook } from '../../src/hook/main.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
 // (T002, Copilot 1.0.105). Each test runs a recorded payload through the
@@ -51,6 +52,8 @@ function recorded(name: string, change: (p: Record<string, unknown>) => void = (
   const payload = JSON.parse(text) as Record<string, unknown>
   // One session for the whole test, started as Copilot starts it.
   payload.sessionId = 's1'
+  // A note on a rebuilt fixture, not a field Copilot sent.
+  delete payload._rebuilt
   change(payload)
   return payload
 }
@@ -460,6 +463,80 @@ describe('Copilot: an event the adapter cannot place (T022m)', () => {
     expect(a.kind).toBe('replace-result')
     expect(out).toContain('settle')
     expect(out).not.toContain(CANARY)
+  })
+})
+
+// Spec 069 T022y2 (audit I1, I4). The hook program is run as it runs for
+// Copilot (runHook, the real adapter): a payload whose `cwd` or `sessionId`
+// cannot be read still has a moment, so it gets that moment's refusal and
+// exit 0, where exit 2 would let the raw result through. And a top-level
+// field the recordings do not have that holds text stops a tool event, as it
+// stops a prompt.
+describe('Copilot: a payload that cannot be read fails closed by its moment (T022y2)', () => {
+  const run = (payload: unknown) =>
+    runHook({
+      adapterUrl: new URL('../../src/adapters/copilot.ts', import.meta.url).href,
+      stdin: JSON.stringify(payload),
+      deadlineMs: 5_000,
+    })
+  const unreadable: Array<[string, (p: Record<string, unknown>) => void]> = [
+    ['no cwd', (p) => delete p.cwd],
+    ['cwd null', (p) => (p.cwd = null)],
+    ['sessionId a number', (p) => (p.sessionId = 7)],
+  ]
+
+  it.each(unreadable)('a tool result, %s: withheld, exit 0', async (_, change) => {
+    const r = await run(recorded('postToolUse-view', change))
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.stdout).modifiedResult.textResultForLlm).toBe(FAILED)
+  })
+
+  it.each(unreadable)('a tool call, %s: refused, exit 0', async (_, change) => {
+    const r = await run(recorded('preToolUse-view', change))
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.stdout)).toEqual({
+      permissionDecision: 'deny',
+      permissionDecisionReason: FAILED,
+    })
+  })
+
+  it.each(unreadable)('a prompt, %s: blocked, exit 0', async (_, change) => {
+    const r = await run(recorded('userPromptTransformed', change))
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.stdout)).toEqual({ modifiedTransformedPrompt: FAILED })
+  })
+
+  it('an event that is no moment still exits 2', async () => {
+    expect((await run(recorded('notification'))).code).toBe(2)
+    expect((await run(recorded('permissionRequest-bash', (p) => delete p.cwd))).code).toBe(2)
+  })
+
+  it.each(['error', 'response', 'note'])(
+    'a tool result beside a top-level %s that holds text is withheld',
+    async (field) => {
+      const payload = recorded('postToolUse-view', (p) => {
+        p[field] = `failed near ${CANARY}`
+      })
+      const { answer: a, out } = await answer(payload)
+      expect(a).toEqual({ kind: 'withhold', reason: FAILED })
+      expect(out).not.toContain(CANARY)
+    }
+  )
+
+  it('a tool call beside a top-level field that holds text is refused', async () => {
+    const payload = recorded('preToolUse-view', (p) => {
+      p.context = [{ text: 'x' }]
+    })
+    expect((await answer(payload)).answer).toEqual({ kind: 'refuse', reason: FAILED })
+  })
+
+  it('a tool event with an unknown top-level field that holds no text goes on as before', async () => {
+    const extra = (p: Record<string, unknown>) => {
+      p.turn = 3
+      p.interactive = true
+    }
+    expect((await answer(recorded('preToolUse-view', extra))).answer.kind).toBe('allow')
+    expect((await answer(recorded('postToolUse-view', extra))).answer.kind).toBe('replace-result')
   })
 })
 
