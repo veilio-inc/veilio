@@ -71,7 +71,7 @@ describe('the veilio-guard program', () => {
     const payload = recorded('postToolUse-bash')
     const lines = Array.from(
       { length: 10_000 },
-      (_, i) => `src/ledger.ts:${i}: const total = ${CANARY}.settle(${i})`
+      (_, i) => `${i}: const total = ${CANARY}.settle(${i})`
     )
     ;(payload.toolResult as Record<string, unknown>).textResultForLlm = lines.join('\n')
 
@@ -84,6 +84,13 @@ describe('the veilio-guard program', () => {
     expect(text).toContain('settle(9999)')
     expect(r.stdout).not.toContain(CANARY)
   }, 30_000)
+
+  it('input that is not JSON: exit 2 and no answer, said on stderr', async () => {
+    const r = await program(['copilot'], 'not json')
+    expect(r.code).toBe(2)
+    expect(r.stdout).toBe('')
+    expect(r.stderr).toContain('not an event')
+  })
 
   it('an agent it does not know: exit 2, no answer', async () => {
     const r = await program(['nobody'], '{}')
