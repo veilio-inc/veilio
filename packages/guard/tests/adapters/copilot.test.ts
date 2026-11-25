@@ -229,6 +229,24 @@ describe('Copilot: before a tool', () => {
     expect((await answer(payload)).answer.kind).toBe('refuse')
   })
 
+  // T022y4 (security audit): a patch with no header this guard reads names no
+  // file, so it was checked against none; a later Copilot that accepts another
+  // header or a plain diff would write unchecked and unrestored.
+  it.each([
+    '*** Begin Patch\n--- a/.env\n+++ b/.env\n@@\n-x\n+y\n*** End Patch',
+    '*** Begin Patch\n*** Rename File: src/ledger.ts -> src/x.ts\n*** End Patch',
+    '',
+  ])('a patch that names no file is refused: %j', async (patch) => {
+    const payload = recorded('preToolUse-apply_patch', (p) => {
+      p.toolArgs = patch
+    })
+    const { answer: a } = await answer(payload)
+    expect(a).toEqual({
+      kind: 'refuse',
+      reason: 'Veilio refused this patch: it cannot tell which files it writes.',
+    })
+  })
+
   it.each(['glob', 'edit', 'create'])('%s: the result comes back masked too', async (tool) => {
     const payload = recorded('postToolUse-rg', (p) => {
       p.toolName = tool

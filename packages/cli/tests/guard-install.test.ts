@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -7,6 +8,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
@@ -240,6 +242,31 @@ describe('veilio guard install --agent copilot', () => {
     ).toBe(0)
     expect(all()).toMatch(/not saved|slower/i)
   })
+
+  // T022y4 (security audit): hooks.json names the program every hook runs, so
+  // only the user may write it, whatever the umask and whatever was there.
+  it.skipIf(process.platform === 'win32')(
+    'the plugin folder and its two files are owner-only, on a first install and over a looser folder left behind',
+    async () => {
+      const modes = () =>
+        [pluginDir(), join(pluginDir(), 'plugin.json'), join(pluginDir(), 'hooks.json')].map((f) =>
+          (statSync(f).mode & 0o777).toString(8)
+        )
+      const umask = process.umask(0o002)
+      try {
+        await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
+        expect(modes()).toEqual(['700', '600', '600'])
+        // A looser folder left behind (no plugin.json, so nothing is uninstalled first).
+        chmodSync(pluginDir(), 0o775)
+        rmSync(join(pluginDir(), 'plugin.json'))
+        chmodSync(join(pluginDir(), 'hooks.json'), 0o664)
+        await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
+        expect(modes()).toEqual(['700', '600', '600'])
+      } finally {
+        process.umask(umask)
+      }
+    }
+  )
 
   it('an agent the guard has no adapter for is refused', async () => {
     expect(await runGuardInstall({ agent: 'notepad', acceptUnverified: false }, io(), deps())).toBe(

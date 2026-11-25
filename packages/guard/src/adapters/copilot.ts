@@ -485,8 +485,9 @@ export async function run(payload: unknown): Promise<Answer> {
       if ('deny' in checked) return { kind: 'refuse', reason: checked.deny }
     }
     const writes = writtenPaths(tool, args, cwd)
-    // A patch whose files cannot be named was checked against none of them.
-    if (writes === null && tool === 'apply_patch')
+    // A patch whose files cannot be named was checked against none of them;
+    // one that names no file at all likewise (T022y4).
+    if ((writes === null || writes.length === 0) && tool === 'apply_patch')
       return {
         kind: 'refuse',
         reason: 'Veilio refused this patch: it cannot tell which files it writes.',
