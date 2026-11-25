@@ -217,3 +217,18 @@ describe.each(AGENTS.filter((a) => !NOT_YET.includes(a)))('the %s adapter', (age
     })
   }
 })
+
+// Spec 069 T022m: a payload whose moment cannot be read ends the hook program
+// with exit 2 and no answer, and Copilot then passes the raw result on. So a
+// payload that carries a tool's result is an after-tool moment whatever else
+// it lacks: the adapter withholds it, where an exit could only leak.
+describe('the copilot adapter: a tool result is always placed', () => {
+  it.each(payloadsFor('copilot', 'after-tool').map((f) => [f.name, f.payload] as const))(
+    '%s without toolArgs is still an after-tool moment',
+    (_, payload) => {
+      const rest = { ...(payload as Record<string, unknown>) }
+      delete rest.toolArgs
+      expect(ADAPTERS.copilot!.moment(rest)).toBe('after-tool')
+    }
+  )
+})

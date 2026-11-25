@@ -407,6 +407,62 @@ describe('Copilot: search results (code review of T018)', () => {
   })
 })
 
+// Spec 069 T022m: an event the adapter cannot place fails closed. A hook that
+// exits 2 lets the raw result through, so a tool result is an after-tool
+// moment by its `toolResult` alone, and a field the adapter does not know that
+// holds text stops the event (spec 083's rule, with Copilot's own fields).
+describe('Copilot: an event the adapter cannot place (T022m)', () => {
+  it('a tool result without toolArgs is withheld', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      delete p.toolArgs
+    })
+    expect(copilot.moment(payload)).toBe('after-tool')
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a prompt with a field the adapter does not know that holds text is blocked', async () => {
+    const payload = recorded('userPromptTransformed', (p) => {
+      p.attachedContext = [{ text: `see ${CANARY}` }]
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('block-prompt')
+    expect(out).not.toContain(CANARY)
+    expect(out).not.toContain('current_datetime')
+  })
+
+  it('a prompt with an unknown field that holds no text is masked as before', async () => {
+    const payload = recorded('userPromptTransformed', (p) => {
+      p.turn = 3
+      p.interactive = true
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('prompt')
+    expect(out).toContain('current_datetime')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a tool result with a key the adapter does not know that holds text is withheld', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      ;(p.toolResult as Record<string, unknown>).sessionLog = `opened ${CANARY}`
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a tool result with an unknown key that holds no text is masked as before', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      ;(p.toolResult as Record<string, unknown>).durationMs = 12
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain('settle')
+    expect(out).not.toContain(CANARY)
+  })
+})
+
 describe('Copilot: parallel events in one batch', () => {
   it('two results at once are both masked, with one placeholder for the same name', async () => {
     // Copilot runs one turn's tools at once, so their hooks run in parallel.

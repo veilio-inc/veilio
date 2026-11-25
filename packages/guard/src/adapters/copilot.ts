@@ -13,7 +13,7 @@ import { readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
-import type { Answer, Moment } from '../hook/failclosed.ts'
+import { FAILED, type Answer, type Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
 import { STAMP, hash } from '../hook/stamp.ts'
 import {
@@ -43,6 +43,7 @@ import {
   unmakeLinks,
   type Plan,
 } from '../placeholder-links.ts'
+import { unknownTextField } from '../prompt-fields.ts'
 
 export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
   'session-start': ['allow'],
@@ -56,6 +57,13 @@ export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
 }
 
 type Payload = Record<string, unknown>
+
+// The fields of the recorded payloads (Copilot 1.0.105). Another one that
+// holds text is one the guard cannot check, so the event is not passed on
+// (spec 083's rule; T022m). `prompt` is the text as typed: the model is sent
+// `transformedPrompt`.
+const PROMPT_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'prompt', 'transformedPrompt'])
+const RESULT_FIELDS = new Set(['resultType', 'textResultForLlm'])
 
 const short = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 
@@ -106,8 +114,10 @@ export function moment(payload: unknown): Moment {
   const p = payloadOf(payload)
   if ('hookName' in p || 'toolInput' in p)
     throw new Error('a Copilot event this adapter does not handle')
-  if (typeof p.toolName === 'string' && 'toolArgs' in p)
-    return 'toolResult' in p ? 'after-tool' : 'before-tool'
+  // A result is placed by `toolResult` alone: an event this cannot place ends
+  // the hook with exit 2, and Copilot then passes the raw result on (T022m).
+  if ('toolResult' in p) return 'after-tool'
+  if (typeof p.toolName === 'string' && 'toolArgs' in p) return 'before-tool'
   if (typeof p.transformedPrompt === 'string') return 'prompt'
   if (!('toolName' in p) && ('stopReason' in p || 'reason' in p)) return 'turn-end'
   // An interactive start has no initial prompt: `source` alone marks it.
@@ -362,6 +372,7 @@ export async function run(payload: unknown): Promise<Answer> {
   }
 
   if (at === 'prompt') {
+    if (unknownTextField(p, PROMPT_FIELDS) !== undefined) return no(at, FAILED)
     const text = p.transformedPrompt as string
     const state = g.index?.state
     if (state === 'new' || state === 'indexing')
@@ -487,6 +498,9 @@ export async function run(payload: unknown): Promise<Answer> {
 
   // After the tool.
   const result = (p.toolResult ?? {}) as Payload
+  // Without its arguments the call cannot be read as any tool's (T022m).
+  if (!('toolArgs' in p) || unknownTextField(result, RESULT_FIELDS) !== undefined)
+    return no(at, FAILED)
   const text = result.textResultForLlm
   if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
   const writes = writtenPaths(tool, args, cwd)
