@@ -294,6 +294,17 @@ describe('Copilot: before a tool', () => {
 })
 
 describe('Copilot: the session', () => {
+  // T022z5: Copilot 1.0.116 starts the first prompt's hook beside the session
+  // start's (live run, 2026-11-25: the prompt's hook finished first, and the
+  // session was blocked). The prompt waits a moment for the state file.
+  it("a first prompt whose hook runs before the session start's has finished is masked, not blocked", async () => {
+    const other = (p: Record<string, unknown>) => (p.sessionId = 's2')
+    const prompt = copilot.run(recorded('userPromptTransformed', other))
+    await new Promise((done) => setTimeout(done, 300))
+    await copilot.run(recorded('sessionStart', other))
+    expect((await prompt).kind).toBe('prompt')
+  })
+
   it('an event in a session that never started fails closed', async () => {
     const other = (name: string) => recorded(name, (p) => (p.sessionId = 'never-started'))
     expect((await answer(other('postToolUse-view'))).answer.kind).toBe('withhold')
@@ -701,6 +712,33 @@ describe('Copilot: a payload that cannot be read fails closed by its moment (T02
       expect(() => copilot.moment(call(), 'toString')).toThrow()
     })
   })
+
+  // T022z5: Copilot 1.0.116 adds the call's id to every tool event (recorded
+  // live, 2026-11-25: `call_` and 32 hex digits).
+  it("a tool event with the call's id, as Copilot 1.0.116 sends it, goes on as before", async () => {
+    const id = (p: Record<string, unknown>) => {
+      p.toolCallId = 'call_0e44516a235b496d821d680427850f3d'
+    }
+    expect((await answer(recorded('preToolUse-view', id))).answer.kind).toBe('allow')
+    expect((await answer(recorded('postToolUse-view', id))).answer.kind).toBe('replace-result')
+  })
+
+  it.each([['words'], [{ text: 'x' }]])(
+    'a call id that is not an id (%j) is a field that holds text: refused and withheld',
+    async (toolCallId) => {
+      const id = (p: Record<string, unknown>) => {
+        p.toolCallId = typeof toolCallId === 'string' ? `call_1 ${toolCallId}` : toolCallId
+      }
+      expect((await answer(recorded('preToolUse-view', id))).answer).toEqual({
+        kind: 'refuse',
+        reason: FAILED,
+      })
+      expect((await answer(recorded('postToolUse-view', id))).answer).toEqual({
+        kind: 'withhold',
+        reason: FAILED,
+      })
+    }
+  )
 
   it('a tool event with an unknown top-level field that holds no text goes on as before', async () => {
     const extra = (p: Record<string, unknown>) => {

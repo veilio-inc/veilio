@@ -76,6 +76,17 @@ type Payload = Record<string, unknown>
 const PROMPT_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'prompt', 'transformedPrompt'])
 const TOOL_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult'])
 const RESULT_FIELDS = new Set(['resultType', 'textResultForLlm'])
+// Copilot 1.0.116 adds the call's id to a tool event (`call_` and hex digits,
+// recorded live 2026-11-25). An id of that form is not text; anything else
+// under that name is an unknown field like any other (T022z5).
+const CALL_ID = /^[A-Za-z0-9_-]{1,200}$/
+const unknownToolField = (p: Payload) =>
+  unknownTextField(
+    typeof p.toolCallId === 'string' && CALL_ID.test(p.toolCallId)
+      ? { ...p, toolCallId: undefined }
+      : p,
+    TOOL_FIELDS
+  )
 
 const short = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 
@@ -510,7 +521,14 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
   if (g.state === 'off') return { kind: 'allow' }
-  const loaded = loadSession(g.root, 'copilot', session)
+  let loaded = loadSession(g.root, 'copilot', session)
+  // Copilot 1.0.116 starts the first prompt's hook beside the session start's
+  // (live run, 2026-11-25): a prompt that finds no state waits up to a second
+  // for it before it is blocked (T022z5).
+  for (let i = 0; at === 'prompt' && !loaded.ok && i < 10; i++) {
+    await new Promise((done) => setTimeout(done, 100))
+    loaded = loadSession(g.root, 'copilot', session)
+  }
   if (!loaded.ok)
     return no(
       at,
@@ -561,7 +579,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
 
   if (at === 'before-tool') {
     if (SUBAGENT.has(tool)) return { kind: 'refuse', reason: NO_SUBAGENT }
-    if (unknownTextField(p, TOOL_FIELDS) !== undefined) return no(at, FAILED)
+    if (unknownToolField(p) !== undefined) return no(at, FAILED)
     // A path holding placeholders is followed to its real file (R13); the
     // links it needs are made only once every check below has passed.
     const named = placeholderPaths(tool, args, cwd)
@@ -694,7 +712,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
   // Without its arguments the call cannot be read as any tool's (T022m).
   if (
     !('toolArgs' in p) ||
-    unknownTextField(p, TOOL_FIELDS) !== undefined ||
+    unknownToolField(p) !== undefined ||
     unknownTextField(result, RESULT_FIELDS) !== undefined
   )
     return no(at, FAILED)
