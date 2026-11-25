@@ -233,6 +233,18 @@ describe('placeholder-named links (R13)', () => {
     expect(reason(a)).toMatch(/__PKG__99\.ts is not a name Veilio can put back/)
   })
 
+  // Spec 069 T022h: a map Veilio has no record of writing (spec 085) restores
+  // only what the session has shown, and a link is a restore.
+  it('an unrecorded map makes no link for a placeholder the session has not shown', async () => {
+    writeFileSync(join(home, '.veilio', 'written.json'), '{}')
+    const a = await pre('view', { path: join(root, 'src', '__PKG__16.ts') })
+    expect(a.kind).toBe('refuse')
+    expect(() => lstatSync(join(root, 'src', '__PKG__16.ts'))).toThrow(/ENOENT/)
+    // Refused where the path is walked, before any link is planned (the core
+    // check would refuse it too).
+    expect(reason(a)).toMatch(/__PKG__16\.ts is not a name Veilio can put back/)
+  })
+
   it('a link never becomes a way to a raw-only file: judged on the real path', async () => {
     const a = await pre('view', { path: '__PKG__20/.env' })
     expect(a.kind).toBe('refuse')
