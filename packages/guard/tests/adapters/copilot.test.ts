@@ -487,6 +487,45 @@ describe('Copilot: rg content read as its files (T022j)', () => {
     expect(out).toContain('deploy/k8s.yaml-3-    value: ')
   })
 
+  // Audit of 2026-11-25, I2 (T022y5). Copilot's rg prints line numbers only
+  // when the call asks for them (`-n`): a kept session log shows `path: text`
+  // for a call without it. No hook payload of such a call is recorded, so
+  // this default is taken from that log.
+  it.each(['rg', 'grep'])(
+    '%s content without -n, a key on one line and its value on the next: the value is redacted',
+    async (toolName) => {
+      mkdirSync(join(root, 'deploy'))
+      writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+      const call = rg(
+        'deploy/k8s.yaml:  - name: DB_PASSWORD\ndeploy/k8s.yaml-    value: qx7mkplzrvnwtyb',
+        {
+          '-A': 1,
+        }
+      )
+      delete (call.toolArgs as Record<string, unknown>)['-n']
+      const { answer: a, out } = await answer({ ...call, toolName })
+      expect(a.kind).toBe('replace-result')
+      expect(out).not.toContain('qx7mkplzrvnwtyb')
+      expect(out).toContain('deploy/k8s.yaml-    value: ')
+    }
+  )
+
+  // The declared limit (COVERAGE.md): should a Copilot version number the
+  // lines of a call that did not ask for it, the value under its key is not
+  // read as one. Pinned so the declaration changes with the behaviour.
+  it('content without -n whose lines are numbered all the same: the value under its key is not removed', async () => {
+    mkdirSync(join(root, 'deploy'))
+    writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+    const call = rg(
+      'deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb',
+      {
+        '-A': 1,
+      }
+    )
+    delete (call.toolArgs as Record<string, unknown>)['-n']
+    expect((await answer(call)).out).toContain('qx7mkplzrvnwtyb')
+  })
+
   it('a secret file named for its key: masked, and remembered for the next event', async () => {
     mkdirSync(join(root, 'secrets'))
     writeFileSync(join(root, 'secrets', 'db_password'), 'xq9mk2plzrvnw7\n')

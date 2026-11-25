@@ -178,9 +178,15 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
     case 'grep': {
       // How the result is printed, under the Grep tool's own names: the core
       // reads a content result by them (spec 074; T022j).
-      const format = Object.fromEntries(
-        ['-n', '-A', '-B', '-C', 'output_mode'].filter((k) => k in a).map((k) => [k, a[k]])
-      )
+      // Copilot's rg numbers its lines only when asked to (`-n: true`); the
+      // core's default is Claude Code's, numbered (audit of 2026-11-25, I2).
+      // Taken from a kept session log: no hook payload without `-n` is recorded.
+      const format = {
+        ...Object.fromEntries(
+          ['-A', '-B', '-C', 'output_mode'].filter((k) => k in a).map((k) => [k, a[k]])
+        ),
+        '-n': a['-n'] === true,
+      }
       // Every path it searches is checked, not only the first (security review).
       // Under both keys, one would go unchecked: refused.
       if (a.paths !== undefined && a.path !== undefined) return null

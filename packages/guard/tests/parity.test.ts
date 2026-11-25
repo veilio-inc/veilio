@@ -158,6 +158,28 @@ const search =
     expect(viaCopilot.map).toEqual(claude.map)
   }
 it.each(SEARCHES)('rg, %s: the same masked text and the same map', search('rg', 'paths'))
+
+// Audit of 2026-11-25, I2 (T022y5): Copilot's rg numbers its lines only when
+// asked to, Claude Code's Grep unless told not to. The same unnumbered text,
+// each call in its own agent's words.
+it.each(['rg', 'grep'])('%s without -n is read as Grep with -n false', async (toolName) => {
+  const content = `deploy/k8s.yaml:  - name: DB_PASSWORD\ndeploy/k8s.yaml-    value: qx7mkplzrvnwtyb`
+  const args = { pattern: 'x', output_mode: 'content', '-A': 1 }
+  const claude = await throughClaude(
+    'Grep',
+    { tool: 'Grep', ...args, '-n': false, path: root },
+    { mode: 'content', numFiles: 1, filenames: [], content, numLines: 2 }
+  )
+  const viaCopilot = await throughCopilot(
+    'postToolUse-rg',
+    { ...args, paths: [root] },
+    content,
+    toolName
+  )
+  const text = (claude.result as { content: string }).content
+  expect(text).not.toContain('qx7mkplzrvnwtyb')
+  expect(viaCopilot.text).toBe(text)
+})
 it.each(SEARCHES)('grep, %s: the same masked text and the same map', search('grep', 'path'))
 
 // The shell's output: one plain `grep` or `rg` is read as its files' text
