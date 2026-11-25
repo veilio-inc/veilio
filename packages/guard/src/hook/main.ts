@@ -133,7 +133,8 @@ if (isMain) {
     stdin: Buffer.concat(chunks).toString('utf8'),
     deadlineMs: DEADLINE_MS[agent as keyof typeof DEADLINE_MS],
   })
-  process.stdout.write(r.stdout)
+  // The exit waits for the answer: on a pipe a write is not finished when it
+  // returns, and an exit then cuts an answer over 64 KiB (T022y1).
   process.stderr.write(r.stderr)
-  process.exit(r.code)
+  process.stdout.write(r.stdout, () => process.exit(r.code))
 }
