@@ -64,6 +64,8 @@ function deps(
     node: string
     killed: boolean
     saved: boolean
+    /** What `copilot plugin list --json` says of the earlier plugin; null: it cannot say. */
+    registered: boolean | null
   }> = {}
 ): GuardDeps {
   return {
@@ -76,6 +78,19 @@ function deps(
         return { code: 1, stdout: '', stderr: 'killed by SIGTERM' }
       if (args[0] === '--version')
         return { code: 0, stdout: `GitHub Copilot CLI ${over.version ?? '1.0.105'}.\n`, stderr: '' }
+      if (args[0] === 'plugin' && args[1] === 'list')
+        return over.registered === null
+          ? { code: 1, stdout: '', stderr: 'unknown option --json' }
+          : {
+              code: 0,
+              stdout: JSON.stringify([
+                { name: 'computer-use', enabled: false, source: 'builtin' },
+                ...(over.registered
+                  ? [{ name: 'veilio-guard', enabled: true, source: 'installed' }]
+                  : []),
+              ]),
+              stderr: '',
+            }
       if (args[0] === 'plugin' && args[1] === 'install')
         return { code: over.install ?? 0, stdout: '', stderr: over.install ? 'install failed' : '' }
       if (args[0] === 'plugin' && args[1] === 'uninstall')
@@ -138,7 +153,11 @@ describe('veilio guard install --agent copilot', () => {
     expect(calls).toEqual([
       ['copilot', '--version'],
       ['/usr/bin/env', 'node', '--version'],
+      // Whether an earlier install left a plugin registered (T022z7).
+      ['copilot', 'plugin', 'list', '--json'],
     ])
+    // T022z7: Copilot offers no way to ask, outside a session, which hooks it loaded.
+    expect(out.join('')).toMatch(/does not check that Copilot loads/)
     // The coverage statement: what holds, and what does not.
     expect(all()).toMatch(/12 files indexed/)
     expect(all()).toMatch(/fails open|let the raw result through/i)
@@ -249,22 +268,61 @@ describe('veilio guard install --agent copilot', () => {
     expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
       0
     )
-    expect(calls.some((c) => c[1] === 'plugin')).toBe(false)
+    expect(calls.some((c) => c[1] === 'plugin' && c[2] !== 'list')).toBe(false)
     expect(readdirSync(join(home, '.copilot', 'hooks'))).toEqual(['veilio-guard.json'])
   })
 
   // An install from before T022z5 left a plugin: on a Copilot that loads its
   // hooks, every event would run the guard twice.
-  it('an earlier install as a plugin is removed first', async () => {
+  // T022z7: Copilot is asked whether the plugin is registered; the folder
+  // under ~/.veilio is not the record of that.
+  it.each([
+    ['registered, its folder there', true, true],
+    ['registered, its folder gone', true, false],
+  ])('an earlier install as a plugin, %s, is uninstalled first', async (_, registered, folder) => {
+    if (folder) earlierPlugin()
+    expect(
+      await runGuardInstall(
+        { agent: 'copilot', acceptUnverified: false },
+        io(),
+        deps({ registered })
+      )
+    ).toBe(0)
+    expect(calls.filter((c) => c[1] === 'plugin')).toEqual([
+      ['copilot', 'plugin', 'list', '--json'],
+      ['copilot', 'plugin', 'uninstall', 'veilio-guard'],
+    ])
+    expect(existsSync(pluginDir())).toBe(false)
+    expect(existsSync(hooksFile())).toBe(true)
+  })
+
+  it('its folder left behind, Copilot not knowing the plugin: the folder goes, and nothing is uninstalled', async () => {
     earlierPlugin()
     expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
       0
     )
     expect(calls.filter((c) => c[1] === 'plugin')).toEqual([
-      ['copilot', 'plugin', 'uninstall', 'veilio-guard'],
+      ['copilot', 'plugin', 'list', '--json'],
     ])
     expect(existsSync(pluginDir())).toBe(false)
-    expect(existsSync(hooksFile())).toBe(true)
+  })
+
+  it('a Copilot that cannot list its plugins: the folder decides, as before', async () => {
+    earlierPlugin()
+    expect(
+      await runGuardInstall(
+        { agent: 'copilot', acceptUnverified: false },
+        io(),
+        deps({ registered: null })
+      )
+    ).toBe(0)
+    expect(calls.filter((c) => c[1] === 'plugin').at(-1)).toEqual([
+      'copilot',
+      'plugin',
+      'uninstall',
+      'veilio-guard',
+    ])
+    expect(existsSync(pluginDir())).toBe(false)
   })
 
   it('an earlier plugin that cannot be removed: nothing is installed beside it', async () => {
@@ -273,10 +331,45 @@ describe('veilio guard install --agent copilot', () => {
       await runGuardInstall(
         { agent: 'copilot', acceptUnverified: false },
         io(),
-        deps({ uninstall: 1 })
+        deps({ registered: true, uninstall: 1 })
       )
     ).toBe(1)
     expect(existsSync(hooksFile())).toBe(false)
+  })
+
+  // T022z7: COPILOT_HOME decides where a file that runs programs is written.
+  it.each([['relative/home'], ['.'], ['']])(
+    'COPILOT_HOME that is not an absolute path (%j) is refused, and nothing is written or run',
+    async (copilotHome) => {
+      for (const run of [
+        () =>
+          runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), {
+            ...deps(),
+            copilotHome,
+          }),
+        () => runGuardUninstall({ agent: 'copilot' }, io(), { ...deps(), copilotHome }),
+      ]) {
+        err = []
+        expect(await run()).toBe(1)
+        expect(err.join('')).toMatch(/COPILOT_HOME must be an absolute path/)
+      }
+      expect(calls).toEqual([])
+      expect(built).toEqual([])
+      expect(existsSync(join(home, '.copilot'))).toBe(false)
+    }
+  )
+
+  // T022z7: only a hooks file this command wrote is replaced or removed.
+  it('a veilio-guard.json there that install did not write is left, by install and by uninstall', async () => {
+    mkdirSync(join(home, '.copilot', 'hooks'), { recursive: true })
+    const theirs = '{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"./mine.sh"}]}}'
+    writeFileSync(hooksFile(), theirs)
+    expect(await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())).toBe(
+      1
+    )
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(1)
+    expect(err.join('')).toContain(`${hooksFile()} was not written by veilio guard install`)
+    expect(readFileSync(hooksFile(), 'utf8')).toBe(theirs)
   })
 
   it('an index that was not saved: installed, and the reader is told the hooks will be slower', async () => {
@@ -338,7 +431,7 @@ describe('veilio guard uninstall --agent copilot', () => {
     await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
     calls = []
     expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(0)
-    expect(calls).toEqual([])
+    expect(calls).toEqual([['copilot', 'plugin', 'list', '--json']])
     expect(readdirSync(join(home, '.copilot', 'hooks'))).toEqual(['mine.json'])
     expect(readdirSync(join(home, '.veilio')).sort()).toEqual(['credential.json'])
     expect(existsSync(join(cwd, '.veilio', 'map.json'))).toBe(true)
@@ -352,24 +445,45 @@ describe('veilio guard uninstall --agent copilot', () => {
 
   it('an earlier install as a plugin is removed too', async () => {
     earlierPlugin()
-    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(0)
-    expect(calls).toEqual([['copilot', 'plugin', 'uninstall', 'veilio-guard']])
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps({ registered: true }))).toBe(0)
+    expect(calls).toEqual([
+      ['copilot', 'plugin', 'list', '--json'],
+      ['copilot', 'plugin', 'uninstall', 'veilio-guard'],
+    ])
     expect(existsSync(pluginDir())).toBe(false)
     expect(all()).toMatch(/Removed/)
   })
 
-  it('a plugin.json that is not JSON is left alone, and nothing is run', async () => {
+  it('a plugin registered with no folder and no hooks file is still uninstalled', async () => {
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps({ registered: true }))).toBe(0)
+    expect(calls.at(-1)).toEqual(['copilot', 'plugin', 'uninstall', 'veilio-guard'])
+    expect(all()).toMatch(/Removed/)
+  })
+
+  // T022z7: the hooks file is what runs the guard now; it goes whatever the
+  // plugin step does, and the failure is reported after.
+  it('the plugin cannot be uninstalled: the hooks file is removed all the same, and the failure reported', async () => {
+    await runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
+    earlierPlugin()
+    expect(
+      await runGuardUninstall({ agent: 'copilot' }, io(), deps({ registered: true, uninstall: 1 }))
+    ).toBe(1)
+    expect(existsSync(hooksFile())).toBe(false)
+    expect(err.join('')).toMatch(/copilot plugin uninstall failed/)
+  })
+
+  it('a folder there whose plugin.json is not this plugin is left alone', async () => {
     mkdirSync(pluginDir(), { recursive: true })
     writeFileSync(join(pluginDir(), 'plugin.json'), '{ not json')
-    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(1)
-    expect(calls).toEqual([])
+    expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(0)
+    expect(calls.some((c) => c[2] === 'uninstall')).toBe(false)
     expect(existsSync(join(pluginDir(), 'plugin.json'))).toBe(true)
   })
 
-  it('nothing installed: says so, and runs nothing', async () => {
+  it('nothing installed: says so, and uninstalls nothing', async () => {
     expect(await runGuardUninstall({ agent: 'copilot' }, io(), deps())).toBe(0)
     expect(all()).toMatch(/not installed/i)
-    expect(calls).toEqual([])
+    expect(calls).toEqual([['copilot', 'plugin', 'list', '--json']])
   })
 })
 

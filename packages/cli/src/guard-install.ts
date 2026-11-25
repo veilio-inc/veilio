@@ -11,9 +11,9 @@
 // known (R2).
 import { execFile } from 'node:child_process'
 import { mkdir, readFile, rm, rmdir } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { VERIFIED, buildProjectIndex, hookProgram } from '@veilio-inc/guard'
 import type { Io } from './commands.js'
 import { writeSecretJson } from './secret-file.js'
@@ -94,6 +94,33 @@ const COVERAGE = [
   '- a tool the guard does not know has its result withheld, never passed on.',
 ].join('\n')
 
+/** Why COPILOT_HOME cannot be used, or null: it decides where a file that
+ *  runs programs is written, so only an absolute path is taken (T022z7). */
+const copilotHomeRefusal = (deps: GuardDeps): string | null =>
+  deps.copilotHome !== undefined && !isAbsolute(deps.copilotHome)
+    ? `veilio guard: COPILOT_HOME must be an absolute path, and it is "${deps.copilotHome}". Nothing was written.\n`
+    : null
+
+/** Whether install wrote the hooks file at `file`: each event's one command
+ *  ends with `copilot` and that event's name (T022z7). */
+function ours(file: string): boolean {
+  try {
+    const hooks = (JSON.parse(readFileSync(file, 'utf8')) as { hooks?: unknown }).hooks
+    const entries = Object.entries(hooks as Record<string, unknown>)
+    return (
+      entries.length > 0 &&
+      entries.every(([event, list]) => {
+        const args =
+          Array.isArray(list) && list.length === 1 ? (list[0] as { args?: unknown }).args : null
+        return Array.isArray(args) && args.at(-2) === 'copilot' && args.at(-1) === event
+      })
+    )
+  } catch {
+    return false
+  }
+}
+const NOT_OURS = (path: string) => `${path} was not written by veilio guard install; left as it is.`
+
 function parseVersion(text: string): [number, number, number] | null {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(text)
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
@@ -113,6 +140,11 @@ export async function runGuardInstall(
   if (opts.agent !== 'copilot') {
     io.stderr(`veilio guard: --agent must be one of: ${Object.keys(VERIFIED).join(', ')}.\n`)
     return 2
+  }
+  const badHome = copilotHomeRefusal(deps)
+  if (badHome) {
+    io.stderr(badHome)
+    return 1
   }
   const home = io.home ?? homedir()
   const program = deps.hookProgram()
@@ -172,14 +204,16 @@ export async function runGuardInstall(
     return 1
   }
 
+  const file = hooksFile(home, deps)
+  if (existsSync(file) && !ours(file)) {
+    io.stderr(`veilio guard: ${NOT_OURS(file)}\n`)
+    return 1
+  }
   // Installed before as a plugin: it goes first, so no hook runs twice.
-  const dir = pluginDir(home)
-  if (existsSync(join(dir, 'plugin.json'))) {
-    const removed = await uninstallPlugin(dir, deps)
-    if (removed !== null) {
-      io.stderr(`veilio guard: the earlier install could not be replaced: ${removed}\n`)
-      return 1
-    }
+  const removed = (await uninstallPlugin(pluginDir(home), deps)).error
+  if (removed !== null) {
+    io.stderr(`veilio guard: the earlier install could not be replaced: ${removed}\n`)
+    return 1
   }
   const entry = {
     type: 'command',
@@ -189,7 +223,6 @@ export async function runGuardInstall(
   }
   // The file names the program every hook runs: it is the user's alone,
   // whatever the umask or an earlier install left, and so is a folder made for it.
-  const file = hooksFile(home, deps)
   try {
     await mkdir(join(file, '..'), { recursive: true, mode: 0o700 })
     writeSecretJson(file, {
@@ -208,6 +241,7 @@ export async function runGuardInstall(
   io.stdout(
     `Installed the Veilio guard for Copilot ${seen.join('.')} (hooks file ${file}). ` +
       `${index.files} ${index.files === 1 ? 'file' : 'files'} indexed in ${index.root}.\n` +
+      'This command does not check that Copilot loads the hooks file: in a Copilot session, /env lists the hooks loaded.\n' +
       (index.saved
         ? ''
         : 'The index could not be saved for the hooks: they will index as they go, which is slower.\n') +
@@ -228,21 +262,25 @@ export async function runGuardUninstall(
     io.stderr(`veilio guard: --agent must be one of: ${Object.keys(VERIFIED).join(', ')}.\n`)
     return 2
   }
+  const badHome = copilotHomeRefusal(deps)
+  if (badHome) {
+    io.stderr(badHome)
+    return 1
+  }
   const home = io.home ?? homedir()
   const file = hooksFile(home, deps)
   const dir = pluginDir(home)
-  const plugin = existsSync(join(dir, 'plugin.json'))
-  if (!existsSync(file) && !plugin) {
-    io.stdout('The Veilio guard is not installed for Copilot. Nothing to remove.\n')
-    return 0
+  const had = existsSync(file) || existsSync(join(dir, 'plugin.json'))
+  // The hooks file is what runs the guard: it goes first, whatever the plugin
+  // step does (T022z7) - but only one this command wrote.
+  const failed: string[] = []
+  if (existsSync(file)) {
+    if (ours(file)) await rm(file, { force: true })
+    else failed.push(NOT_OURS(file))
   }
   // What an install before T022z5 left, as a plugin.
-  const failed = plugin ? await uninstallPlugin(dir, deps) : null
-  if (failed !== null) {
-    io.stderr(`veilio guard: ${failed}\n`)
-    return 1
-  }
-  await rm(file, { force: true })
+  const plugin = await uninstallPlugin(dir, deps)
+  if (plugin.error !== null) failed.push(plugin.error)
   // The parents an install made, only when nothing else is in them.
   for (const parent of [
     join(file, '..'),
@@ -251,31 +289,61 @@ export async function runGuardUninstall(
     join(dir, '..', '..'),
   ])
     await rmdir(parent).catch(() => undefined)
+  if (failed.length) {
+    for (const why of failed) io.stderr(`veilio guard: ${why}\n`)
+    return 1
+  }
+  if (!had && !plugin.found) {
+    io.stdout('The Veilio guard is not installed for Copilot. Nothing to remove.\n')
+    return 0
+  }
   io.stdout(
     "Removed the Veilio guard from Copilot. The project's map is kept: the CLI and the MCP server use it too.\n"
   )
   return 0
 }
 
-/** Runs copilot plugin uninstall and removes the folder install wrote; null
- *  when done, else why not (nothing is removed then). Only a folder whose
- *  manifest names this plugin is touched. */
-async function uninstallPlugin(dir: string, deps: GuardDeps): Promise<string | null> {
+/** Removes the plugin an install before T022z5 left. `found`: there was one;
+ *  `error`: why it could not be removed, or null. Copilot is asked whether it is registered
+ *  (T022z7); when it cannot say, the folder decides. The folder goes only
+ *  when its manifest names this plugin. */
+async function uninstallPlugin(
+  dir: string,
+  deps: GuardDeps
+): Promise<{ found: boolean; error: string | null }> {
   let name: unknown
   try {
     name = (JSON.parse(await readFile(join(dir, 'plugin.json'), 'utf8')) as { name?: unknown }).name
   } catch {
     name = undefined
   }
-  if (name !== PLUGIN) return `${dir} was not written by veilio guard install; left as it is.`
-  let removed: { code: number; stdout: string; stderr: string }
+  let registered: boolean | null = null
   try {
-    removed = await deps.run('copilot', ['plugin', 'uninstall', PLUGIN])
+    const listed = await deps.run('copilot', ['plugin', 'list', '--json'])
+    const list: unknown = JSON.parse(listed.stdout)
+    if (listed.code === 0 && Array.isArray(list))
+      registered = list.some(
+        (p) =>
+          (p as { name?: unknown })?.name === PLUGIN &&
+          (p as { source?: unknown }).source !== 'builtin'
+      )
   } catch {
-    return 'could not run copilot to uninstall the plugin; nothing was removed.'
+    // a Copilot without `plugin list --json`, or none on PATH
   }
-  if (removed.code !== 0)
-    return `copilot plugin uninstall failed: ${removed.stderr.trim() || `exit ${removed.code}`}.`
-  await rm(dir, { recursive: true, force: true })
-  return null
+  const found = registered ?? name === PLUGIN
+  if (found) {
+    let removed: { code: number; stdout: string; stderr: string }
+    try {
+      removed = await deps.run('copilot', ['plugin', 'uninstall', PLUGIN])
+    } catch {
+      return { found, error: 'could not run copilot to uninstall the plugin; the plugin was left.' }
+    }
+    if (removed.code !== 0)
+      return {
+        found,
+        error: `copilot plugin uninstall failed: ${removed.stderr.trim() || `exit ${removed.code}`}.`,
+      }
+  }
+  if (name === PLUGIN) await rm(dir, { recursive: true, force: true })
+  return { found: found || name === PLUGIN, error: null }
 }

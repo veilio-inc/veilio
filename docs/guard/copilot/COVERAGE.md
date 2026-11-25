@@ -64,16 +64,17 @@ Each section below is one row of the vendor table checked on 2026-11-01. Under i
 - Before a tool, Copilot refuses the call when the hook fails. The guard also answers for itself: a hook that throws, or whose worker dies, answers safely (refuse before a tool, withhold after it, block a prompt). Tests: `packages/guard/tests/hook-main.test.ts` › a throw answers safely, without the error’s text; `packages/guard/tests/hook-main.test.ts` › a worker that dies answers safely
 - An event that lacks its folder or its session id is answered the same way, by what it carries. Tests: `packages/guard/tests/adapters/copilot.test.ts` › a tool result, %s: withheld, exit 0; `packages/guard/tests/adapters/copilot.test.ts` › a tool call, %s: refused, exit 0; `packages/guard/tests/adapters/copilot.test.ts` › a prompt, %s: blocked, exit 0
 - Install checks that the Node on PATH, which the hooks start, is version 24 or newer. It refuses a CLI that runs from a one-off cache such as npx, which may be cleared under the hooks. Tests: `packages/cli/tests/guard-install.test.ts` › the Node the hooks will start is older than 24: refused, nothing written; `packages/cli/tests/guard-install.test.ts` › a CLI run from the npx cache is refused: the cache may be cleared under the hooks
+- **Not covered:** install does not check that Copilot loads the hooks file. Copilot has no command that lists the hooks it loaded outside a session; inside one, `/env` lists them. Test: `packages/cli/tests/guard-install.test.ts` › builds the index, writes the hooks file where Copilot loads it, and says what it covers
 - **Not covered:** a hook that cannot start at all (Node removed from PATH, the CLI uninstalled), one that is killed, and an event the guard cannot read (a Copilot version that changed its event format). After a tool, Copilot then passes the raw result to the model. The version check at install is the guard against the last of these.
 
 ## A hook that times out
 
 - The guard answers within its own deadline of 5 seconds, well inside the 30 seconds the install gives each hook. Tests: `packages/guard/tests/hook-main.test.ts` › synchronous work past the deadline at %s: answers %s in time and stops the worker; `packages/cli/tests/guard-install.test.ts` › is well above the deadline the guard answers within, so only a hung hook reaches it
-- **Not covered:** a hook that still runs past 30 seconds (a machine under heavy load, a hung process). Copilot then lets the raw result through, as the live run showed.
+- **Not covered:** a hook that still runs past 30 seconds (a machine under heavy load, a hung process). Copilot then lets the raw result through, as the live run showed. Before a tool, Copilot 1.0.116's own help says a hook that times out lets the call run.
 
 ## Admin-enforced hooks
 
-- **Not offered:** the install is personal, a hooks file under your home directory (`~/.copilot/hooks/veilio-guard.json`). You, or anyone using your account on the machine, can disable or remove it. Copilot's policy hooks (`/etc/github-copilot/policy.d`) are not used.
+- **Not offered:** the install is personal, a hooks file under your home directory (`~/.copilot/hooks/veilio-guard.json`, or under `COPILOT_HOME` when you have set it, which must be an absolute path). You, or anyone using your account on the machine, can disable or remove it. Copilot's policy hooks (`/etc/github-copilot/policy.d`) are not used.
 
 ## Tools that skip hooks
 
