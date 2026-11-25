@@ -89,8 +89,8 @@ function placeholderPaths(tool: string, args: unknown, cwd: string): string[] {
       ? strings(a.command).flatMap((c) => c.split(/[\s'"`=:,;|&<>()]+/))
       : tool === 'apply_patch'
         ? (writtenPaths(tool, args, cwd) ?? [])
-        : tool === 'rg'
-          ? [...strings(a.paths), ...strings(a.glob)]
+        : SEARCH.has(tool)
+          ? [...strings(a.paths), ...strings(a.path), ...strings(a.glob)]
           : tool === 'glob'
             ? [...strings(a.pattern), ...strings(a.path)]
             : KNOWN.has(tool)
@@ -154,7 +154,11 @@ export function format(answer: Answer, payload: unknown): unknown {
 }
 
 // The tools mapped below; any other one's result is withheld.
-const KNOWN = new Set(['view', 'rg', 'glob', 'bash', 'edit', 'create', 'apply_patch'])
+const KNOWN = new Set(['view', 'rg', 'grep', 'glob', 'bash', 'edit', 'create', 'apply_patch'])
+// The content search: `rg`, or `grep` on the models given that one instead
+// (Claude models, live/copilot.md 2026-11-25). No grep call is recorded: its
+// arguments are read as rg's, the searched path under `path` or `paths`.
+const SEARCH = new Set(['rg', 'grep'])
 // The tools seen starting a subagent (live/copilot.md, 2026-11-25). It runs
 // under a session id of its own, with no sessionStart: its prompt is blocked,
 // its tools refused and its answer withheld, so it is refused before it starts.
@@ -170,23 +174,23 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
   switch (tool) {
     case 'view':
       return [{ tool: 'Read', file_path: abs(a.path) }]
-    case 'rg': {
+    case 'rg':
+    case 'grep': {
       // How the result is printed, under the Grep tool's own names: the core
       // reads a content result by them (spec 074; T022j).
       const format = Object.fromEntries(
         ['-n', '-A', '-B', '-C', 'output_mode'].filter((k) => k in a).map((k) => [k, a[k]])
       )
       // Every path it searches is checked, not only the first (security review).
-      if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd, ...format }]
+      // Under both keys, one would go unchecked: refused.
+      if (a.paths !== undefined && a.path !== undefined) return null
+      const where = a.paths ?? a.path
+      if (where === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd, ...format }]
       // One path may come as a string (T021). How Copilot would read one with
       // a comma, a space or a glob in it is not known, so only plain path
       // characters pass; a path starting with - could be read as an rg flag.
       const list =
-        typeof a.paths === 'string'
-          ? /^[A-Za-z0-9._/@+~-]+$/.test(a.paths)
-            ? [a.paths]
-            : null
-          : a.paths
+        typeof where === 'string' ? (/^[A-Za-z0-9._/@+~-]+$/.test(where) ? [where] : null) : where
       if (!Array.isArray(list) || !list.every((x) => typeof x === 'string' && !x.startsWith('-')))
         return null
       return (list as string[]).map((path) => ({
@@ -449,6 +453,13 @@ export async function run(payload: unknown): Promise<Answer> {
         kind: 'refuse',
         reason: 'Veilio refused this patch: it cannot tell which files it writes.',
       }
+    // An edit or a create likewise (T022x): neither is recorded, and one that
+    // names its file another way than `path` was checked against no file.
+    if (writes === null && (tool === 'edit' || tool === 'create'))
+      return {
+        kind: 'refuse',
+        reason: 'Veilio refused this edit: it cannot tell which file it writes.',
+      }
     if (writes === null) {
       // The files it writes cannot be named, so they could not be restored:
       // with a placeholder in it, it would write the placeholder (R11).
@@ -561,11 +572,13 @@ export async function run(payload: unknown): Promise<Answer> {
     ]
   }
   recall([text])
-  // An rg call whose paths could not be read (refused before it ran, unless
+  // A search whose paths could not be read (refused before it ran, unless
   // the hook failed open) is still masked as a search, not as shell output.
   const events =
     eventsOf(tool, args, cwd) ??
-    (tool === 'rg' ? [{ tool: 'Grep', pattern: (args as Payload | null)?.pattern, path: cwd }] : [])
+    (SEARCH.has(tool)
+      ? [{ tool: 'Grep', pattern: (args as Payload | null)?.pattern, path: cwd }]
+      : [])
   const known = KNOWN.has(tool)
   let masked: string
   if (tool === 'view' && events[0]) {
@@ -588,7 +601,7 @@ export async function run(payload: unknown): Promise<Answer> {
   } else if (known) {
     const event = events[0] ?? { tool: 'Bash', command: '' }
     let shown = text
-    if (tool === 'rg' || tool === 'glob') {
+    if (SEARCH.has(tool) || tool === 'glob') {
       // Copilot returns matches as one text, so a line naming a raw-only file
       // is dropped here, as the guard drops it from Claude Code's (code review).
       const kept: string[] = []
@@ -632,7 +645,7 @@ export async function run(payload: unknown): Promise<Answer> {
         if (twinBlock && line.trim() !== '') continue
         twinBlock = false
         if (twin(line)) {
-          twinBlock = tool === 'rg' && fileOfLine(line.trim()) === line.trim()
+          twinBlock = SEARCH.has(tool) && fileOfLine(line.trim()) === line.trim()
           continue
         }
         if (Date.now() > deadline)
@@ -646,7 +659,7 @@ export async function run(payload: unknown): Promise<Answer> {
           continue
         }
         const bare = line.trim()
-        const isHeading = tool === 'rg' && fileOfLine(bare) === bare
+        const isHeading = SEARCH.has(tool) && fileOfLine(bare) === bare
         if (isHeading) headings = true
         const path = isHeading ? bare : /^\d+[:-]/.test(line) ? null : fileOfLine(line)
         if (tool === 'glob') inRawOnly = false
@@ -672,7 +685,7 @@ export async function run(payload: unknown): Promise<Answer> {
     // the core reads its lines as their files' text (spec 074 pass 2; T022j).
     // One path is the event's; several are none, or the first would be read
     // as the one file searched.
-    const content = tool === 'rg' && event.output_mode === 'content'
+    const content = SEARCH.has(tool) && event.output_mode === 'content'
     // The shell's output likewise, as the Bash tool's stdout: one plain grep
     // or rg is read as its files' text unless its own command moved the shell
     // first. No earlier call has: a cd does not outlive its call on Copilot

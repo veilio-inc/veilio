@@ -72,7 +72,7 @@ async function throughClaude(tool: string, args: ToolEvent, result: unknown) {
 }
 
 /** The same result as Copilot's hook event, in a fresh session. */
-async function throughCopilot(name: string, toolArgs: unknown, text: string) {
+async function throughCopilot(name: string, toolArgs: unknown, text: string, toolName?: string) {
   freshHome()
   const recorded = (file: string) => ({
     ...(JSON.parse(
@@ -83,6 +83,7 @@ async function throughCopilot(name: string, toolArgs: unknown, text: string) {
   await copilot.run(recorded('sessionStart'))
   const a = await copilot.run({
     ...recorded(name),
+    ...(toolName ? { toolName } : {}),
     toolArgs,
     toolResult: { resultType: 'success', textResultForLlm: text },
   })
@@ -110,7 +111,7 @@ it('view: the same masked text and the same map', async () => {
 // Each row leans on the search pass (spec 074): a value under its key on the
 // line before, a secret file named for its key, a search of one file (no path
 // on its lines), a search without line numbers.
-it.each<[string, string, Record<string, unknown>, Record<string, unknown>]>([
+const SEARCHES: [string, string, Record<string, unknown>, Record<string, unknown>][] = [
   [
     'a key on one line, its value on the next',
     `deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb\nsrc/ledger.ts:1:export class ${CANARY} {`,
@@ -130,21 +131,34 @@ it.each<[string, string, Record<string, unknown>, Record<string, unknown>]>([
     { '-n': false, '-B': 0, '-C': 1 },
     {},
   ],
-])('rg, %s: the same masked text and the same map', async (_, content, format, where) => {
-  const args = { pattern: 'x', output_mode: 'content', ...format }
-  const one = typeof where.path === 'string' ? join(root, where.path) : root
-  const claude = await throughClaude(
-    'Grep',
-    { tool: 'Grep', ...args, path: one },
-    { mode: 'content', numFiles: 1, filenames: [], content, numLines: content.split('\n').length }
-  )
-  const viaCopilot = await throughCopilot('postToolUse-rg', { ...args, paths: [one] }, content)
-  const text = (claude.result as { content: string }).content
-  expect(text).not.toMatch(/qx7mkplzrvnwtyb|xq9mk2plzrvnw7/)
-  expect(text).not.toContain(CANARY)
-  expect(viaCopilot.text).toBe(text)
-  expect(viaCopilot.map).toEqual(claude.map)
-})
+]
+// `grep` is what Copilot gives a Claude model in place of `rg` (live run of
+// 2026-11-25). Its payload is built, not recorded: the arguments are taken to
+// be rg's, with the searched path under `path` or `paths`.
+const search =
+  (toolName: string, key: 'path' | 'paths') =>
+  async (...[, content, format, where]: (typeof SEARCHES)[number]) => {
+    const args = { pattern: 'x', output_mode: 'content', ...format }
+    const one = typeof where.path === 'string' ? join(root, where.path) : root
+    const claude = await throughClaude(
+      'Grep',
+      { tool: 'Grep', ...args, path: one },
+      { mode: 'content', numFiles: 1, filenames: [], content, numLines: content.split('\n').length }
+    )
+    const viaCopilot = await throughCopilot(
+      'postToolUse-rg',
+      { ...args, [key]: key === 'paths' ? [one] : one },
+      content,
+      toolName
+    )
+    const text = (claude.result as { content: string }).content
+    expect(text).not.toMatch(/qx7mkplzrvnwtyb|xq9mk2plzrvnw7/)
+    expect(text).not.toContain(CANARY)
+    expect(viaCopilot.text).toBe(text)
+    expect(viaCopilot.map).toEqual(claude.map)
+  }
+it.each(SEARCHES)('rg, %s: the same masked text and the same map', search('rg', 'paths'))
+it.each(SEARCHES)('grep, %s: the same masked text and the same map', search('grep', 'path'))
 
 // The shell's output: one plain `grep` or `rg` is read as its files' text
 // too (research R5); any other command's lines are masked one by one. Each

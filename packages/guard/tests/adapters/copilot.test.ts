@@ -618,6 +618,141 @@ describe('Copilot: shell search output read as its files (T022j)', () => {
   })
 })
 
+// Spec 069 T022x: the tools Copilot gives a Claude model (live run of
+// 2026-11-25): `grep`, `edit` and `create` in place of `rg` and `apply_patch`.
+// None was called in a recorded run, so these payloads are built: a recorded
+// event with the tool's name and arguments put in. Known of the arguments:
+// for `grep`, `output_mode` (`count`, `content`, `files_with_matches`, the
+// default) from Copilot's own prompt, the rest taken to be rg's, the searched
+// path under `path` or `paths`.
+describe('Copilot: grep, the search tool of Claude models (T022x)', () => {
+  const grep = (args: Record<string, unknown>, text?: string) =>
+    recorded(text === undefined ? 'preToolUse-rg' : 'postToolUse-rg', (p) => {
+      p.toolName = 'grep'
+      p.toolArgs = { pattern: 'x', ...args }
+      if (text !== undefined) (p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+
+  it.each([
+    ['path', () => ({ path: join(root, '.env') })],
+    ['paths', () => ({ paths: [join(root, 'src'), join(root, '.env')] })],
+    ['paths as one string', () => ({ paths: '.env' })],
+  ])('grep of .env named under %s is refused before it runs', async (_, args) => {
+    const { answer: a } = await answer(grep(args()))
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toContain('.env')
+  })
+
+  it('grep with both path and paths is refused: one of them would go unchecked', async () => {
+    const { answer: a } = await answer(
+      grep({ path: join(root, 'src'), paths: [join(root, 'src')] })
+    )
+    expect(a.kind).toBe('refuse')
+  })
+
+  it('grep of the project runs', async () => {
+    expect((await answer(grep({}))).answer.kind).toBe('allow')
+    expect((await answer(grep({ path: 'src' }))).answer.kind).toBe('allow')
+  })
+
+  it('grep content, a key on one line and its value on the next: the value is redacted', async () => {
+    mkdirSync(join(root, 'deploy'))
+    writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+    const { answer: a, out } = await answer(
+      grep(
+        { output_mode: 'content', '-n': true, '-A': 1 },
+        `deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb\nsrc/ledger.ts:1:export class ${CANARY} {`
+      )
+    )
+    expect(a.kind).toBe('replace-result')
+    expect(out).not.toContain('qx7mkplzrvnwtyb')
+    expect(out).not.toContain(CANARY)
+    expect(out).toContain('deploy/k8s.yaml-3-    value: ')
+  })
+
+  it('grep of one file under path, no path on its lines: read as that file', async () => {
+    mkdirSync(join(root, 'secrets'))
+    writeFileSync(join(root, 'secrets', 'db_password'), 'xq9mk2plzrvnw7\n')
+    const { out } = await answer(
+      grep({ output_mode: 'content', '-n': true, path: 'secrets/db_password' }, '1:xq9mk2plzrvnw7')
+    )
+    expect(out).not.toContain('xq9mk2plzrvnw7')
+    expect(out).toContain('1:__REDACTED_CREDENTIAL_')
+  })
+
+  it('grep that lists files (its default): masked, and a raw-only file is dropped with a note', async () => {
+    const { answer: a, out } = await answer(grep({}, `src/ledger.ts\nsrc/${CANARY}.ts\n.env`))
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain('src/ledger.ts')
+    expect(out).not.toContain(CANARY)
+    expect(out).not.toMatch(/\.env\b/)
+    expect(out).toContain('Veilio removed 1 line(s)')
+  })
+
+  it('grep content in heading mode: the lines under a raw-only file are dropped', async () => {
+    const { out } = await answer(
+      grep(
+        { output_mode: 'content' },
+        `.env\n1:AWS_ACCESS_KEY_ID=${KEY}\n\nsrc/ledger.ts\n2:  settle()`
+      )
+    )
+    expect(out).not.toContain(KEY)
+    expect(out).not.toContain('AWS_ACCESS_KEY_ID')
+    expect(out).toContain('settle()')
+  })
+})
+
+// `edit` (`path`, `old_str`, `new_str`: named in Copilot's own prompt) and
+// `create` (`path`, `file_text`: not evidenced, the adapter's reading). Built
+// payloads. An edit of an existing file is in restore-on-disk.test.ts.
+describe('Copilot: edit and create, the write tools of Claude models (T022x)', () => {
+  const call = (toolName: string, toolArgs: unknown, text?: string) =>
+    recorded(text === undefined ? 'preToolUse-view' : 'postToolUse-view', (p) => {
+      p.toolName = toolName
+      p.toolArgs = toolArgs
+      if (text !== undefined) (p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+
+  it('create: the new file is written with the real name, and the result is masked', async () => {
+    // The model learns the placeholder from a view, then writes it into a new file.
+    const seen = await answer(recorded('postToolUse-view'))
+    const name = /__CLS__\d+/.exec(seen.out)?.[0]
+    expect(name).toBeDefined()
+    const path = join(root, 'src', 'audit.ts')
+    const args = { path, file_text: `import { ${name} } from './ledger'\n` }
+    expect((await answer(call('create', args))).answer.kind).toBe('allow')
+    writeFileSync(path, args.file_text)
+    const { answer: a, out } = await answer(
+      call('create', args, `Created file ${path} with 40 characters, near class ${CANARY}`)
+    )
+    expect(a.kind).toBe('restore-on-disk')
+    expect(readFileSync(path, 'utf8')).toBe(`import { ${CANARY} } from './ledger'\n`)
+    expect(out).not.toContain(CANARY)
+  })
+
+  it.each([
+    ['edit', () => ({ path: join(root, '.env'), old_str: 'AWS', new_str: 'X' })],
+    ['create', () => ({ path: '.env', file_text: 'X=1\n' })],
+  ])('%s of .env is refused before it runs', async (tool, args) => {
+    const { answer: a } = await answer(call(tool, args()))
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toContain('.env')
+  })
+
+  // Nothing recorded says the file is always under `path`: a call that names
+  // it another way would run unchecked and its file would not be restored.
+  it.each([
+    ['edit', () => ({ file_path: join(root, 'src', 'ledger.ts'), old_str: 'a', new_str: 'b' })],
+    ['create', () => ({ file_path: join(root, 'src', 'new.ts'), file_text: 'x' })],
+    ['edit', () => ({ path: '', old_str: 'a', new_str: 'b' })],
+    ['create', () => 'src/new.ts'],
+  ])('%s whose file is not under path is refused before it runs', async (tool, args) => {
+    const { answer: a } = await answer(call(tool, args()))
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toContain('cannot tell which file')
+  })
+})
+
 describe('Copilot: parallel events in one batch', () => {
   it('two results at once are both masked, with one placeholder for the same name', async () => {
     // Copilot runs one turn's tools at once, so their hooks run in parallel.
