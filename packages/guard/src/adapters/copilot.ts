@@ -60,9 +60,10 @@ type Payload = Record<string, unknown>
 
 // The fields of the recorded payloads (Copilot 1.0.105). Another one that
 // holds text is one the guard cannot check, so the event is not passed on
-// (spec 083's rule; T022m). `prompt` is the text as typed: the model is sent
+// (spec 083's rule; T022m, and T022y2 for a tool event's own fields). `prompt` is the text as typed: the model is sent
 // `transformedPrompt`.
 const PROMPT_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'prompt', 'transformedPrompt'])
+const TOOL_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult'])
 const RESULT_FIELDS = new Set(['resultType', 'textResultForLlm'])
 
 const short = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
@@ -99,10 +100,17 @@ function placeholderPaths(tool: string, args: unknown, cwd: string): string[] {
   return words.filter((w) => PLACEHOLDER.test(w))
 }
 
-function payloadOf(payload: unknown): Payload {
+function eventOf(payload: unknown): Payload {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload))
     throw new Error('not a Copilot event')
-  const p = payload as Payload
+  return payload as Payload
+}
+
+/** The event with the two fields every answer needs. `run` asks for them,
+ *  not `moment`: without them the event still has a moment, so the hook
+ *  answers that moment's refusal, where exit 2 passes the raw result (T022y2). */
+function payloadOf(payload: unknown): Payload {
+  const p = eventOf(payload)
   if (typeof p.sessionId !== 'string' || typeof p.cwd !== 'string')
     throw new Error('not a Copilot event')
   return p
@@ -112,7 +120,7 @@ function payloadOf(payload: unknown): Payload {
  *  the untransformed prompt, a notification, a failed tool (`error`), a
  *  subagent's stop (`response`) or an end is not handled. */
 export function moment(payload: unknown): Moment {
-  const p = payloadOf(payload)
+  const p = eventOf(payload)
   // A result is placed by `toolResult` alone, before anything is refused: an
   // event this cannot place ends the hook with exit 2, and Copilot then
   // passes the raw result on (T022m).
@@ -418,6 +426,7 @@ export async function run(payload: unknown): Promise<Answer> {
 
   if (at === 'before-tool') {
     if (SUBAGENT.has(tool)) return { kind: 'refuse', reason: NO_SUBAGENT }
+    if (unknownTextField(p, TOOL_FIELDS) !== undefined) return no(at, FAILED)
     // What this session destroyed counts in the checks below (a placeholder
     // standing for it is never put back).
     recall([typeof args === 'string' ? args : JSON.stringify(args ?? null)])
@@ -538,7 +547,11 @@ export async function run(payload: unknown): Promise<Answer> {
   // After the tool.
   const result = (p.toolResult ?? {}) as Payload
   // Without its arguments the call cannot be read as any tool's (T022m).
-  if (!('toolArgs' in p) || unknownTextField(result, RESULT_FIELDS) !== undefined)
+  if (
+    !('toolArgs' in p) ||
+    unknownTextField(p, TOOL_FIELDS) !== undefined ||
+    unknownTextField(result, RESULT_FIELDS) !== undefined
+  )
     return no(at, FAILED)
   const text = result.textResultForLlm
   if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
