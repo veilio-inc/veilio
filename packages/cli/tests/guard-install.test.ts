@@ -48,6 +48,7 @@ const io = (): Io => ({
   cwd,
   home,
   stdin: async () => '',
+  stdinBytes: async function* () {},
   stdout: (t) => void out.push(t),
   stderr: (t) => void err.push(t),
 })
