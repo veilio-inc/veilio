@@ -653,7 +653,22 @@ describe('Copilot: grep, the search tool of Claude models (T022x)', () => {
   it('grep of the project runs', async () => {
     expect((await answer(grep({}))).answer.kind).toBe('allow')
     expect((await answer(grep({ path: 'src' }))).answer.kind).toBe('allow')
+    // rg's recorded arguments, and a pattern that names a raw-only file.
+    const usual = { glob: '*.{ts,md}', output_mode: 'content', '-n': true, head_limit: 200 }
+    expect((await answer(grep({ ...usual, pattern: '\\.env' }))).answer.kind).toBe('allow')
   })
+
+  // The key grep names its path under is not recorded: a raw-only file under
+  // any other key refuses the call, as it does for a tool the adapter does
+  // not know. A search of one file prints no path, so nothing later would.
+  it.each(['file', 'directory', 'include'])(
+    'grep of .env named under a key the adapter does not read (%s) is refused',
+    async (key) => {
+      const { answer: a } = await answer(grep({ [key]: join(root, '.env') }))
+      expect(a.kind).toBe('refuse')
+      expect(JSON.stringify(a)).toContain('.env')
+    }
+  )
 
   it('grep content, a key on one line and its value on the next: the value is redacted', async () => {
     mkdirSync(join(root, 'deploy'))

@@ -185,7 +185,15 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
       // Under both keys, one would go unchecked: refused.
       if (a.paths !== undefined && a.path !== undefined) return null
       const where = a.paths ?? a.path
-      if (where === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd, ...format }]
+      // grep's own arguments are not recorded: whatever it carries beside
+      // the ones read here is checked as an unknown tool's, so a raw-only
+      // file under another key still refuses the call.
+      const others = Object.fromEntries(
+        Object.entries(a).filter(([k]) => !['pattern', 'path', 'paths', 'glob'].includes(k))
+      )
+      const rest: ToolEvent[] = tool === 'grep' ? [{ tool: 'copilot:grep', input: others }] : []
+      if (where === undefined)
+        return [{ tool: 'Grep', pattern: a.pattern, path: cwd, ...format }, ...rest]
       // One path may come as a string (T021). How Copilot would read one with
       // a comma, a space or a glob in it is not known, so only plain path
       // characters pass; a path starting with - could be read as an rg flag.
@@ -193,12 +201,15 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
         typeof where === 'string' ? (/^[A-Za-z0-9._/@+~-]+$/.test(where) ? [where] : null) : where
       if (!Array.isArray(list) || !list.every((x) => typeof x === 'string' && !x.startsWith('-')))
         return null
-      return (list as string[]).map((path) => ({
-        tool: 'Grep',
-        pattern: a.pattern,
-        path: abs(path),
-        ...format,
-      }))
+      return [
+        ...(list as string[]).map((path) => ({
+          tool: 'Grep',
+          pattern: a.pattern,
+          path: abs(path),
+          ...format,
+        })),
+        ...rest,
+      ]
     }
     case 'glob':
       return [{ tool: 'Glob', pattern: a.pattern, path: abs(a.path ?? cwd) }]
@@ -693,7 +704,9 @@ export async function run(payload: unknown): Promise<Answer> {
     const field = content ? 'content' : tool === 'bash' ? 'stdout' : null
     const out = await g.afterTool(
       event.tool,
-      content && events.length > 1 ? { ...event, path: undefined } : event,
+      content && events.filter((e) => e.tool === 'Grep').length > 1
+        ? { ...event, path: undefined }
+        : event,
       {
         result: content ? { mode: 'content', content: shown } : field ? { [field]: shown } : shown,
       },
