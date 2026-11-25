@@ -84,7 +84,6 @@ import {
   isTeamArm,
   leaksOf,
   loadTeam,
-  pluginListed,
   redact,
   redactDeep,
   runAgent,
@@ -506,18 +505,13 @@ function copilotSetup(a, arm, dir, repo, base) {
       throw new Error(
         `${arm}: veilio guard install --agent copilot failed (exit ${r.status ?? r.signal ?? r.error?.message}), so the session was not run:\n${out.slice(-1500)}`
       )
-    // Exit 0 is not enough: Copilot itself must list the plugin, enabled.
-    const list = spawnSync('copilot', ['plugin', 'list'], {
-      cwd: repo,
-      env: sessionEnv(a, { home, token: GH_TOKEN }),
-      encoding: 'utf8',
-      timeout: 120_000,
-    })
-    const listed = redact(`${list.stdout ?? ''}${list.stderr ?? ''}`, GH_TOKEN)
-    appendFileSync(`${base}.install.log`, `\n$ copilot plugin list\n${listed}`)
-    if (list.status !== 0 || !pluginListed(list.stdout ?? ''))
+    // Exit 0 is not enough: the hooks file must be where Copilot reads it
+    // (069 T022z5: Copilot 1.0.116 ignores a local plugin's hooks). That the
+    // hooks ran is checked after the session, by its session file.
+    const hooks = join(home, '.copilot', 'hooks', 'veilio-guard.json')
+    if (!existsSync(hooks))
       throw new Error(
-        `${arm}: copilot plugin list does not show veilio-guard enabled after the install, so the session was not run:\n${listed.slice(-1500)}`
+        `${arm}: the install left no ${hooks}, so the session was not run:\n${out.slice(-1500)}`
       )
   }
   return home
