@@ -15,8 +15,8 @@
 //     --arms <list>     (default: plain,guard-cold,guard-warm). Also:
 //                       guard-team, mcp, mcp-team, cli, cli-team, and
 //                       copilot-plain, copilot-guard: Copilot CLI with the
-//                       same tools (bench-lib COPILOT_TOOLS), its own default
-//                       model, in a HOME and COPILOT_HOME of the session's
+//                       same tools (bench-lib COPILOT_TOOLS), the model of
+//                       --copilot-model, in a HOME and COPILOT_HOME of the session's
 //                       own, signed in with GH_TOKEN from `gh auth token`.
 //                       copilot-guard first runs `veilio guard install --agent
 //                       copilot` there, in the task's copy; a failed install
@@ -24,6 +24,9 @@
 //                       Copilot's debug log (its wire requests); the cost is
 //                       Copilot's AI credits. --model and --max-turns do not
 //                       apply to them.
+//     --copilot-model <id>  the model of the copilot arms, as `copilot --model`
+//                       takes it (default: gpt-6-luna). Always named: the model
+//                       decides which tools Copilot offers and what a run costs.
 //     --only <ids>      these task ids only, comma-separated
 //     --max-turns <n>   (default: 40)
 //     --out <dir>       results directory; an existing one is resumed
@@ -72,6 +75,7 @@ import {
   armArgs,
   callTeam,
   RAW_READ_CALL,
+  COPILOT_MODEL,
   copilotArgs,
   copilotSession,
   deadlinePassed,
@@ -110,6 +114,7 @@ const { values: opt } = parseArgs({
     repo: { type: 'string', default: resolve(PLUGIN, '../..') },
     tasks: { type: 'string', default: join(HERE, 'tasks/veilio-oss.json') },
     model: { type: 'string', default: 'claude-sonnet-5-5' },
+    'copilot-model': { type: 'string', default: COPILOT_MODEL },
     reps: { type: 'string', default: '3' },
     arms: { type: 'string', default: DEFAULT_ARMS.join(',') },
     only: { type: 'string' },
@@ -523,7 +528,7 @@ async function runCopilot(a, prompt, repo, home, base) {
   // would add to this one's.
   rmSync(`${base}.timing`, { force: true })
   const env = sessionEnv(a, { home, token: GH_TOKEN, timing: `${base}.timing` })
-  const { run, wallMs } = await runAgent('copilot', copilotArgs(prompt), {
+  const { run, wallMs } = await runAgent('copilot', copilotArgs(prompt, opt['copilot-model']), {
     cwd: repo,
     env,
     out: `${base}.out`,
@@ -693,6 +698,7 @@ if (!existsSync(join(outDir, 'meta.json')))
       {
         date: new Date().toISOString(),
         model: opt.model,
+        copilotModel: opt['copilot-model'],
         claudeCode: version('claude --version'),
         copilot: copilotVersion(),
         node: process.version,

@@ -38,12 +38,17 @@ export const COPILOT_TOOLS = [
   }),
 ]
 
+/** The model of the copilot arms unless --copilot-model names another. */
+export const COPILOT_MODEL = 'gpt-6-luna'
+
 /**
  * `copilot` arguments for one headless session: no URL for its tools, and
- * every request to the model in the debug log (wireRequests). Copilot's own
- * default model: the bench's --model is a Claude Code model id.
+ * every request to the model in the debug log (wireRequests). The model is
+ * named (the bench's --copilot-model; --model is a Claude Code id): left to
+ * itself Copilot picks one, and with it the tool set and the price.
  */
-export function copilotArgs(prompt) {
+export function copilotArgs(prompt, model) {
+  if (!model) throw new Error('the copilot arms need --copilot-model <id>')
   return [
     '-p',
     prompt,
@@ -52,6 +57,8 @@ export function copilotArgs(prompt) {
     '--log-level',
     'debug',
     ...COPILOT_TOOLS.flatMap((t) => ['--allow-tool', t]),
+    '--model',
+    model,
   ]
 }
 

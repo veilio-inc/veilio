@@ -13,6 +13,7 @@ import {
   COPILOT_TOOLS,
   baselineOf,
   callTeam,
+  COPILOT_MODEL,
   copilotArgs,
   contextTokens,
   copilotSent,
@@ -444,13 +445,25 @@ test('Copilot gets the tools every Claude arm has: writes, and the same shell co
 })
 
 test('a Copilot session is headless, offline for its tools and logs what the model was sent', () => {
-  const args = copilotArgs('fix it')
+  const args = copilotArgs('fix it', 'some-model')
   assert.deepEqual(args.slice(0, 6), ['-p', 'fix it', '--deny-url', '*', '--log-level', 'debug'])
   const allowed = args.flatMap((x, i) => (args[i - 1] === '--allow-tool' ? [x] : []))
   assert.deepEqual(allowed, COPILOT_TOOLS)
   assert.ok(!args.includes('--allow-all-tools'))
-  // Copilot's own default model: the bench's --model is a Claude Code id.
-  assert.ok(!args.includes('--model'))
+})
+
+// Left to itself Copilot picks the model, and with it the tool set and the
+// price: `rg` and `apply_patch` on one, `grep`, `edit` and `create` on another,
+// at 30 times the credits (the live run of 2026-11-25).
+test('a Copilot session names its model, and none is started without one', () => {
+  const args = copilotArgs('fix it', 'some-model')
+  assert.equal(args[args.indexOf('--model') + 1], 'some-model')
+  assert.equal(args.filter((x) => x === '--model').length, 1)
+  assert.throws(() => copilotArgs('fix it'), /--copilot-model/)
+  assert.throws(() => copilotArgs('fix it', ''), /--copilot-model/)
+  // The model the pilots ran on, and the bench's default for these arms.
+  assert.equal(COPILOT_MODEL, 'gpt-6-luna')
+  assert.deepEqual(copilotArgs('fix it', COPILOT_MODEL).slice(-2), ['--model', 'gpt-6-luna'])
 })
 
 test('a Copilot session runs in its own HOME and COPILOT_HOME, signed in by GH_TOKEN only', () => {
