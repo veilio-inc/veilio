@@ -1,0 +1,13 @@
+{
+  "sessionId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417",
+  "timestamp": 1795636788288,
+  "cwd": "<project>",
+  "transcriptPath": "<copilot-home>/session-state/9266cca4-9d68-4f7e-bd54-ef61d0dd0417/events.jsonl",
+  "agentId": "5439a81f-049f-4da3-8449-c13e36fe2ccd",
+  "agentType": "general-purpose",
+  "agentName": "general-purpose",
+  "response": "I can't act on this message. It looks like an error notice from Veilio, saying it couldn't read the session state because the session didn't start under the guard. It doesn't contain a task for me.\n\nIf you meant to give me a task, please send it. If you need the guard session, you'll have to start a new Copilot session yourself. I can't do that from here.",
+  "stopReason": "end_turn",
+  "stop_hook_active": false,
+  "parentAgentId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417"
+}

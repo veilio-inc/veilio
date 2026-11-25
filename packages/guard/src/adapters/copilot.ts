@@ -101,10 +101,11 @@ function payloadOf(payload: unknown): Payload {
 }
 
 /** The moment, from the fields each recorded event has. A permission request,
- *  the untransformed prompt, a notification or an end is not handled. */
+ *  the untransformed prompt, a notification, a failed tool (`error`), a
+ *  subagent's stop (`response`) or an end is not handled. */
 export function moment(payload: unknown): Moment {
   const p = payloadOf(payload)
-  if ('hookName' in p || 'toolInput' in p)
+  if ('hookName' in p || 'toolInput' in p || 'error' in p || 'response' in p)
     throw new Error('a Copilot event this adapter does not handle')
   if (typeof p.toolName === 'string' && 'toolArgs' in p)
     return 'toolResult' in p ? 'after-tool' : 'before-tool'
@@ -143,6 +144,12 @@ export function format(answer: Answer, payload: unknown): unknown {
 
 // The tools mapped below; any other one's result is withheld.
 const KNOWN = new Set(['view', 'rg', 'glob', 'bash', 'edit', 'create', 'apply_patch'])
+// The tools seen starting a subagent (live/copilot.md, 2026-11-25). It runs
+// under a session id of its own, with no sessionStart: its prompt is blocked,
+// its tools refused and its answer withheld, so it is refused before it starts.
+const SUBAGENT = new Set(['task', 'search_code_subagent'])
+const NO_SUBAGENT =
+  'Veilio refused this: on Copilot a subagent runs outside the guarded session, so its prompt would be blocked and its answer withheld. Do this work yourself, in this session.'
 
 /** Copilot's tool call as the guard's own events: what its checks run on.
  *  Null: arguments of a shape the checks cannot cover - refused. */
@@ -251,6 +258,8 @@ export async function run(payload: unknown): Promise<Answer> {
     mcpRestore: [],
     savedIndex: { hash, stamp: STAMP },
   })
+  // A bare cd follows CDPATH: Copilot's shell has the environment the hook has.
+  if (process.env.CDPATH) g.cdpath = { value: process.env.CDPATH }
   await g.load(cwd, homedir())
 
   const stashDir = stashDirFor(g.root, session)
@@ -375,6 +384,7 @@ export async function run(payload: unknown): Promise<Answer> {
   }
 
   if (at === 'before-tool') {
+    if (SUBAGENT.has(tool)) return { kind: 'refuse', reason: NO_SUBAGENT }
     // What this session destroyed counts in the checks below (a placeholder
     // standing for it is never put back).
     recall([typeof args === 'string' ? args : JSON.stringify(args ?? null)])

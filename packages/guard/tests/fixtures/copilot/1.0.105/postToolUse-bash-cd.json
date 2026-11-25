@@ -1,0 +1,14 @@
+{
+  "sessionId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417",
+  "timestamp": 1795636768305,
+  "cwd": "<project>",
+  "toolName": "bash",
+  "toolArgs": {
+    "command": "cd sub",
+    "description": "Change to sub directory"
+  },
+  "toolResult": {
+    "resultType": "success",
+    "textResultForLlm": "\n<shellId: 0 completed with exit code 0>"
+  }
+}

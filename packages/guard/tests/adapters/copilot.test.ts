@@ -441,3 +441,87 @@ describe('candidatesIn: what a destroyed credential is looked for as', () => {
       expect(candidatesIn([text]), text).toContain(value)
   })
 })
+
+// Spec 069 T022k/T022l: the live run of 2026-11-25 (Copilot 1.0.105). Each
+// bash call is a shell of its own: a `cd` does not hold for the next call,
+// and the payload's `cwd` stays the project.
+describe("Copilot: the shell's directory (T022l)", () => {
+  const bash = (command: string, name = 'preToolUse-bash') =>
+    recorded(name, (p) => {
+      p.toolArgs = { command, description: 'x' }
+    })
+  beforeEach(() => {
+    mkdirSync(join(root, 'config', 'prod'), { recursive: true })
+    writeFileSync(join(root, 'config', 'prod', 'db.yml'), 'host: db.internal\n')
+    mkdirSync(join(root, '.veilio'), { recursive: true })
+    writeFileSync(
+      join(root, '.veilio', 'guard.json'),
+      JSON.stringify({ rawOnly: ['config/prod/*.yml'] })
+    )
+  })
+
+  it('recorded live: after `cd sub`, `pwd` prints the project and a file of sub is not found', () => {
+    expect(recorded('preToolUse-bash-cd').toolArgs).toMatchObject({ command: 'cd sub' })
+    const pwd = recorded('postToolUse-bash-pwd')
+    const printed = (pwd.toolResult as { textResultForLlm: string }).textResultForLlm
+    expect(printed.split('\n')[0]).toBe(pwd.cwd)
+    const cat = recorded('postToolUse-bash-cat-after-cd')
+    expect((cat.toolResult as { textResultForLlm: string }).textResultForLlm).toContain(
+      'only-here.txt: No such file or directory'
+    )
+  })
+
+  it('a cd in one call does not move the next: each call is judged from the project', async () => {
+    // The core refuses a cd towards a raw-only folder, in any call.
+    expect((await answer(bash('cd config'))).answer.kind).toBe('refuse')
+    expect((await answer(bash('cd src'))).answer.kind).toBe('allow')
+    await copilot.run(bash('cd src', 'postToolUse-bash'))
+    // The next call starts in the project again (recorded above): a short
+    // name is read from there, where it is not the raw-only file.
+    expect((await answer(bash('cat prod/db.yml'))).answer.kind).toBe('allow')
+    expect((await answer(bash('cat config/prod/db.yml'))).answer.kind).toBe('refuse')
+  })
+
+  it('CDPATH set: a bare cd that lands in a raw-only folder through it is refused', async () => {
+    const saved = process.env.CDPATH
+    process.env.CDPATH = join(root, 'config')
+    try {
+      expect((await answer(bash('cd prod && cat db.yml'))).answer.kind).toBe('refuse')
+    } finally {
+      if (saved === undefined) delete process.env.CDPATH
+      else process.env.CDPATH = saved
+    }
+  })
+})
+
+// Spec 069 T022n: the tools of the census (live/copilot.md, 2026-11-25).
+describe('Copilot: tools from the census (T022n)', () => {
+  it('task: a subagent is refused before it starts, with the reason', async () => {
+    const { answer: a, out } = await answer(recorded('preToolUse-task'))
+    expect(a).toMatchObject({ kind: 'refuse' })
+    expect(out).toContain('"permissionDecision":"deny"')
+    expect(out).toMatch(/subagent runs outside the guarded session/)
+  })
+
+  it('search_code_subagent: refused the same way, a placeholder in its query or not', async () => {
+    for (const query of ['Find where the total is computed', 'Find __CLS__1 in tests']) {
+      const payload = recorded('preToolUse-task', (p) => {
+        p.toolName = 'search_code_subagent'
+        p.toolArgs = { query, details: 'Search only.', thoroughness: 'normal' }
+      })
+      const a = (await answer(payload)).answer
+      expect(a.kind).toBe('refuse')
+      expect(a.kind === 'refuse' && a.reason).toMatch(/subagent runs outside the guarded session/)
+    }
+  })
+
+  it('list_bash, a tool with no arguments: runs, and its result is withheld', async () => {
+    const before = recorded('preToolUse-list_bash')
+    expect(before.toolArgs).toEqual({})
+    expect((await answer(before)).answer.kind).toBe('allow')
+    const after = { ...before, toolResult: { resultType: 'success', textResultForLlm: CANARY } }
+    const { answer: a, out } = await answer(after)
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+})

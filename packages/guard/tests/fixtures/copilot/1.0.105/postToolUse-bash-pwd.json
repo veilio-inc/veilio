@@ -1,0 +1,14 @@
+{
+  "sessionId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417",
+  "timestamp": 1795636770657,
+  "cwd": "<project>",
+  "toolName": "bash",
+  "toolArgs": {
+    "command": "pwd",
+    "description": "Print working directory"
+  },
+  "toolResult": {
+    "resultType": "success",
+    "textResultForLlm": "<project>\n<shellId: 1 completed with exit code 0>"
+  }
+}
