@@ -8,19 +8,42 @@
 // dies, the main thread writes the safe answer itself (refuse before a tool,
 // withhold after it, block a prompt). Only a payload or adapter it cannot
 // read at all ends with exit 2 and no answer: then no moment is known.
-import { realpathSync } from 'node:fs'
+import { appendFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type { Adapter } from './adapter.ts'
-import { DEADLINE_MS, safe, type Answer, type Moment } from './failclosed.ts'
+import { DEADLINE_MS, FAILED, safe, type Answer, type Moment } from './failclosed.ts'
 
 export type HookRun = { code: number; stdout: string; stderr: string }
+
+// Benchmarks only (spec 078, 069 T022o): when VEILIO_GUARD_TIMING names a
+// file, each event appends one line there, `<label>\t<ms>`, with `\tlate`
+// when a deadline gave the answer. The after-tool label is the one the
+// Claude Code plugin writes, so the bench reads both with one reader. The
+// time is this function's: the start of the process is not in it.
+const TIMING_LABEL: Record<Moment, string> = {
+  'session-start': 'start',
+  'before-tool': 'before',
+  'after-tool': 'after',
+  prompt: 'prompt',
+  'turn-end': 'end',
+}
+function recordTiming(moment: Moment, ms: number, late: boolean): void {
+  const file = process.env.VEILIO_GUARD_TIMING
+  if (!file) return
+  try {
+    appendFileSync(file, `${TIMING_LABEL[moment]}\t${ms}${late ? '\tlate' : ''}\n`)
+  } catch {
+    // A measurement never costs the answer.
+  }
+}
 
 export async function runHook(opts: {
   adapterUrl: string
   stdin: string
   deadlineMs: number
 }): Promise<HookRun> {
+  const startedAt = Date.now()
   let adapter: Adapter
   try {
     adapter = (await import(opts.adapterUrl)) as Adapter
@@ -42,6 +65,7 @@ export async function runHook(opts: {
 
   // The worker gets most of the time; the rest is for terminating it and printing.
   const inner = Math.max(50, Math.floor(opts.deadlineMs * 0.8))
+  let late = false
   const answer = await new Promise<Answer>((resolve) => {
     const worker = new Worker(new URL(sibling('./worker')), {
       workerData: { adapterUrl: opts.adapterUrl, payload, moment, deadlineMs: inner },
@@ -51,7 +75,10 @@ export async function runHook(opts: {
       resolve(a)
       void worker.terminate()
     }
-    const timer = setTimeout(() => settle(safe(moment)), opts.deadlineMs)
+    const timer = setTimeout(() => {
+      late = true
+      settle(safe(moment))
+    }, opts.deadlineMs)
     worker.once('message', (a: Answer) => settle(a))
     worker.once('error', () => settle(safe(moment)))
     worker.once('exit', () => settle(safe(moment)))
@@ -67,6 +94,11 @@ export async function runHook(opts: {
       return { code: 2, stdout: '', stderr: 'veilio-guard: the answer could not be written\n' }
     }
   }
+  // Late: this thread's timer answered, or the worker's did (work that waits
+  // ends there first, with the same answer a throw gets, so the time tells).
+  const ms = Date.now() - startedAt
+  const failed = 'reason' in answer && answer.reason === FAILED
+  recordTiming(moment, ms, late || (failed && ms >= inner))
   return { code: 0, stdout: printed, stderr: '' }
 }
 

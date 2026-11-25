@@ -90,7 +90,7 @@ import {
   textOf,
   veilioFingerprint,
   guardStops,
-  hookTimes,
+  hookRow,
 } from './bench-lib.mjs'
 import { pathToFileURL } from 'node:url'
 
@@ -466,11 +466,11 @@ async function runClaude(a, prompt, repo, dir, base) {
     writeFileSync(cfg, JSON.stringify(a.mcpConfig))
     args.push('--mcp-config', cfg)
   }
-  const env = {
-    ...sessionEnv(a, { bin: a.veilioOnPath ? veilioBin(a.home ?? CLI_HOME) : '' }),
-    // Spec 078: the guard writes its time per afterTool call here.
-    ...(a.guard ? { VEILIO_GUARD_TIMING: `${base}.timing` } : {}),
-  }
+  // Spec 078: the guard writes its time per afterTool call to `timing`.
+  const env = sessionEnv(a, {
+    bin: a.veilioOnPath ? veilioBin(a.home ?? CLI_HOME) : '',
+    timing: `${base}.timing`,
+  })
   const { run, wallMs } = await runAgent('claude', args, {
     cwd: repo,
     env,
@@ -519,7 +519,10 @@ function copilotSetup(a, arm, dir, repo, base) {
 }
 
 async function runCopilot(a, prompt, repo, home, base) {
-  const env = sessionEnv(a, { home, token: GH_TOKEN })
+  // The hook appends a line per event (a process each): an earlier try's file
+  // would add to this one's.
+  rmSync(`${base}.timing`, { force: true })
+  const env = sessionEnv(a, { home, token: GH_TOKEN, timing: `${base}.timing` })
   const { run, wallMs } = await runAgent('copilot', copilotArgs(prompt), {
     cwd: repo,
     env,
@@ -609,7 +612,7 @@ async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs 
     mapBefore,
     mapAfter: mapSize(repo),
     wallMs,
-    guardHookMs: existsSync(`${base}.timing`) ? hookTimes(readFileSync(`${base}.timing`, 'utf8')) : null,
+    ...hookRow(`${base}.timing`),
     ...stream,
   }
   // What the team made of it: published or refused, restored or not.

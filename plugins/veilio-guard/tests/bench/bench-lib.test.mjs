@@ -37,6 +37,7 @@ import {
   teamTable,
   guardStops,
   hookTimes,
+  hookRow,
 } from './bench-lib.mjs'
 
 const tasks = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((id) => ({ id }))
@@ -1101,4 +1102,61 @@ test('hookTimes reads the timing lines: p50, p95, max and count', () => {
   const text = Array.from({ length: 20 }, (_, i) => `after\t${i + 1}`).join('\n') + '\nnoise\n'
   assert.deepEqual(hookTimes(text), { n: 20, p50: 10, p95: 19, max: 20 })
   assert.equal(hookTimes(''), null)
+})
+
+// Spec 069 T022o: the Copilot hook writes the same file, a line per event.
+test('a guard session is told where to write its hook times; a plain one is not', () => {
+  const runner = { HOME: '/dev-home', PATH: '/usr/bin' }
+  const timing = '/r/t.copilot-guard.1.timing'
+  const co = (arm) =>
+    sessionEnv(armArgs(arm, {}), { env: runner, home: '/s', token: 'gho_t', timing })
+  assert.equal(co('copilot-guard').VEILIO_GUARD_TIMING, timing)
+  assert.equal('VEILIO_GUARD_TIMING' in co('copilot-plain'), false)
+  assert.equal(
+    sessionEnv(armArgs('guard-warm', {}), { env: runner, bin: '', timing }).VEILIO_GUARD_TIMING,
+    timing
+  )
+  assert.equal(sessionEnv(armArgs('plain', {}), { env: runner, bin: '', timing }), runner)
+  // The install and `copilot plugin list` calls name no file: nothing is written for them.
+  const setup = sessionEnv(armArgs('copilot-guard', {}), {
+    env: runner,
+    home: '/s',
+    token: 'gho_t',
+  })
+  assert.equal('VEILIO_GUARD_TIMING' in setup, false)
+})
+
+test('a copilot-guard row carries guardHookMs, and the results withheld for time apart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bench-timing-'))
+  try {
+    const file = join(dir, 'x.timing')
+    assert.deepEqual(hookRow(file), { guardHookMs: null, guardWithheldLate: null })
+    // What `veilio-guard copilot` writes: every event, the bench reads the results.
+    writeFileSync(
+      file,
+      [
+        'start\t3',
+        'prompt\t40',
+        'before\t12',
+        'after\t30',
+        'before\t5001\tlate',
+        'after\t5003\tlate',
+        'after\t50',
+        'end\t1',
+        '',
+      ].join('\n')
+    )
+    assert.deepEqual(hookRow(file), {
+      guardHookMs: { n: 3, p50: 50, p95: 5003, max: 5003 },
+      guardWithheldLate: 1,
+    })
+    // The Claude Code plugin's file: the same lines, none late.
+    writeFileSync(file, 'after\t7\nafter\t9\n')
+    assert.deepEqual(hookRow(file), {
+      guardHookMs: { n: 2, p50: 7, p95: 9, max: 9 },
+      guardWithheldLate: 0,
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

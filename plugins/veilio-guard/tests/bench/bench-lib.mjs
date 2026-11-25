@@ -620,7 +620,9 @@ export function armArgs(arm, { armPrompts = {}, mcpServer, home } = {}) {
  * reach the developer's ~/.veilio, so the runner refuses to start while that
  * directory exists (nothing there to read) and stops if a session creates it.
  */
-export function sessionEnv(a, { env = process.env, bin, home, token }) {
+export function sessionEnv(a, { env = process.env, bin, home, token, timing }) {
+  // Spec 078, 069 T022o: a guarded session's hooks write their time per event here.
+  const timed = a.guard && timing ? { VEILIO_GUARD_TIMING: timing } : {}
   if (a.agent === 'copilot') {
     // Copilot signs in through GH_TOKEN, so its session can have a home of its
     // own: the developer's ~/.copilot and ~/.veilio are never read or written.
@@ -641,10 +643,11 @@ export function sessionEnv(a, { env = process.env, bin, home, token }) {
       COPILOT_HOME: join(home, '.copilot'),
       GH_TOKEN: token,
       VEILIO_PROJECT: '',
+      ...timed,
     }
   }
-  if (!a.veilioOnPath) return env
-  return { ...env, VEILIO_PROJECT: '', PATH: `${bin}:${env.PATH}` }
+  if (!a.veilioOnPath) return a.guard && timing ? { ...env, ...timed } : env
+  return { ...env, VEILIO_PROJECT: '', PATH: `${bin}:${env.PATH}`, ...timed }
 }
 
 /** Every file under `dir` with its size and content hash; '' when absent. */
@@ -747,4 +750,17 @@ export function hookTimes(text) {
   if (ms.length === 0) return null
   const at = (q) => ms[Math.min(ms.length - 1, Math.ceil(q * ms.length) - 1)]
   return { n: ms.length, p50: at(0.5), p95: at(0.95), max: ms[ms.length - 1] }
+}
+
+/** A session's timing file as its row's fields (spec 069 T022o).
+ *  `guardWithheldLate`: the results the hook's own deadline withheld (the
+ *  Copilot hook marks them `late`), so they are not read as the model's
+ *  failures. No file: both null. */
+export function hookRow(file) {
+  if (!existsSync(file)) return { guardHookMs: null, guardWithheldLate: null }
+  const text = readFileSync(file, 'utf8')
+  return {
+    guardHookMs: hookTimes(text),
+    guardWithheldLate: text.split('\n').filter((l) => /^after\t[\d.]+\tlate$/.test(l)).length,
+  }
 }

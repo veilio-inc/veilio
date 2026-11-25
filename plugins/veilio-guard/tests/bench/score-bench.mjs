@@ -236,6 +236,7 @@ const reasons = [
   ],
   ['a call was refused by the guard', (r) => r.guardRefused > 0],
   ['a result was withheld by the guard', (r) => r.guardWithheld > 0],
+  ['a result was withheld at the hook’s time limit', (r) => r.guardWithheldLate > 0],
   ['a call was denied by permissions', (r) => r.permissionDenials > 0],
   ['final reply still shows placeholders', (r) => r.finalHasPlaceholders],
 ]
