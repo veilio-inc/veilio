@@ -326,6 +326,7 @@ export async function run(payload: unknown): Promise<Answer> {
       at,
       `Veilio could not read this session's state (${loaded.reason}). Start a new Copilot session.`
     )
+  g.rememberShown(loaded.state.shown ?? {})
   const budget = g.invocation()
 
   // A credential destroyed earlier in this session stays destroyed: the
@@ -341,8 +342,10 @@ export async function run(payload: unknown): Promise<Answer> {
       g.root,
       'copilot',
       session,
-      (_state, mark) => {
+      (state, mark) => {
         for (const value of g.destroyed.values) mark(value)
+        // ...and what it showed, for the events after this one (T022d).
+        state.shown = { ...state.shown, ...g.shownNames() }
       },
       Date.now()
     ).ok

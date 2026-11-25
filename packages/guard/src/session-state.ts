@@ -43,6 +43,9 @@ export type SessionState = {
   minted: string[]
   /** project path -> mtimeMs when indexed */
   indexed: Record<string, number>
+  /** placeholder -> the name it stood for when shown (spec 085's shown set,
+   *  T022d); absent in a file from before it */
+  shown?: Record<string, string>
 }
 
 export type Loaded = { ok: true; state: SessionState } | { ok: false; reason: string }
@@ -89,7 +92,17 @@ function dirProblem(root: string): string | undefined {
 
 function fresh(agent: Agent, session: string, now: number): SessionState {
   const salt = randomBytes(16).toString('hex')
-  return { version: 1, agent, session, started: now, salt, destroyed: [], minted: [], indexed: {} }
+  return {
+    version: 1,
+    agent,
+    session,
+    started: now,
+    salt,
+    destroyed: [],
+    minted: [],
+    indexed: {},
+    shown: {},
+  }
 }
 
 function isStringArray(v: unknown): v is string[] {
@@ -118,7 +131,12 @@ function parse(text: string, agent: Agent, session: string): Loaded {
     indexed === null ||
     typeof indexed !== 'object' ||
     Array.isArray(indexed) ||
-    !Object.values(indexed).every((v) => typeof v === 'number')
+    !Object.values(indexed).every((v) => typeof v === 'number') ||
+    (s.shown !== undefined &&
+      (s.shown === null ||
+        typeof s.shown !== 'object' ||
+        Array.isArray(s.shown) ||
+        !Object.values(s.shown).every((v) => typeof v === 'string')))
   )
     return { ok: false, reason: 'the session file is malformed' }
   return { ok: true, state: s as SessionState }
@@ -155,54 +173,83 @@ const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(
 
 type Held = { release: () => void; held: () => boolean }
 
+/** One try at the lock: held, or undefined while someone else holds it. A
+ *  holder that died leaves its lock; one older than any real update is taken
+ *  over. */
+function tryLock(lockPath: string, token: string): Held | undefined {
+  try {
+    const fd = openSync(lockPath, 'wx', 0o600)
+    try {
+      writeSync(fd, token)
+    } finally {
+      closeSync(fd)
+    }
+    // Released only while it is still this holder's: a lock taken over as
+    // stale belongs to someone else by then.
+    const held = () => {
+      try {
+        return readFileSync(lockPath, 'utf8') === token
+      } catch {
+        return false
+      }
+    }
+    return { held, release: () => (held() ? unlinkSync(lockPath) : undefined) }
+  } catch (e) {
+    if (code(e) !== 'EEXIST') throw e
+  }
+  try {
+    // A holder that died leaves its lock; one older than any real update is
+    // taken over by renaming it away, which only one waiter can win.
+    if (Date.now() - lstatSync(lockPath).mtimeMs > STALE_LOCK_MS) {
+      const aside = `${lockPath}.${token}.stale`
+      renameSync(lockPath, aside)
+      // Between the look and the rename another waiter may have taken the
+      // stale lock over and a new holder made a fresh one: a fresh lock
+      // renamed aside goes back where it was (unless a newer one is there).
+      if (Date.now() - lstatSync(aside).mtimeMs <= STALE_LOCK_MS) {
+        try {
+          linkSync(aside, lockPath)
+        } catch (e) {
+          if (code(e) !== 'EEXIST') throw e
+        }
+      }
+      unlinkSync(aside)
+    }
+  } catch (e) {
+    if (code(e) !== 'ENOENT') throw e
+  }
+  return undefined
+}
+
 function lock(path: string): Held | undefined {
   const lockPath = `${path}.lock`
   const token = `${process.pid}.${randomBytes(8).toString('hex')}`
   const until = Date.now() + LOCK_WAIT_MS
   for (;;) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600)
-      try {
-        writeSync(fd, token)
-      } finally {
-        closeSync(fd)
-      }
-      // Released only while it is still this holder's: a lock taken over as
-      // stale belongs to someone else by then.
-      const held = () => {
-        try {
-          return readFileSync(lockPath, 'utf8') === token
-        } catch {
-          return false
-        }
-      }
-      return { held, release: () => (held() ? unlinkSync(lockPath) : undefined) }
-    } catch (e) {
-      if (code(e) !== 'EEXIST') throw e
-    }
-    try {
-      // A holder that died leaves its lock; one older than any real update is
-      // taken over by renaming it away, which only one waiter can win.
-      if (Date.now() - lstatSync(lockPath).mtimeMs > STALE_LOCK_MS) {
-        const aside = `${lockPath}.${token}.stale`
-        renameSync(lockPath, aside)
-        // Between the look and the rename another waiter may have taken the
-        // stale lock over and a new holder made a fresh one: a fresh lock
-        // renamed aside goes back where it was (unless a newer one is there).
-        if (Date.now() - lstatSync(aside).mtimeMs <= STALE_LOCK_MS) {
-          try {
-            linkSync(aside, lockPath)
-          } catch (e) {
-            if (code(e) !== 'EEXIST') throw e
-          }
-        }
-        unlinkSync(aside)
-      }
-    } catch (e) {
-      if (code(e) !== 'ENOENT') throw e
-    }
+    const held = tryLock(lockPath, token)
+    if (held) return held
     if (Date.now() > until) return undefined
     pause(2 + Math.floor(Math.random() * 8))
+  }
+}
+
+/** `fn` run while holding the lock at `path`.lock, waiting without blocking
+ *  the event loop (spec 069 T022f: the map and its record, across a
+ *  session's hook processes). Throws when the lock stays held. */
+export async function withLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  const lockPath = `${path}.lock`
+  const token = `${process.pid}.${randomBytes(8).toString('hex')}`
+  const until = Date.now() + LOCK_WAIT_MS
+  let held = tryLock(lockPath, token)
+  while (!held) {
+    if (Date.now() > until) throw new Error('the map is locked by another hook')
+    await new Promise((r) => setTimeout(r, 2 + Math.floor(Math.random() * 8)))
+    held = tryLock(lockPath, token)
+  }
+  try {
+    return await fn()
+  } finally {
+    held.release()
   }
 }
 

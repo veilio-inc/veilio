@@ -2,11 +2,13 @@
 // counterpart of what the Claude Code plugin builds from its Host
 // (plugins/veilio-guard/hooks/register.ts).
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
+import { homedir } from 'node:os'
 import { access, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { GuardIO } from '../guard.ts'
+import { withLock } from '../session-state.ts'
 
 export const nodeIO: GuardIO = {
   read: (path) => readFile(path, 'utf8'),
@@ -34,6 +36,13 @@ export const nodeIO: GuardIO = {
       () => undefined
     ),
   sleep: (ms) => sleep(ms),
+  // Under the user's own ~/.veilio, never the project: a lock there could be
+  // planted by the repository, and .veilio may not exist yet.
+  exclusive: async (key, fn) => {
+    const dir = join(homedir(), '.veilio', 'locks')
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    return withLock(join(dir, createHash('sha256').update(key).digest('hex').slice(0, 32)), fn)
+  },
   // The tracked files, as the plugin lists them; not a checkout: null.
   list: (root) =>
     new Promise((resolve) =>

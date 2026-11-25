@@ -144,6 +144,10 @@ export interface GuardIO {
   exists(path: string): Promise<boolean>
   /** Where a path really leads (symbolic links followed), or undefined. */
   realPath(path: string): Promise<string | undefined>
+  /** `fn` run holding a lock named by `key` across processes (spec 069
+   *  T022f: the map and its record change together). Absent: one process
+   *  holds the map (the Claude Code plugin), and none is taken. */
+  exclusive?<T>(key: string, fn: () => Promise<T>): Promise<T>
   /** Whether a path is a regular file (links followed). Absent: search
    *  output is masked line by line only (spec 074). */
   isFile?(path: string): Promise<boolean>
@@ -470,6 +474,10 @@ export class Guard {
     out: SymbolMap
   } | null = null
 
+  private exclusively<T>(fn: () => Promise<T>): Promise<T> {
+    return this.io.exclusive ? this.io.exclusive(this.mapPath, fn) : fn()
+  }
+
   get mapPath(): string {
     return join(this.root, '.veilio', 'map.json')
   }
@@ -556,9 +564,13 @@ export class Guard {
       : undefined
     await this.readSettings()
     await this.retireLegacyOffRecord()
-    await this.reloadMap()
-    this.stopIfTracked(committed)
-    await this.checkRecord()
+    // The map and the record are read under the lock a save holds, so no
+    // read falls between another hook's map write and its record (T022f).
+    await this.exclusively(async () => {
+      await this.reloadMap()
+      this.stopIfTracked(committed)
+      await this.checkRecord()
+    })
     this.loaded = true
     this.shellDir = cwd
     this.dirs = this.sessionState([cwd])
@@ -1353,6 +1365,25 @@ export class Guard {
   /** Changes whenever `shown` does: what shownMap's cache is keyed by. */
   private shownVersion = 0
   private noListing = false
+
+  /** Spec 069 T022d: what this session has shown, each placeholder with the
+   *  name it stood for, for a host that runs each event in a process of its
+   *  own (Copilot). */
+  shownNames(): Record<string, string> {
+    const out: Record<string, string> = {}
+    for (const p of this.shown) if (Object.hasOwn(this.restoreMap, p)) out[p] = this.restoreMap[p]!
+    return out
+  }
+  /** What an earlier event of the session showed: shown again only where the
+   *  placeholder still stands for the same name. */
+  rememberShown(names: Readonly<Record<string, string>>): void {
+    for (const [p, name] of Object.entries(names)) {
+      if (this.shown.has(p) || !Object.hasOwn(this.restoreMap, p)) continue
+      if (this.restoreMap[p] !== name) continue
+      this.shown.add(p)
+      this.shownVersion++
+    }
+  }
   private see(text: string, before: string): string {
     if (!this.noListing && this.adopted.size === 0) return text
     const token = /__[A-Z0-9_]+__\d*/g
@@ -2065,7 +2096,8 @@ export class Guard {
    *  of any form, a credential this session destroyed, or a value that is
    *  never written back refuses. */
   restoreWritten(now: string, original: string): { text: string } | { deny: string } {
-    const r = restoreArgs(now, this.restoreMap)
+    // Spec 085: only what this session may restore, as in beforeTool.
+    const r = restoreArgs(now, this.restorableMap(this.restoreMap))
     const already = new Set([
       ...(original.match(new RegExp(PLACEHOLDER.source, 'g')) ?? []),
       ...(original.match(REDACTION_TOKENS) ?? []),
@@ -2076,8 +2108,12 @@ export class Guard {
     const unknown = [
       ...new Set([...r.unresolved.filter((p) => /\d$/.test(p) && !already.has(p)), ...redactions]),
     ]
-    if (unknown.length)
-      return { deny: `${unknown.join(', ')} ${unknown.length > 1 ? 'are' : 'is'} not in the map` }
+    if (unknown.length) {
+      const unshown = unknown.every((p) => Object.hasOwn(this.restoreMap, p))
+      return {
+        deny: `${unknown.join(', ')} ${unknown.length > 1 ? 'are' : 'is'} ${unshown ? 'not shown in this session' : 'not in the map'}`,
+      }
+    }
     if (this.destroyed.values.some((v) => r.text.includes(v) && !now.includes(v)))
       return {
         deny: 'a placeholder in it stands for a credential Veilio removed, which is never written back',
@@ -3472,7 +3508,7 @@ export class Guard {
       if (wasRecorded) await this.recordWrite(written)
       return { status: 'saved' as const, quarantined }
     }
-    const run = this.writes.then(() => attempt(MAX_RETRIES))
+    const run = this.writes.then(() => this.exclusively(() => attempt(MAX_RETRIES)))
     // A failed write must not wedge every later one.
     this.writes = run.catch(() => undefined)
     return run

@@ -144,6 +144,20 @@ describe('session state file', () => {
         indexed: {},
       }),
     ],
+    [
+      'a shown set that is not names (T022d)',
+      JSON.stringify({
+        version: 1,
+        agent: 'copilot',
+        session: 's1',
+        started: NOW,
+        salt: 'ab'.repeat(16),
+        destroyed: [],
+        minted: [],
+        indexed: {},
+        shown: { __CLS__1: 7 },
+      }),
+    ],
   ])('fails closed on %s: no state, and the file is left for the next session start', (_, text) => {
     mkdirSync(join(root, '.veilio/sessions'), { recursive: true })
     writeFileSync(sessionPath(root, 'copilot', 's1'), text, { mode: 0o600 })

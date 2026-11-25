@@ -939,3 +939,47 @@ describe('Copilot: writes', () => {
     expect(JSON.stringify(copilot.format(after, post))).toMatch(/put back|not written/i)
   })
 })
+
+// T022e (code review of the CE main merge): a file a tool wrote gets back only
+// the names the session may restore - spec 085's gate, as beforeTool applies it.
+describe('restoreWritten follows the shown gate', () => {
+  let root: string
+  let home: string
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-gate-')))
+    home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-gate-home-')))
+    execFileSync('git', ['init', '-q'], { cwd: root })
+    // A checkout that tracks a file: an empty listing reads as no git (spec 078).
+    writeFileSync(join(root, 'a.ts'), 'export {}\n')
+    execFileSync('git', ['add', 'a.ts'], { cwd: root })
+    mkdirSync(join(root, '.veilio'))
+    writeFileSync(join(root, '.veilio', '.gitignore'), '*\n')
+  })
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true })
+  })
+  const guard = async () => {
+    const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [] })
+    await g.load(root, home)
+    return g
+  }
+
+  it('a map Veilio did not record: a placeholder never shown is refused, not restored', async () => {
+    // Came with the files: no entry in ~/.veilio/written.json.
+    writeFileSync(
+      join(root, '.veilio', 'map.json'),
+      JSON.stringify({ version: 1, map: { __CLS__1: 'PlantedName' } })
+    )
+    const out = (await guard()).restoreWritten('export class __CLS__1 {}\n', '')
+    expect(out).not.toHaveProperty('text')
+    expect(JSON.stringify(out)).not.toContain('PlantedName')
+  })
+
+  it('a recorded map: the same placeholder is restored', async () => {
+    writeRecordedMap(root, home, { __CLS__1: 'OwnName' })
+    expect((await guard()).restoreWritten('export class __CLS__1 {}\n', '')).toEqual({
+      text: 'export class OwnName {}\n',
+    })
+  })
+})
