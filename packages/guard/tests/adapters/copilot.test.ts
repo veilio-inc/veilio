@@ -1091,6 +1091,15 @@ describe('Copilot: a file Copilot loads as instructions gets no real name back (
     expect(out).not.toContain(CANARY)
   })
 
+  // T022z3 (not covered): the guard has no reader that names the files a
+  // shell command writes, so this pins what COVERAGE.md says.
+  it('a shell command that copies a source file onto AGENTS.md is not refused', async () => {
+    const cp = recorded('preToolUse-bash', (p) => {
+      p.toolArgs = { command: 'cp src/ledger.ts AGENTS.md', description: 'copy' }
+    })
+    expect((await answer(cp)).answer.kind).toBe('allow')
+  })
+
   it('a name the user wrote there stays: an edit beside it is restored as before', async () => {
     const name = await placeholder()
     const path = join(root, 'AGENTS.md')
