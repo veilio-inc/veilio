@@ -1,7 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Adapter } from '../../src/hook/adapter.ts'
 import type { Answer } from '../../src/hook/failclosed.ts'
@@ -804,6 +813,111 @@ describe('Copilot: edit and create, the write tools of Claude models (T022x)', (
     const { answer: a } = await answer(call(tool, args()))
     expect(a.kind).toBe('refuse')
     expect(JSON.stringify(a)).toContain('cannot tell which file')
+  })
+})
+
+// Audit of 2026-11-25, security finding 1 (T022y6). Copilot loads these files
+// into its own prompt and no hook sees that, so a real name the restore put
+// into one would reach the model unmasked.
+describe('Copilot: a file Copilot loads as instructions gets no real name back (T022y6)', () => {
+  const call = (toolName: string, toolArgs: unknown, text?: string) =>
+    recorded(text === undefined ? 'preToolUse-view' : 'postToolUse-view', (p) => {
+      p.toolName = toolName
+      p.toolArgs = toolArgs
+      if (text !== undefined) (p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  /** The placeholder the model learns for the canary class. */
+  const placeholder = async () =>
+    /__CLS__\d+/.exec((await answer(recorded('postToolUse-view'))).out)![0]
+  const REASON = /loads this file as instructions/
+
+  it.each([
+    'AGENTS.md',
+    'packages/api/AGENTS.md',
+    'agents.md',
+    '.github/copilot-instructions.md',
+    '.github/instructions/api.instructions.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+  ])('create %s with a placeholder is refused before it runs', async (rel) => {
+    const name = await placeholder()
+    const path = join(root, rel)
+    const { answer: a } = await answer(
+      call('create', { path, file_text: `The main class is ${name}.\n` })
+    )
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toMatch(REASON)
+    expect(existsSync(path)).toBe(false)
+  })
+
+  it('an edit through a link to AGENTS.md is refused', async () => {
+    const name = await placeholder()
+    writeFileSync(join(root, 'AGENTS.md'), 'Build with npm.\n')
+    mkdirSync(join(root, 'docs'))
+    symlinkSync('../AGENTS.md', join(root, 'docs', 'notes.md'))
+    const { answer: a } = await answer(
+      call('edit', {
+        path: join(root, 'docs', 'notes.md'),
+        old_str: 'npm',
+        new_str: `npm; see ${name}`,
+      })
+    )
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toMatch(REASON)
+  })
+
+  it('a patch that moves a file onto AGENTS.md with a placeholder in it is refused', async () => {
+    const name = await placeholder()
+    writeFileSync(join(root, 'notes.md'), 'old\n')
+    const { answer: a } = await answer(
+      call(
+        'apply_patch',
+        `*** Begin Patch\n*** Update File: ${join(root, 'notes.md')}\n*** Move to: ${join(root, 'AGENTS.md')}\n@@\n-old\n+See ${name}\n*** End Patch\n`
+      )
+    )
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toMatch(REASON)
+  })
+
+  // The chokepoint: a placeholder that reaches the file with none in the
+  // call's arguments (two harmless edits that join its halves) is not
+  // restored either; the file goes back to what it held.
+  it('a placeholder joined on disk by an edit that names none is not restored', async () => {
+    const name = await placeholder()
+    const path = join(root, 'AGENTS.md')
+    const split = name.replace('__CLS__', '__CLS_X_')
+    writeFileSync(path, `The main class is ${split}.\n`)
+    const args = { path, old_str: 'X', new_str: '' }
+    expect((await answer(call('edit', args))).answer.kind).toBe('allow')
+    writeFileSync(path, readFileSync(path, 'utf8').replace('X', ''))
+    const { out } = await answer(call('edit', args, `Edited ${path}`))
+    expect(readFileSync(path, 'utf8')).toBe(`The main class is ${split}.\n`)
+    // The reason itself is not asserted: the note goes through the masking
+    // pass, which here reads it as a value after the temp folder's random name.
+    expect(out).toContain('back as it was; it was not written')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a name the user wrote there stays: an edit beside it is restored as before', async () => {
+    const name = await placeholder()
+    const path = join(root, 'AGENTS.md')
+    writeFileSync(path, `The main class is ${CANARY}.\nBuild with npm.\n`)
+    const args = { path, old_str: `is ${name}.`, new_str: `is ${name}, in src/ledger.ts.` }
+    expect((await answer(call('edit', args))).answer.kind).toBe('allow')
+    const masked = readFileSync(path, 'utf8')
+    expect(masked).not.toContain(CANARY)
+    writeFileSync(path, masked.replace(args.old_str, args.new_str))
+    await answer(call('edit', args, `Edited ${path}`))
+    expect(readFileSync(path, 'utf8')).toBe(
+      `The main class is ${CANARY}, in src/ledger.ts.\nBuild with npm.\n`
+    )
+  })
+
+  it('a write with no placeholder in it runs', async () => {
+    const path = join(root, '.github', 'copilot-instructions.md')
+    mkdirSync(dirname(path))
+    const args = { path, file_text: 'Build with npm.\n' }
+    expect((await answer(call('create', args))).answer.kind).toBe('allow')
   })
 })
 

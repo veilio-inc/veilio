@@ -9,7 +9,7 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { readdir, realpath } from 'node:fs/promises'
+import { readFile, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
@@ -36,6 +36,7 @@ import {
   makeLinks,
   patchMovesPlaceholder,
   readLinks,
+  realOf,
   relinkReplaced,
   removeLinks,
   resolvePlaceholders,
@@ -165,6 +166,19 @@ const SEARCH = new Set(['rg', 'grep'])
 const SUBAGENT = new Set(['task', 'search_code_subagent'])
 const NO_SUBAGENT =
   'Veilio refused this: on Copilot a subagent runs outside the guarded session, so its prompt would be blocked and its answer withheld. Do this work yourself, in this session.'
+
+// The files Copilot loads into its own prompt, where no hook masks them
+// (audit of 2026-11-25): a real name restored into one would reach the model.
+// By name at any depth and in any case: wider than what Copilot is known to
+// load, never narrower.
+const INSTRUCTION_FILE =
+  /(?:^|\/)(?:agents|claude|gemini)\.md$|(?:^|\/)\.github\/(?:copilot-instructions\.md$|instructions\/)/i
+const NO_NAME_IN_INSTRUCTIONS =
+  'Copilot loads this file as instructions without masking, so a placeholder in it is not turned back into a real name the file did not hold'
+/** Judged on the real path: a link to such a file is that file. */
+async function instructionFile(path: string): Promise<boolean> {
+  return [path, await realOf(path)].some((x) => INSTRUCTION_FILE.test(x.replaceAll('\\', '/')))
+}
 
 /** Copilot's tool call as the guard's own events: what its checks run on.
  *  Null: arguments of a shape the checks cannot cover - refused. */
@@ -311,13 +325,21 @@ export async function run(payload: unknown): Promise<Answer> {
       if (!(await insideProject(realRoot, resolve(path)))) return false
     return true
   }
+  // Whether restoring `text` would write a real name that `held` does not hold.
+  const gains = (text: string, held: string) =>
+    (text.match(new RegExp(PLACEHOLDER.source, 'g')) ?? []).some((ph) => {
+      const r = g.restoreWritten(ph, '')
+      return !('deny' in r) && r.text !== ph && !held.includes(r.text)
+    })
   // The check a written file passes before its real names go back (R11): the
   // strict restore, and never a credential this session destroyed.
   const restoreCheck =
     (state: Parameters<typeof hasDestroyed>[0]): Check =>
-    async (_path, now, original) => {
+    async (path, now, original) => {
       const restoredText = g.restoreWritten(now, original)
       if ('deny' in restoredText) return restoredText
+      if ((await instructionFile(path)) && gains(now, original))
+        return { deny: NO_NAME_IN_INSTRUCTIONS }
       const back = candidatesIn([restoredText.text]).filter(
         (w) => !now.includes(w) && hasDestroyed(state, w)
       )
@@ -503,6 +525,18 @@ export async function run(payload: unknown): Promise<Answer> {
           reason:
             'Veilio refused this edit: it writes a file outside the project, which Veilio cannot restore.',
         }
+      // No real name goes into a file Copilot loads unmasked (T022y6); the
+      // restore's own check holds the same line for what the arguments do not show.
+      const written = typeof args === 'string' ? args : JSON.stringify(args ?? null)
+      for (const path of writes)
+        if (
+          (await instructionFile(path)) &&
+          gains(written, await readFile(path, 'utf8').catch(() => ''))
+        )
+          return {
+            kind: 'refuse',
+            reason: `Veilio refused this edit: ${NO_NAME_IN_INSTRUCTIONS}; leave the placeholder out or ask the user to write it.`,
+          }
       // Every check passed: the links (R13), then the files masked for the tool.
       const linked = await link()
       if ('deny' in linked)
