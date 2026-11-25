@@ -473,6 +473,17 @@ describe('Copilot: writes', () => {
     expect(readFileSync(path, 'utf8')).toBe(original)
   })
 
+  it('a tool that changed its file before failing: the real name comes back with the change', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const args = { path, old_str: 'return "ok"', new_str: 'return "paid"' }
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    writeFileSync(path, readFileSync(path, 'utf8').replace('return "ok"', 'return "paid"'))
+    await copilot.run(failure('edit', args, 'Failed after writing'))
+    expect(readFileSync(path, 'utf8')).toBe(
+      `export class ${CANARY} {\n  settle() { return "paid" }\n}\n`
+    )
+  })
+
   it('a failed tool leaves the files of another call that is still running masked', async () => {
     const path = join(root, 'src', 'ledger.ts')
     const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
