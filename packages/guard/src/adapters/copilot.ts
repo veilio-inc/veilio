@@ -13,7 +13,7 @@ import { readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
-import type { Answer, Moment } from '../hook/failclosed.ts'
+import { FAILED, type Answer, type Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
 import { STAMP, hash } from '../hook/stamp.ts'
 import {
@@ -43,6 +43,7 @@ import {
   unmakeLinks,
   type Plan,
 } from '../placeholder-links.ts'
+import { unknownTextField } from '../prompt-fields.ts'
 
 export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
   'session-start': ['allow'],
@@ -56,6 +57,13 @@ export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
 }
 
 type Payload = Record<string, unknown>
+
+// The fields of the recorded payloads (Copilot 1.0.105). Another one that
+// holds text is one the guard cannot check, so the event is not passed on
+// (spec 083's rule; T022m). `prompt` is the text as typed: the model is sent
+// `transformedPrompt`.
+const PROMPT_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'prompt', 'transformedPrompt'])
+const RESULT_FIELDS = new Set(['resultType', 'textResultForLlm'])
 
 const short = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 
@@ -104,10 +112,13 @@ function payloadOf(payload: unknown): Payload {
  *  the untransformed prompt, a notification or an end is not handled. */
 export function moment(payload: unknown): Moment {
   const p = payloadOf(payload)
+  // A result is placed by `toolResult` alone, before anything is refused: an
+  // event this cannot place ends the hook with exit 2, and Copilot then
+  // passes the raw result on (T022m).
+  if ('toolResult' in p) return 'after-tool'
   if ('hookName' in p || 'toolInput' in p)
     throw new Error('a Copilot event this adapter does not handle')
-  if (typeof p.toolName === 'string' && 'toolArgs' in p)
-    return 'toolResult' in p ? 'after-tool' : 'before-tool'
+  if (typeof p.toolName === 'string' && 'toolArgs' in p) return 'before-tool'
   if (typeof p.transformedPrompt === 'string') return 'prompt'
   if (!('toolName' in p) && ('stopReason' in p || 'reason' in p)) return 'turn-end'
   // An interactive start has no initial prompt: `source` alone marks it.
@@ -153,8 +164,13 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
     case 'view':
       return [{ tool: 'Read', file_path: abs(a.path) }]
     case 'rg': {
+      // How the result is printed, under the Grep tool's own names: the core
+      // reads a content result by them (spec 074; T022j).
+      const format = Object.fromEntries(
+        ['-n', '-A', '-B', '-C', 'output_mode'].filter((k) => k in a).map((k) => [k, a[k]])
+      )
       // Every path it searches is checked, not only the first (security review).
-      if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd }]
+      if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd, ...format }]
       // One path may come as a string (T021). How Copilot would read one with
       // a comma, a space or a glob in it is not known, so only plain path
       // characters pass; a path starting with - could be read as an rg flag.
@@ -170,6 +186,7 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
         tool: 'Grep',
         pattern: a.pattern,
         path: abs(path),
+        ...format,
       }))
     }
     case 'glob':
@@ -362,6 +379,7 @@ export async function run(payload: unknown): Promise<Answer> {
   }
 
   if (at === 'prompt') {
+    if (unknownTextField(p, PROMPT_FIELDS) !== undefined) return no(at, FAILED)
     const text = p.transformedPrompt as string
     const state = g.index?.state
     if (state === 'new' || state === 'indexing')
@@ -487,6 +505,9 @@ export async function run(payload: unknown): Promise<Answer> {
 
   // After the tool.
   const result = (p.toolResult ?? {}) as Payload
+  // Without its arguments the call cannot be read as any tool's (T022m).
+  if (!('toolArgs' in p) || unknownTextField(result, RESULT_FIELDS) !== undefined)
+    return no(at, FAILED)
   const text = result.textResultForLlm
   if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
   const writes = writtenPaths(tool, args, cwd)
@@ -637,9 +658,20 @@ export async function run(payload: unknown): Promise<Answer> {
       if (dropped)
         notes.push(`Veilio removed ${dropped} line(s) from files it keeps from the model.`)
     }
-    const out = await g.afterTool(event.tool, event, { result: shown }, deadline, budget)
+    // An rg result in content mode is handed over as the Grep tool's own, so
+    // the core reads its lines as their files' text (spec 074 pass 2; T022j).
+    // One path is the event's; several are none, or the first would be read
+    // as the one file searched.
+    const content = tool === 'rg' && event.output_mode === 'content'
+    const out = await g.afterTool(
+      event.tool,
+      content && events.length > 1 ? { ...event, path: undefined } : event,
+      { result: content ? { mode: 'content', content: shown } : shown },
+      deadline,
+      budget
+    )
     if ('deny' in out) return { kind: 'withhold', reason: out.deny }
-    masked = String(out.result)
+    masked = String(content ? (out.result as { content?: unknown }).content : out.result)
   } else {
     return {
       kind: 'withhold',

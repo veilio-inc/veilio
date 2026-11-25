@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { access, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { GuardIO } from '../guard.ts'
@@ -33,6 +33,17 @@ export const nodeIO: GuardIO = {
   realPath: (path) =>
     realpath(path).then(
       (p) => p,
+      () => undefined
+    ),
+  // Links followed, as the plugin's are (spec 074: the search pass, T022j).
+  isFile: (path) =>
+    stat(path).then(
+      (s) => s.isFile(),
+      () => false
+    ),
+  fileSize: (path) =>
+    stat(path).then(
+      (s) => s.size,
       () => undefined
     ),
   sleep: (ms) => sleep(ms),

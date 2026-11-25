@@ -407,6 +407,143 @@ describe('Copilot: search results (code review of T018)', () => {
   })
 })
 
+// Spec 069 T022m: an event the adapter cannot place fails closed. A hook that
+// exits 2 lets the raw result through, so a tool result is an after-tool
+// moment by its `toolResult` alone, and a field the adapter does not know that
+// holds text stops the event (spec 083's rule, with Copilot's own fields).
+describe('Copilot: an event the adapter cannot place (T022m)', () => {
+  it('a tool result without toolArgs is withheld', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      delete p.toolArgs
+    })
+    expect(copilot.moment(payload)).toBe('after-tool')
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a prompt with a field the adapter does not know that holds text is blocked', async () => {
+    const payload = recorded('userPromptTransformed', (p) => {
+      p.attachedContext = [{ text: `see ${CANARY}` }]
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('block-prompt')
+    expect(out).not.toContain(CANARY)
+    expect(out).not.toContain('current_datetime')
+  })
+
+  it('a prompt with an unknown field that holds no text is masked as before', async () => {
+    const payload = recorded('userPromptTransformed', (p) => {
+      p.turn = 3
+      p.interactive = true
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('prompt')
+    expect(out).toContain('current_datetime')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a tool result with a key the adapter does not know that holds text is withheld', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      ;(p.toolResult as Record<string, unknown>).sessionLog = `opened ${CANARY}`
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a tool result with an unknown key that holds no text is masked as before', async () => {
+    const payload = recorded('postToolUse-view', (p) => {
+      ;(p.toolResult as Record<string, unknown>).durationMs = 12
+    })
+    const { answer: a, out } = await answer(payload)
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain('settle')
+    expect(out).not.toContain(CANARY)
+  })
+})
+
+// Spec 069 T022j: an rg result in content mode goes through the core's own
+// search rules (spec 074 pass 2), as the Grep tool's does on Claude Code
+// (tests/guard/search.test.ts, plugins/veilio-guard/tests/search-output.test.ts).
+describe('Copilot: rg content read as its files (T022j)', () => {
+  const rg = (text: string, args: Record<string, unknown> = {}) =>
+    recorded('postToolUse-rg', (p) => {
+      Object.assign(p.toolArgs as Record<string, unknown>, args)
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+
+  it('a key on one line and its value on the next: the value is redacted', async () => {
+    mkdirSync(join(root, 'deploy'))
+    writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+    const { answer: a, out } = await answer(
+      rg('deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb', {
+        '-A': 1,
+      })
+    )
+    expect(a.kind).toBe('replace-result')
+    expect(out).not.toContain('qx7mkplzrvnwtyb')
+    expect(out).toContain('deploy/k8s.yaml:2:')
+    expect(out).toContain('deploy/k8s.yaml-3-    value: ')
+  })
+
+  it('a secret file named for its key: masked, and remembered for the next event', async () => {
+    mkdirSync(join(root, 'secrets'))
+    writeFileSync(join(root, 'secrets', 'db_password'), 'xq9mk2plzrvnw7\n')
+    const { answer: a, out } = await answer(
+      rg(`secrets/db_password:1:xq9mk2plzrvnw7\nsrc/ledger.ts:2:  settle() { return "ok" }`)
+    )
+    expect(a.kind).toBe('replace-result')
+    expect(out).not.toContain('xq9mk2plzrvnw7')
+    // The line is still there: the file is not one Veilio keeps from the model.
+    expect(out).toMatch(/secrets\/\w+:1?:?__REDACTED_CREDENTIAL_\d+__/)
+    expect(out).toContain('src/ledger.ts:2:')
+    // A strong value read as a secret is one this session destroyed.
+    const next = await answer(
+      recorded('postToolUse-bash', (p) => {
+        ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+          'connecting with xq9mk2plzrvnw7\n<shellId: 0 completed with exit code 0>'
+      })
+    )
+    expect(next.out).not.toContain('xq9mk2plzrvnw7')
+  })
+
+  // Not recorded live (T022k): whether Copilot's rg prints the path when one
+  // file is searched. If it does, the lines are not read as that file's, and
+  // each is masked on its own, as before.
+  it('one file searched, its lines printed with the path all the same: masked line by line', async () => {
+    const file = join(root, 'src', 'ledger.ts')
+    const { answer: a, out } = await answer(
+      rg(`${file}:1:export class ${CANARY} {`, { paths: [file] })
+    )
+    expect(a.kind).toBe('replace-result')
+    expect(out).not.toContain(CANARY)
+    expect(out).toContain('ledger.ts:1:export class __CLS__')
+  })
+
+  it('several paths, the first a file: the lines are still read by the paths they print', async () => {
+    mkdirSync(join(root, 'deploy'))
+    writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+    const { out } = await answer(
+      rg('deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb', {
+        '-A': 1,
+        paths: [join(root, 'src', 'ledger.ts'), join(root, 'deploy')],
+      })
+    )
+    expect(out).not.toContain('qx7mkplzrvnwtyb')
+    expect(out).toContain('deploy/k8s.yaml-3-    value: ')
+  })
+
+  it('an rg call that lists files is masked as before: only content mode is read as files', async () => {
+    const { answer: a, out } = await answer(
+      rg(`src/ledger.ts\nsrc/${CANARY}.ts`, { output_mode: 'files_with_matches' })
+    )
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain('src/ledger.ts')
+    expect(out).not.toContain(CANARY)
+  })
+})
+
 describe('Copilot: parallel events in one batch', () => {
   it('two results at once are both masked, with one placeholder for the same name', async () => {
     // Copilot runs one turn's tools at once, so their hooks run in parallel.

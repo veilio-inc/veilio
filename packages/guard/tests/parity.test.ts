@@ -1,0 +1,148 @@
+import { afterEach, beforeEach, expect, it } from 'vitest'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { Guard, type ToolEvent } from '../src/guard.ts'
+import type { Adapter } from '../src/hook/adapter.ts'
+import { nodeIO } from '../src/hook/node-io.ts'
+import { STAMP, hash } from '../src/hook/stamp.ts'
+
+// Spec 069 T022j (the start of T036): one guard, whatever the agent. The same
+// tool result, given to the core as Claude Code gives it and to the Copilot
+// adapter as Copilot gives it, comes back as the same masked text and leaves
+// the same map. The Claude side is written by hand here, not through the
+// adapter's own mapping, or the two could only agree.
+// The shell's result joins these with the second half of T022j.
+
+const FIXTURES = join(import.meta.dirname, 'fixtures', 'copilot', '1.0.105')
+const CANARY = 'ZorblaxQuintLedger'
+const SOURCE = `export class ${CANARY} {\n  settle() { return "ok" }\n}\n`
+
+let root: string
+let home: string
+let savedHome: string | undefined
+let copilot: Adapter
+
+function freshHome() {
+  if (home) rmSync(home, { recursive: true, force: true })
+  home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-parity-home-')))
+  process.env.HOME = home
+  rmSync(join(root, '.veilio'), { recursive: true, force: true })
+}
+
+beforeEach(async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-parity-project-')))
+  savedHome = process.env.HOME
+  execFileSync('git', ['init', '-q'], { cwd: root })
+  for (const dir of ['src', 'deploy', 'secrets']) mkdirSync(join(root, dir))
+  writeFileSync(join(root, 'src', 'ledger.ts'), SOURCE)
+  writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+  writeFileSync(join(root, 'secrets', 'db_password'), 'xq9mk2plzrvnw7\n')
+  execFileSync('git', ['add', '-A'], { cwd: root })
+  copilot = (await import('../src/adapters/copilot.ts')) as Adapter
+})
+afterEach(() => {
+  process.env.HOME = savedHome
+  rmSync(root, { recursive: true, force: true })
+  rmSync(home, { recursive: true, force: true })
+})
+
+/** The map on disk; null when nothing was minted (a result with only a credential). */
+const map = () => {
+  const path = join(root, '.veilio', 'map.json')
+  return existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as unknown) : null
+}
+
+/** The result as Claude Code's tool gives it to the core, in a fresh session. */
+async function throughClaude(tool: string, args: ToolEvent, result: unknown) {
+  freshHome()
+  const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
+  await g.load(root, home)
+  const out = await g.afterTool(tool, args, { result })
+  if ('deny' in out) throw new Error(`withheld: ${out.deny}`)
+  return { result: out.result, map: map() }
+}
+
+/** The same result as Copilot's hook event, in a fresh session. */
+async function throughCopilot(name: string, toolArgs: unknown, text: string) {
+  freshHome()
+  const recorded = (file: string) => ({
+    ...(JSON.parse(
+      readFileSync(join(FIXTURES, `${file}.json`), 'utf8').replaceAll('<project>', root)
+    ) as Record<string, unknown>),
+    sessionId: 's1',
+  })
+  await copilot.run(recorded('sessionStart'))
+  const a = await copilot.run({
+    ...recorded(name),
+    toolArgs,
+    toolResult: { resultType: 'success', textResultForLlm: text },
+  })
+  if (a.kind !== 'replace-result') throw new Error(`not a result: ${JSON.stringify(a)}`)
+  return { text: a.text, map: map() }
+}
+
+it('view: the same masked text and the same map', async () => {
+  const path = join(root, 'src', 'ledger.ts')
+  const claude = await throughClaude(
+    'Read',
+    { tool: 'Read', file_path: path },
+    {
+      type: 'text',
+      file: { filePath: path, content: SOURCE, numLines: 4, startLine: 1, totalLines: 4 },
+    }
+  )
+  const viaCopilot = await throughCopilot('postToolUse-view', { path }, SOURCE)
+  const text = (claude.result as { file: { content: string } }).file.content
+  expect(text).not.toContain(CANARY)
+  expect(viaCopilot.text).toBe(text)
+  expect(viaCopilot.map).toEqual(claude.map)
+})
+
+// Each row leans on the search pass (spec 074): a value under its key on the
+// line before, a secret file named for its key, a search of one file (no path
+// on its lines), a search without line numbers.
+it.each<[string, string, Record<string, unknown>, Record<string, unknown>]>([
+  [
+    'a key on one line, its value on the next',
+    `deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb\nsrc/ledger.ts:1:export class ${CANARY} {`,
+    { '-n': true, '-A': 1 },
+    {},
+  ],
+  [
+    'a secret file named for its key',
+    `secrets/db_password:1:xq9mk2plzrvnw7\nsrc/ledger.ts:1:export class ${CANARY} {`,
+    { '-n': true },
+    {},
+  ],
+  ['one file searched', '1:xq9mk2plzrvnw7', { '-n': true }, { path: 'secrets/db_password' }],
+  [
+    'without line numbers',
+    `deploy/k8s.yaml:  - name: DB_PASSWORD\ndeploy/k8s.yaml-    value: qx7mkplzrvnwtyb`,
+    { '-n': false, '-B': 0, '-C': 1 },
+    {},
+  ],
+])('rg, %s: the same masked text and the same map', async (_, content, format, where) => {
+  const args = { pattern: 'x', output_mode: 'content', ...format }
+  const one = typeof where.path === 'string' ? join(root, where.path) : root
+  const claude = await throughClaude(
+    'Grep',
+    { tool: 'Grep', ...args, path: one },
+    { mode: 'content', numFiles: 1, filenames: [], content, numLines: content.split('\n').length }
+  )
+  const viaCopilot = await throughCopilot('postToolUse-rg', { ...args, paths: [one] }, content)
+  const text = (claude.result as { content: string }).content
+  expect(text).not.toMatch(/qx7mkplzrvnwtyb|xq9mk2plzrvnw7/)
+  expect(text).not.toContain(CANARY)
+  expect(viaCopilot.text).toBe(text)
+  expect(viaCopilot.map).toEqual(claude.map)
+})
