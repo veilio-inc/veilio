@@ -707,10 +707,25 @@ describe('Copilot: a payload that cannot be read fails closed by its moment (T02
       })
     })
 
-    it('an event name the adapter does not handle is not read', () => {
-      expect(() => copilot.moment(call(), 'subagentStop')).toThrow()
-      expect(() => copilot.moment(call(), 'toString')).toThrow()
-    })
+    // T022z7: a name the adapter does not know (an empty one, a newer
+    // Copilot's) is no reason to exit 2, which after a tool passes the raw
+    // result on: the payload's shape places it, a tool result first.
+    it.each([[''], ['subagentStop'], ['toString']])(
+      'named %j, which the adapter does not know: placed by its shape, a result withheld',
+      async (event) => {
+        expect(copilot.moment(recorded('postToolUse-view'), event)).toBe('after-tool')
+        expect(copilot.moment(call(), event)).toBe('before-tool')
+        expect(await copilot.run(call(), event)).toEqual({ kind: 'refuse', reason: FAILED })
+        const r = await runHook({
+          adapterUrl: new URL('../../src/adapters/copilot.ts', import.meta.url).href,
+          stdin: JSON.stringify(recorded('postToolUse-view', (p) => delete p.toolArgs)),
+          deadlineMs: 5_000,
+          event,
+        })
+        expect(r.code).toBe(0)
+        expect(JSON.parse(r.stdout).modifiedResult.textResultForLlm).toBe(FAILED)
+      }
+    )
   })
 
   // T022z5: Copilot 1.0.116 adds the call's id to every tool event (recorded

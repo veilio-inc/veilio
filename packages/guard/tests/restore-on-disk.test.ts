@@ -559,6 +559,47 @@ describe('Copilot: writes', () => {
     })
   })
 
+  // T022z7: the sweeps restore with the same knowledge - what the stash's
+  // session removed is learned first, or the file goes back as it was.
+  describe('a turn end, after the session removed a credential', () => {
+    const secret = ['Tr0ub4dor', '3xq'].join('&')
+    const destroy = () =>
+      copilot.run({
+        ...recorded('postToolUse-bash'),
+        toolResult: { resultType: 'success', textResultForLlm: `password = "${secret}"\n` },
+      })
+    const conf = () => join(root, 'src', 'conf.ts')
+    const started = async () => {
+      await destroy()
+      const patch = `*** Begin Patch\n*** Add File: ${conf()}\n+export const p = 1\n*** End Patch\n`
+      expect(await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })).toEqual(
+        {
+          kind: 'allow',
+        }
+      )
+    }
+
+    it('a placeholder standing for text with that credential glued inside is not written back', async () => {
+      await started()
+      writeRecordedMap(root, home, {
+        __CLS__1: CANARY,
+        __VAR__5: `postgres://admin:${secret}@db.example/app`,
+      })
+      writeFileSync(conf(), 'export const p = "__VAR__5"\n')
+      await copilot.run(recorded('agentStop'))
+      expect(existsSync(conf()) ? readFileSync(conf(), 'utf8') : '').not.toContain(secret)
+    })
+
+    it('whose record of removed credentials is gone: a changed file is left as it is, not restored', async () => {
+      await started()
+      writeFileSync(conf(), `export const p = "__CLS__1"\n`)
+      rmSync(removedFileFor(root, 's1'))
+      await copilot.run(recorded('agentStop'))
+      // A sweep never reverts: the file keeps its placeholder.
+      expect(readFileSync(conf(), 'utf8')).toBe('export const p = "__CLS__1"\n')
+    })
+  })
+
   it('a failed tool leaves the files of another call that is still running masked', async () => {
     const path = join(root, 'src', 'ledger.ts')
     const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }

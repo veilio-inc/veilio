@@ -179,17 +179,18 @@ const EVENTS: Record<string, Moment> = {
 
 /** The moment: the one the hook names, whatever the payload looks like (`run`
  *  refuses a payload of another shape), so it never rests on shape alone.
- *  With no name (a hook installed before the name was passed), the shape -
- *  but a failed tool's is a tool call with an `error`, and its only answer is
- *  allow: read as the call, which the field check refuses (T022z2). */
+ *  With no name the adapter knows (a hook installed before the name was
+ *  passed, an empty one, a newer Copilot's), the shape - never a throw for
+ *  the name, which would end the hook with exit 2 and pass a raw result on
+ *  (T022z7). A failed tool's shape is a tool call with an `error`, and its
+ *  only answer is allow: read as the call, which the field check refuses
+ *  (T022z2). */
+const named = (event?: string): Moment | undefined =>
+  event !== undefined && Object.hasOwn(EVENTS, event) ? EVENTS[event] : undefined
+
 export function moment(payload: unknown, event?: string): Moment {
-  if (event !== undefined) {
-    if (!Object.hasOwn(EVENTS, event))
-      throw new Error('a Copilot event this adapter does not handle')
-    return EVENTS[event]!
-  }
-  const at = shape(eventOf(payload))
-  return at === 'tool-failed' ? 'before-tool' : at
+  const at = named(event) ?? shape(eventOf(payload))
+  return at === 'tool-failed' && named(event) === undefined ? 'before-tool' : at
 }
 
 export function format(answer: Answer, payload: unknown, event?: string): unknown {
@@ -323,9 +324,8 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
 }
 
 /**
- * For the restore of a written file, which also runs where no session's
- * removed values have been learned (the sweeps at a turn's end and a
- * session's start, another session's stash): the strings in `texts` that
+ * For the restore of a written file, beside the values learned from the
+ * stash's session (checkFor): the strings in `texts` that
  * could be a credential the stash's session destroyed, to check against its
  * salted hashes: each word between spaces, with
  * the quotes, brackets and punctuation around it trimmed, and its pieces
@@ -370,7 +370,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
   const at = moment(payload, event)
   const p = payloadOf(payload)
   // The named event and the payload's shape must agree (T022z2).
-  if (event !== undefined) {
+  if (named(event) !== undefined) {
     let seen: Moment | null = null
     try {
       seen = shape(p)
@@ -435,10 +435,17 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
   const dead = (owner: number | null) => owner !== null && !alive(owner)
   const mine = (owner: number | null) => owner === process.ppid || dead(owner)
   // Each stash is checked against the state of the session that made it.
-  const checkFor = (made: string | null): Check => {
+  // What that session removed is learned first, so a removed value glued to
+  // other text is caught (T022z1, and T022z7 for the sweeps); `shown`: what it
+  // showed too, for this session's own stash. Any doubt: the file goes back.
+  const checkFor = (made: string | null, shown = false): Check => {
     if (made === null || g.state === 'stopped') return putBack
     const state = loadSession(g.root, 'copilot', made)
-    return state.ok ? restoreCheck(state.state) : putBack
+    const removed = state.ok && loadRemoved(removedFileFor(g.root, made), state.state)
+    if (!state.ok || !removed || !removed.ok) return putBack
+    g.destroyed.learn(removed.values)
+    if (shown) g.rememberShown(state.state.shown ?? {})
+    return restoreCheck(state.state)
   }
 
   if (at === 'turn-end') {
@@ -466,24 +473,13 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     // masked for it go back now, or they would hold placeholders for the rest
     // of the turn and the corrected edit would be refused. Only this call's
     // stash: another tool of the turn may still be running. A file the tool
-    // changed before it failed is restored as after a tool, all or nothing:
-    // with what this session removed and showed learned first, so a removed
-    // value glued to other text is caught; without them, the file goes back
-    // as it was (T022z1).
+    // changed before it failed is restored as after a tool, all or nothing,
+    // with what this session removed and showed (T022z1).
     const before = await readStash(stash)
     if (before) {
       if (await inProject(before)) {
-        let check = putBack
-        if ((await stashMeta(stash))?.session === session && g.state !== 'stopped') {
-          const loaded = loadSession(g.root, 'copilot', session)
-          const removed = loaded.ok && loadRemoved(removedFileFor(g.root, session), loaded.state)
-          if (loaded.ok && removed && removed.ok) {
-            g.destroyed.learn(removed.values)
-            g.rememberShown(loaded.state.shown ?? {})
-            check = restoreCheck(loaded.state)
-          }
-        }
-        await restoreOnDisk(before, check)
+        const made = (await stashMeta(stash))?.session ?? null
+        await restoreOnDisk(before, checkFor(made === session ? made : null, true))
       }
       await dropStash(stash)
     }
