@@ -107,6 +107,7 @@ describe('veilio guard install --agent copilot', () => {
     expect(Object.keys(hooks.hooks).sort()).toEqual([
       'agentStop',
       'postToolUse',
+      'postToolUseFailure',
       'preToolUse',
       'sessionEnd',
       'sessionStart',

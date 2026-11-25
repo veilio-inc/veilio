@@ -27,6 +27,7 @@ const TIMING_LABEL: Record<Moment, string> = {
   'after-tool': 'after',
   prompt: 'prompt',
   'turn-end': 'end',
+  'tool-failed': 'failed',
 }
 function recordTiming(moment: Moment, ms: number, late: boolean): void {
   const file = process.env.VEILIO_GUARD_TIMING

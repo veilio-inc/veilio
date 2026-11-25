@@ -432,6 +432,69 @@ describe('Copilot: writes', () => {
     expect(readFileSync(path, 'utf8')).toBe(original)
   })
 
+  // T022y3 (audit B2): a tool that ran and failed has no postToolUse either.
+  // Copilot sends postToolUseFailure, and the call's file goes back there, so
+  // the corrected edit that follows is not refused.
+  const failure = (tool: string, toolArgs: unknown, error: string) => ({
+    ...recorded('postToolUseFailure-view'),
+    toolName: tool,
+    toolArgs,
+    error,
+  })
+
+  it('a failed edit puts its file back at once, and a corrected edit is allowed', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(path, 'utf8')
+    const pre = (toolArgs: unknown) =>
+      copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs })
+    const args = { path, old_str: 'settle() { return "nope" }', new_str: 'x' }
+    expect((await pre(args)).kind).toBe('allow')
+    expect(readFileSync(path, 'utf8')).not.toContain(CANARY) // masked for the tool
+    expect(await copilot.run(failure('edit', args, 'No match found for old_str'))).toEqual({
+      kind: 'allow',
+    })
+    expect(readFileSync(path, 'utf8')).toBe(original)
+    expect(readdirSync(stashDirFor(root, 's1'), { recursive: true }).length).toBe(0)
+    // The same edit again, and a corrected one, are edits like any other.
+    expect((await pre(args)).kind).toBe('allow')
+    await copilot.run(failure('edit', args, 'No match found for old_str'))
+    expect((await pre({ path, old_str: 'return "ok"', new_str: 'return "paid"' })).kind).toBe(
+      'allow'
+    )
+  })
+
+  it('a failed apply_patch puts its file back at once', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(path, 'utf8')
+    const patch = `*** Begin Patch\n*** Update File: ${path}\n@@\n-no such line\n+x\n*** End Patch\n`
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+    expect(readFileSync(path, 'utf8')).not.toContain(CANARY)
+    await copilot.run(failure('apply_patch', patch, 'Failed to find context'))
+    expect(readFileSync(path, 'utf8')).toBe(original)
+  })
+
+  it('a failed tool leaves the files of another call that is still running masked', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
+    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
+    // Another tool of the same turn fails meanwhile.
+    await copilot.run(recorded('postToolUseFailure-view'))
+    expect(readFileSync(path, 'utf8')).not.toContain(CANARY)
+  })
+
+  // What stays (audit B2): a declined edit sends no event, so until the turn
+  // ends its file is masked and another edit to it is refused.
+  it('an edit that never ran: another edit to its file is refused until the turn ends', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const pre = (toolArgs: unknown) =>
+      copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs })
+    await pre({ path, old_str: 'export class __CLS__1 {', new_str: 'x' })
+    const other = { path, old_str: 'return "ok"', new_str: 'return "paid"' }
+    expect((await pre(other)).kind).toBe('refuse')
+    await copilot.run(recorded('agentStop'))
+    expect((await pre(other)).kind).toBe('allow')
+  })
+
   // Code review of T020: a tool that never runs (refused by Copilot, declined
   // by the user, cut off at the deadline) has no postToolUse, so the files
   // masked for it are restored when the turn ends.

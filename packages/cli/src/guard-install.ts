@@ -58,6 +58,8 @@ const EVENTS = [
   'sessionStart',
   'preToolUse',
   'postToolUse',
+  // A tool that failed: the files masked for it are restored at once.
+  'postToolUseFailure',
   'userPromptTransformed',
   // A turn's end: files masked for a tool that never ran are restored.
   'agentStop',

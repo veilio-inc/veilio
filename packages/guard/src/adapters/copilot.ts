@@ -23,6 +23,7 @@ import {
   restoreOnDisk,
   restoreText,
   stashBefore,
+  stashMeta,
   sweepStashes,
   writtenPaths,
   type Check,
@@ -54,6 +55,9 @@ export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
   // agentStop and sessionEnd: no tool is running, so files masked for a tool
   // that never ran are restored here (code review of T020).
   'turn-end': ['allow'],
+  // postToolUseFailure: the error cannot be replaced (live/copilot.md row 8),
+  // so the answer is empty; the files masked for the failed call go back.
+  'tool-failed': ['allow'],
 }
 
 type Payload = Record<string, unknown>
@@ -109,16 +113,22 @@ function payloadOf(payload: unknown): Payload {
 }
 
 /** The moment, from the fields each recorded event has. A permission request,
- *  the untransformed prompt, a notification, a failed tool (`error`), a
- *  subagent's stop (`response`) or an end is not handled. */
+ *  the untransformed prompt, a notification or a subagent's stop (`response`)
+ *  is not handled. */
 export function moment(payload: unknown): Moment {
   const p = payloadOf(payload)
   // A result is placed by `toolResult` alone, before anything is refused: an
   // event this cannot place ends the hook with exit 2, and Copilot then
   // passes the raw result on (T022m).
   if ('toolResult' in p) return 'after-tool'
-  if ('hookName' in p || 'toolInput' in p || 'error' in p || 'response' in p)
+  if ('hookName' in p || 'toolInput' in p || 'response' in p)
     throw new Error('a Copilot event this adapter does not handle')
+  if ('error' in p) {
+    // A failed tool, as recorded: the call it names, and the error as text.
+    if (typeof p.toolName === 'string' && 'toolArgs' in p && typeof p.error === 'string')
+      return 'tool-failed'
+    throw new Error('a Copilot event this adapter does not handle')
+  }
   if (typeof p.toolName === 'string' && 'toolArgs' in p) return 'before-tool'
   if (typeof p.transformedPrompt === 'string') return 'prompt'
   if (!('toolName' in p) && ('stopReason' in p || 'reason' in p)) return 'turn-end'
@@ -343,6 +353,34 @@ export async function run(payload: unknown): Promise<Answer> {
     return { kind: 'allow' }
   }
 
+  const tool = typeof p.toolName === 'string' ? p.toolName : ''
+  const args = p.toolArgs
+  // One stash per call: the events before and after a tool carry the same
+  // name and arguments, and each runs in a process of its own.
+  const stash = {
+    dir: stashDir,
+    session,
+    key: createHash('sha256')
+      .update(`${tool}\0${JSON.stringify(args ?? null)}`)
+      .digest('hex')
+      .slice(0, 32),
+  }
+
+  if (at === 'tool-failed') {
+    // The tool ran and failed, so no postToolUse follows (T022y3): the files
+    // masked for it go back now, or they would hold placeholders for the rest
+    // of the turn and the corrected edit would be refused. Only this call's
+    // stash: another tool of the turn may still be running. A file the tool
+    // changed before it failed is restored as after a tool, all or nothing.
+    const before = await readStash(stash)
+    if (before) {
+      if (await inProject(before))
+        await restoreOnDisk(before, checkFor((await stashMeta(stash))?.session ?? null))
+      await dropStash(stash)
+    }
+    return { kind: 'allow' }
+  }
+
   if (at === 'session-start') {
     // Only a new session starts a fresh state file; a resumed one whose file is
     // gone fails closed (what it destroyed is not known).
@@ -390,17 +428,6 @@ export async function run(payload: unknown): Promise<Answer> {
       },
       Date.now()
     ).ok
-
-  const tool = typeof p.toolName === 'string' ? p.toolName : ''
-  const args = p.toolArgs
-  const stash = {
-    dir: stashDir,
-    session,
-    key: createHash('sha256')
-      .update(`${tool}\0${JSON.stringify(args ?? null)}`)
-      .digest('hex')
-      .slice(0, 32),
-  }
 
   if (at === 'prompt') {
     if (unknownTextField(p, PROMPT_FIELDS) !== undefined) return no(at, FAILED)

@@ -27,8 +27,12 @@ export type Answer =
   | { kind: 'block-prompt'; reason: string }
 
 /** When the agent asks. `session-start` creates the session's state file
- *  (session-state.ts); nothing passes through it, so its only answer is allow. */
-export type Moment = 'session-start' | 'before-tool' | 'after-tool' | 'prompt' | 'turn-end'
+ *  (session-state.ts); nothing passes through it, so its only answer is allow.
+ *  `tool-failed`: a tool ran and failed, and the agent takes no replacement
+ *  for its error, so the only answer is allow; the files masked for the call
+ *  are put back there. */
+export type Moment =
+  'session-start' | 'before-tool' | 'after-tool' | 'prompt' | 'turn-end' | 'tool-failed'
 
 /** Inside each agent's own hook limit (Copilot 30 s by default, Codex 600 s,
  *  Antigravity 30 s), with room for the process to start and answer.
@@ -45,6 +49,7 @@ export const ALLOWED: Record<Moment, ReadonlySet<Answer['kind']>> = {
   'after-tool': new Set(['allow', 'replace-result', 'restore-on-disk', 'withhold']),
   prompt: new Set(['allow', 'prompt', 'block-prompt']),
   'turn-end': new Set(['allow']),
+  'tool-failed': new Set(['allow']),
 }
 
 const isText = (v: unknown) => typeof v === 'string'
@@ -75,8 +80,10 @@ function wellFormed(a: Answer): boolean {
 export function safe(moment: Moment): Answer {
   // Nothing reaches the model at a session start; a start that failed leaves
   // no session file, and every later event fails closed on that.
-  // Nothing reaches the model at a turn's end either.
-  if (moment === 'session-start' || moment === 'turn-end') return { kind: 'allow' }
+  // Nothing reaches the model at a turn's end either, and nothing the guard
+  // answers to a failed tool changes what the model reads.
+  if (moment === 'session-start' || moment === 'turn-end' || moment === 'tool-failed')
+    return { kind: 'allow' }
   if (moment === 'before-tool') return { kind: 'refuse', reason: FAILED }
   if (moment === 'after-tool') return { kind: 'withhold', reason: FAILED }
   return { kind: 'block-prompt', reason: FAILED }

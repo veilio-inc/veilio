@@ -48,6 +48,9 @@ const CONTRACT: Record<string, Partial<Record<Moment, Row>>> = {
   copilot: {
     'session-start': { allow: {} },
     'turn-end': { allow: {} },
+    // A failed tool's error cannot be replaced (live/copilot.md row 8): the
+    // answer is empty, and the event is there to put the call's files back.
+    'tool-failed': { allow: {} },
     'before-tool': {
       allow: {},
       // modifiedArgs is written back into the history (live/copilot.md row 6, R11).
@@ -124,6 +127,7 @@ const MOMENTS: Record<string, Array<[RegExp, Moment | 'none']>> = {
     [/^postToolUse-/, 'after-tool'],
     [/^userPromptTransformed/, 'prompt'],
     [/^(agentStop|sessionEnd)/, 'turn-end'],
+    [/^postToolUseFailure-/, 'tool-failed'],
   ],
   codex: [
     [/^PreToolUse-/, 'before-tool'],
