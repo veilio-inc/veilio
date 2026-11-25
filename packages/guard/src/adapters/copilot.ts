@@ -420,11 +420,25 @@ export async function run(payload: unknown): Promise<Answer> {
     // masked for it go back now, or they would hold placeholders for the rest
     // of the turn and the corrected edit would be refused. Only this call's
     // stash: another tool of the turn may still be running. A file the tool
-    // changed before it failed is restored as after a tool, all or nothing.
+    // changed before it failed is restored as after a tool, all or nothing:
+    // with what this session removed and showed learned first, so a removed
+    // value glued to other text is caught; without them, the file goes back
+    // as it was (T022z1).
     const before = await readStash(stash)
     if (before) {
-      if (await inProject(before))
-        await restoreOnDisk(before, checkFor((await stashMeta(stash))?.session ?? null))
+      if (await inProject(before)) {
+        let check = putBack
+        if ((await stashMeta(stash))?.session === session && g.state !== 'stopped') {
+          const loaded = loadSession(g.root, 'copilot', session)
+          const removed = loaded.ok && loadRemoved(removedFileFor(g.root, session), loaded.state)
+          if (loaded.ok && removed && removed.ok) {
+            g.destroyed.learn(removed.values)
+            g.rememberShown(loaded.state.shown ?? {})
+            check = restoreCheck(loaded.state)
+          }
+        }
+        await restoreOnDisk(before, check)
+      }
       await dropStash(stash)
     }
     return { kind: 'allow' }

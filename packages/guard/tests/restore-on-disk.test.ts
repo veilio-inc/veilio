@@ -29,7 +29,7 @@ import { restoreRedactionLines } from '../src/restore-on-disk.ts'
 import { Guard } from '../src/guard.ts'
 import { nodeIO } from '../src/hook/node-io.ts'
 import { writeRecordedMap } from './fixtures/recorded-map.ts'
-import { stashDirFor } from '../src/adapters/copilot.ts'
+import { removedFileFor, stashDirFor } from '../src/adapters/copilot.ts'
 
 // Spec 069 T017 (research R11): Copilot writes rewritten arguments back into
 // the conversation history, so names are never restored through them. The
@@ -482,6 +482,59 @@ describe('Copilot: writes', () => {
     expect(readFileSync(path, 'utf8')).toBe(
       `export class ${CANARY} {\n  settle() { return "paid" }\n}\n`
     )
+  })
+
+  // T022z1: the restore at a failure is the one after a tool, with what the
+  // session removed learned first - or the file goes back as it was.
+  describe('a failed tool, after the session removed a credential', () => {
+    const secret = ['Tr0ub4dor', '3xq'].join('&')
+    const destroy = () =>
+      copilot.run({
+        ...recorded('postToolUse-bash'),
+        toolResult: { resultType: 'success', textResultForLlm: `password = "${secret}"\n` },
+      })
+
+    it('a placeholder standing for text with that credential glued inside is not written back', async () => {
+      await destroy()
+      // The model can force a failure after a write: a patch whose first file
+      // applies and whose second does not.
+      const conf = join(root, 'src', 'conf.ts')
+      const patch = `*** Begin Patch\n*** Add File: ${conf}\n+export const p = 1\n*** Update File: ${root}/src/ledger.ts\n@@\n-no such line\n+x\n*** End Patch\n`
+      expect(await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })).toEqual(
+        {
+          kind: 'allow',
+        }
+      )
+      // A map entry that holds the credential inside other text, and a file
+      // that reached its placeholder some other way than the arguments.
+      writeRecordedMap(root, home, {
+        __CLS__1: CANARY,
+        __VAR__5: `postgres://admin:${secret}@db.example/app`,
+      })
+      writeFileSync(conf, 'export const p = "__VAR__5"\n')
+      await copilot.run(failure('apply_patch', patch, 'Failed to find context'))
+      expect(existsSync(conf) ? readFileSync(conf, 'utf8') : '').not.toContain(secret)
+    })
+
+    it('whose record of removed credentials is gone: the changed file is put back as it was', async () => {
+      await destroy()
+      const path = join(root, 'src', 'ledger.ts')
+      const original = readFileSync(path, 'utf8')
+      const args = { path, old_str: 'return "ok"', new_str: 'return "paid"' }
+      expect(
+        (
+          await copilot.run({
+            ...recorded('preToolUse-apply_patch'),
+            toolName: 'edit',
+            toolArgs: args,
+          })
+        ).kind
+      ).toBe('allow')
+      writeFileSync(path, readFileSync(path, 'utf8').replace('return "ok"', 'return "paid"'))
+      rmSync(removedFileFor(root, 's1'))
+      await copilot.run(failure('edit', args, 'Failed after writing'))
+      expect(readFileSync(path, 'utf8')).toBe(original)
+    })
   })
 
   it('a failed tool leaves the files of another call that is still running masked', async () => {

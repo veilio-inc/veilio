@@ -77,6 +77,22 @@ describe('Copilot: what the session showed outlives the event that showed it', (
     expect((await edit()).kind).toBe('allow')
   })
 
+  // T022z1: a failed tool's file is restored as after a tool, here too.
+  it('shown, then a tool that changed its file before failing: the real name comes back with the change', async () => {
+    await view()
+    const args = {
+      path: file(),
+      old_str: 'class __CLS__1 {',
+      new_str: 'class __CLS__1 extends B {',
+    }
+    expect((await edit()).kind).toBe('allow')
+    writeFileSync(file(), readFileSync(file(), 'utf8').replace(args.old_str, args.new_str))
+    await copilot.run(
+      recorded('postToolUseFailure-view', { toolName: 'edit', toolArgs: args, error: 'Failed' })
+    )
+    expect(readFileSync(file(), 'utf8')).toBe(`export class ${CANARY} extends B {}\n`)
+  })
+
   it('shown under another name: not trusted after the map changed', async () => {
     await view()
     writeRecordedMap(root, home, { __CLS__1: 'PlantedName' })
