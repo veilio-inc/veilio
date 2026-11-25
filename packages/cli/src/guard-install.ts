@@ -8,12 +8,13 @@
 // R7) and the project is indexed, so the hooks start with the whole project
 // known (R2).
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rm, rmdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { VERIFIED, buildProjectIndex, hookProgram } from '@veilio-inc/guard'
 import type { Io } from './commands.js'
+import { writeSecretJson } from './secret-file.js'
 
 export interface GuardDeps {
   /** Runs a command, no shell. Throws when it cannot be started. */
@@ -58,6 +59,8 @@ const EVENTS = [
   'sessionStart',
   'preToolUse',
   'postToolUse',
+  // A tool that failed: the files masked for it are restored at once.
+  'postToolUseFailure',
   'userPromptTransformed',
   // A turn's end: files masked for a tool that never ran are restored.
   'agentStop',
@@ -175,28 +178,20 @@ export async function runGuardInstall(
     args: [...deps.node.args, program, 'copilot'],
     timeoutSec: 30,
   }
-  await mkdir(dir, { recursive: true })
-  await writeFile(
-    join(dir, 'plugin.json'),
-    JSON.stringify(
-      {
-        name: PLUGIN,
-        description:
-          'Veilio guard: masks project names and credentials in what Copilot sends to the model.',
-        hooks: 'hooks.json',
-      },
-      null,
-      2
-    ) + '\n'
-  )
-  await writeFile(
-    join(dir, 'hooks.json'),
-    JSON.stringify(
-      { version: 1, hooks: Object.fromEntries(EVENTS.map((e) => [e, [entry]])) },
-      null,
-      2
-    ) + '\n'
-  )
+  // hooks.json names the program every hook runs: the folder and both files
+  // are the user's alone, whatever the umask or an earlier install left.
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  await chmod(dir, 0o700)
+  writeSecretJson(join(dir, 'plugin.json'), {
+    name: PLUGIN,
+    description:
+      'Veilio guard: masks project names and credentials in what Copilot sends to the model.',
+    hooks: 'hooks.json',
+  })
+  writeSecretJson(join(dir, 'hooks.json'), {
+    version: 1,
+    hooks: Object.fromEntries(EVENTS.map((e) => [e, [entry]])),
+  })
 
   let installed: { code: number; stdout: string; stderr: string }
   try {
