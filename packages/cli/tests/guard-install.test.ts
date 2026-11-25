@@ -121,7 +121,9 @@ describe('veilio guard install --agent copilot', () => {
         {
           type: 'command',
           exec: '/usr/bin/env',
-          args: ['node', '/opt/veilio/guard/dist/hook/main.js', 'copilot'],
+          // Each hook names its own event: the guard takes the moment from
+          // it, not from the payload's shape (T022z2).
+          args: ['node', '/opt/veilio/guard/dist/hook/main.js', 'copilot', event],
           timeoutSec: 30,
         },
       ])

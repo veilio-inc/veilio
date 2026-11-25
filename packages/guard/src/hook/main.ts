@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The `veilio-guard <agent>` hook program (spec 069 T013, research R5).
 //
-// Each agent starts it once per hook event, with the event's payload on
-// stdin. It prints one answer in that agent's format and exits 0. The guard
+// Each agent starts it once per hook event, as `veilio-guard <agent> <event>`,
+// with the event's payload on stdin. It prints one answer in that agent's format and exits 0. The guard
 // runs in a worker thread: masking is synchronous, so only a thread the main
 // thread can terminate keeps the deadline. When the worker is late, throws or
 // dies, the main thread writes the safe answer itself (refuse before a tool,
@@ -43,6 +43,8 @@ export async function runHook(opts: {
   adapterUrl: string
   stdin: string
   deadlineMs: number
+  /** The event's name, from the hook's command line (T022z2). */
+  event?: string
 }): Promise<HookRun> {
   const startedAt = Date.now()
   let adapter: Adapter
@@ -55,7 +57,7 @@ export async function runHook(opts: {
   let moment: Moment
   try {
     payload = JSON.parse(opts.stdin)
-    moment = adapter.moment(payload)
+    moment = adapter.moment(payload, opts.event)
   } catch {
     return {
       code: 2,
@@ -69,7 +71,13 @@ export async function runHook(opts: {
   let late = false
   const answer = await new Promise<Answer>((resolve) => {
     const worker = new Worker(new URL(sibling('./worker')), {
-      workerData: { adapterUrl: opts.adapterUrl, payload, moment, deadlineMs: inner },
+      workerData: {
+        adapterUrl: opts.adapterUrl,
+        payload,
+        event: opts.event,
+        moment,
+        deadlineMs: inner,
+      },
     })
     const settle = (a: Answer) => {
       clearTimeout(timer)
@@ -87,10 +95,10 @@ export async function runHook(opts: {
 
   let printed: string
   try {
-    printed = JSON.stringify(adapter.format(answer, payload))
+    printed = JSON.stringify(adapter.format(answer, payload, opts.event))
   } catch {
     try {
-      printed = JSON.stringify(adapter.format(safe(moment), payload))
+      printed = JSON.stringify(adapter.format(safe(moment), payload, opts.event))
     } catch {
       return { code: 2, stdout: '', stderr: 'veilio-guard: the answer could not be written\n' }
     }
@@ -135,6 +143,7 @@ if (isMain) {
     adapterUrl: url,
     stdin: Buffer.concat(chunks).toString('utf8'),
     deadlineMs: DEADLINE_MS[agent as keyof typeof DEADLINE_MS],
+    event: process.argv[3],
   })
   // The exit waits for the answer: on a pipe a write is not finished when it
   // returns, and an exit then cuts an answer over 64 KiB (T022y1); stderr

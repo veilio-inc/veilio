@@ -190,7 +190,9 @@ export async function runGuardInstall(
   })
   writeSecretJson(join(dir, 'hooks.json'), {
     version: 1,
-    hooks: Object.fromEntries(EVENTS.map((e) => [e, [entry]])),
+    // Each hook names its event: the guard takes the moment from that, not
+    // from the payload's shape (T022z2).
+    hooks: Object.fromEntries(EVENTS.map((e) => [e, [{ ...entry, args: [...entry.args, e] }]])),
   })
 
   let installed: { code: number; stdout: string; stderr: string }

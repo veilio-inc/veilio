@@ -88,7 +88,8 @@ describe('Copilot: what the session showed outlives the event that showed it', (
     expect((await edit()).kind).toBe('allow')
     writeFileSync(file(), readFileSync(file(), 'utf8').replace(args.old_str, args.new_str))
     await copilot.run(
-      recorded('postToolUseFailure-view', { toolName: 'edit', toolArgs: args, error: 'Failed' })
+      recorded('postToolUseFailure-view', { toolName: 'edit', toolArgs: args, error: 'Failed' }),
+      'postToolUseFailure'
     )
     expect(readFileSync(file(), 'utf8')).toBe(`export class ${CANARY} extends B {}\n`)
   })

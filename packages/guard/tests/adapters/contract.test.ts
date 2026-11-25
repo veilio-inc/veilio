@@ -154,6 +154,8 @@ function fixtures(
     moment: MOMENTS[agent]!.find(([re]) => re.test(file))?.[1] ?? 'none',
   }))
 }
+/** The event a fixture records, as the installed hook names it (T022z2). */
+const eventOf = (file: string) => file.split(/[-.]/)[0]!
 const payloadsFor = (agent: string, moment: Moment) =>
   fixtures(agent).filter((f) => f.moment === moment)
 
@@ -175,26 +177,29 @@ describe.each(AGENTS.filter((a) => !NOT_YET.includes(a)))('the %s adapter', (age
     const recorded = fixtures(agent)
     expect(recorded.length).toBeGreaterThan(0)
     for (const { name, payload, moment } of recorded) {
-      if (moment === 'none') expect(() => adapter.moment(payload), name).toThrow()
-      else expect(adapter.moment(payload), name).toBe(moment)
+      if (moment === 'none') {
+        expect(() => adapter.moment(payload), name).toThrow()
+        expect(() => adapter.moment(payload, eventOf(name)), name).toThrow()
+      } else expect(adapter.moment(payload, eventOf(name)), name).toBe(moment)
     }
   })
 
   for (const [moment, row] of Object.entries(CONTRACT[agent]!) as [Moment, Row][]) {
     describe(`${moment}`, () => {
       it('runs every answer the moment allows: written as its contract row, or refused', () => {
-        const payload = payloadsFor(agent, moment)[0]!.payload
+        const { name, payload } = payloadsFor(agent, moment)[0]!
+        const event = eventOf(name)
         for (const kind of ALLOWED[moment]) {
           const expected = row[kind]
           expect(expected, `the contract has no ${kind} row for ${moment}`).not.toBeUndefined()
           const answer = SAMPLE[kind]
           if (expected === 'cannot') {
             expect(adapter.expresses[moment], kind).not.toContain(kind)
-            expect(() => adapter.format(answer, payload), kind).toThrow()
+            expect(() => adapter.format(answer, payload, event), kind).toThrow()
             continue
           }
           expect(adapter.expresses[moment], kind).toContain(kind)
-          const out = adapter.format(answer, payload)
+          const out = adapter.format(answer, payload, event)
           if (typeof expected === 'function') (expected as Check)(out)
           else expect(out, kind).toEqual(expected)
         }
@@ -213,7 +218,7 @@ describe.each(AGENTS.filter((a) => !NOT_YET.includes(a)))('the %s adapter', (age
           ).toBe(true)
         for (const { name, payload } of recorded)
           for (const kind of adapter.expresses[moment] ?? []) {
-            const out = JSON.stringify(adapter.format(SAMPLE[kind], payload))
+            const out = JSON.stringify(adapter.format(SAMPLE[kind], payload, eventOf(name)))
             expect(out, `${name}: ${kind}`).not.toContain('Zorblax')
             expect(out, `${name}: ${kind}`).not.toContain('AKIAIOSFODNN7EXAMPLE')
           }

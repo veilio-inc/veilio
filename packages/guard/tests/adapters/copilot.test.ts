@@ -655,6 +655,53 @@ describe('Copilot: a payload that cannot be read fails closed by its moment (T02
     expect((await answer(payload)).answer).toEqual({ kind: 'refuse', reason: FAILED })
   })
 
+  // T022z2: the moment is the event the installed hook names, never the
+  // payload's shape alone. A call that carries an `error` has the shape of a
+  // failed tool, whose only answer is allow.
+  describe('a tool call that carries an `error`, the shape of a failed tool', () => {
+    const call = () => recorded('preToolUse-view', (p) => (p.error = 'x'))
+
+    it('named preToolUse by the hook: refused, exit 0', async () => {
+      expect(copilot.moment(call(), 'preToolUse')).toBe('before-tool')
+      expect(await copilot.run(call(), 'preToolUse')).toEqual({ kind: 'refuse', reason: FAILED })
+      const r = await runHook({
+        adapterUrl: new URL('../../src/adapters/copilot.ts', import.meta.url).href,
+        stdin: JSON.stringify(call()),
+        deadlineMs: 5_000,
+        event: 'preToolUse',
+      })
+      expect(r.code).toBe(0)
+      expect(JSON.parse(r.stdout)).toEqual({
+        permissionDecision: 'deny',
+        permissionDecisionReason: FAILED,
+      })
+    })
+
+    it('with no event named (a hook installed before the name was passed): refused too', async () => {
+      expect(copilot.moment(call())).toBe('before-tool')
+      expect(await copilot.run(call())).toEqual({ kind: 'refuse', reason: FAILED })
+    })
+
+    it.each([
+      ['postToolUse', 'withhold'],
+      ['userPromptTransformed', 'block-prompt'],
+    ])('named %s, which its shape is not: answered %s', async (event, kind) => {
+      expect(await copilot.run(call(), event)).toEqual({ kind, reason: FAILED })
+    })
+
+    it('a payload of another event than the one named is refused, with no unknown field in it', async () => {
+      expect(await copilot.run(recorded('postToolUse-view'), 'preToolUse')).toEqual({
+        kind: 'refuse',
+        reason: FAILED,
+      })
+    })
+
+    it('an event name the adapter does not handle is not read', () => {
+      expect(() => copilot.moment(call(), 'subagentStop')).toThrow()
+      expect(() => copilot.moment(call(), 'toString')).toThrow()
+    })
+  })
+
   it('a tool event with an unknown top-level field that holds no text goes on as before', async () => {
     const extra = (p: Record<string, unknown>) => {
       p.turn = 3

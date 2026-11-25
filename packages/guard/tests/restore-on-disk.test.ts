@@ -450,14 +450,16 @@ describe('Copilot: writes', () => {
     const args = { path, old_str: 'settle() { return "nope" }', new_str: 'x' }
     expect((await pre(args)).kind).toBe('allow')
     expect(readFileSync(path, 'utf8')).not.toContain(CANARY) // masked for the tool
-    expect(await copilot.run(failure('edit', args, 'No match found for old_str'))).toEqual({
+    expect(
+      await copilot.run(failure('edit', args, 'No match found for old_str'), 'postToolUseFailure')
+    ).toEqual({
       kind: 'allow',
     })
     expect(readFileSync(path, 'utf8')).toBe(original)
     expect(readdirSync(stashDirFor(root, 's1'), { recursive: true }).length).toBe(0)
     // The same edit again, and a corrected one, are edits like any other.
     expect((await pre(args)).kind).toBe('allow')
-    await copilot.run(failure('edit', args, 'No match found for old_str'))
+    await copilot.run(failure('edit', args, 'No match found for old_str'), 'postToolUseFailure')
     expect((await pre({ path, old_str: 'return "ok"', new_str: 'return "paid"' })).kind).toBe(
       'allow'
     )
@@ -469,7 +471,7 @@ describe('Copilot: writes', () => {
     const patch = `*** Begin Patch\n*** Update File: ${path}\n@@\n-no such line\n+x\n*** End Patch\n`
     await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
     expect(readFileSync(path, 'utf8')).not.toContain(CANARY)
-    await copilot.run(failure('apply_patch', patch, 'Failed to find context'))
+    await copilot.run(failure('apply_patch', patch, 'Failed to find context'), 'postToolUseFailure')
     expect(readFileSync(path, 'utf8')).toBe(original)
   })
 
@@ -478,7 +480,7 @@ describe('Copilot: writes', () => {
     const args = { path, old_str: 'return "ok"', new_str: 'return "paid"' }
     await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
     writeFileSync(path, readFileSync(path, 'utf8').replace('return "ok"', 'return "paid"'))
-    await copilot.run(failure('edit', args, 'Failed after writing'))
+    await copilot.run(failure('edit', args, 'Failed after writing'), 'postToolUseFailure')
     expect(readFileSync(path, 'utf8')).toBe(
       `export class ${CANARY} {\n  settle() { return "paid" }\n}\n`
     )
@@ -512,7 +514,10 @@ describe('Copilot: writes', () => {
         __VAR__5: `postgres://admin:${secret}@db.example/app`,
       })
       writeFileSync(conf, 'export const p = "__VAR__5"\n')
-      await copilot.run(failure('apply_patch', patch, 'Failed to find context'))
+      await copilot.run(
+        failure('apply_patch', patch, 'Failed to find context'),
+        'postToolUseFailure'
+      )
       expect(existsSync(conf) ? readFileSync(conf, 'utf8') : '').not.toContain(secret)
     })
 
@@ -532,7 +537,7 @@ describe('Copilot: writes', () => {
       ).toBe('allow')
       writeFileSync(path, readFileSync(path, 'utf8').replace('return "ok"', 'return "paid"'))
       rmSync(removedFileFor(root, 's1'))
-      await copilot.run(failure('edit', args, 'Failed after writing'))
+      await copilot.run(failure('edit', args, 'Failed after writing'), 'postToolUseFailure')
       expect(readFileSync(path, 'utf8')).toBe(original)
     })
   })
@@ -542,7 +547,7 @@ describe('Copilot: writes', () => {
     const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
     await copilot.run({ ...recorded('preToolUse-apply_patch'), toolName: 'edit', toolArgs: args })
     // Another tool of the same turn fails meanwhile.
-    await copilot.run(recorded('postToolUseFailure-view'))
+    await copilot.run(recorded('postToolUseFailure-view'), 'postToolUseFailure')
     expect(readFileSync(path, 'utf8')).not.toContain(CANARY)
   })
 

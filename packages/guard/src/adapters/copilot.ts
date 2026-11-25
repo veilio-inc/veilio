@@ -131,11 +131,10 @@ function payloadOf(payload: unknown): Payload {
   return p
 }
 
-/** The moment, from the fields each recorded event has. A permission request,
+/** The moment a payload's shape says, from the fields each recorded event has. A permission request,
  *  the untransformed prompt, a notification or a subagent's stop (`response`)
  *  is not handled. */
-export function moment(payload: unknown): Moment {
-  const p = eventOf(payload)
+function shape(p: Payload): Moment {
   // A result is placed by `toolResult` alone, before anything is refused: an
   // event this cannot place ends the hook with exit 2, and Copilot then
   // passes the raw result on (T022m).
@@ -156,8 +155,34 @@ export function moment(payload: unknown): Moment {
   throw new Error('a Copilot event this adapter does not handle')
 }
 
-export function format(answer: Answer, payload: unknown): unknown {
-  const at = moment(payload)
+// The events the installed hooks name on their command line (T022z2).
+const EVENTS: Record<string, Moment> = {
+  sessionStart: 'session-start',
+  preToolUse: 'before-tool',
+  postToolUse: 'after-tool',
+  postToolUseFailure: 'tool-failed',
+  userPromptTransformed: 'prompt',
+  agentStop: 'turn-end',
+  sessionEnd: 'turn-end',
+}
+
+/** The moment: the one the hook names, whatever the payload looks like (`run`
+ *  refuses a payload of another shape), so it never rests on shape alone.
+ *  With no name (a hook installed before the name was passed), the shape -
+ *  but a failed tool's is a tool call with an `error`, and its only answer is
+ *  allow: read as the call, which the field check refuses (T022z2). */
+export function moment(payload: unknown, event?: string): Moment {
+  if (event !== undefined) {
+    if (!Object.hasOwn(EVENTS, event))
+      throw new Error('a Copilot event this adapter does not handle')
+    return EVENTS[event]!
+  }
+  const at = shape(eventOf(payload))
+  return at === 'tool-failed' ? 'before-tool' : at
+}
+
+export function format(answer: Answer, payload: unknown, event?: string): unknown {
+  const at = moment(payload, event)
   if (!(expresses[at] ?? []).includes(answer.kind))
     throw new Error(`Copilot cannot be given ${answer.kind} at ${at}`)
   switch (answer.kind) {
@@ -330,9 +355,19 @@ function no(at: Moment, reason: string): Answer {
   return { kind: 'allow' }
 }
 
-export async function run(payload: unknown): Promise<Answer> {
-  const at = moment(payload)
+export async function run(payload: unknown, event?: string): Promise<Answer> {
+  const at = moment(payload, event)
   const p = payloadOf(payload)
+  // The named event and the payload's shape must agree (T022z2).
+  if (event !== undefined) {
+    let seen: Moment | null = null
+    try {
+      seen = shape(p)
+    } catch {
+      // not a shape this adapter knows
+    }
+    if (seen !== at) return no(at, FAILED)
+  }
   const cwd = p.cwd as string
   const session = p.sessionId as string
   const deadline = Date.now() + 3_500
