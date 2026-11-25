@@ -163,8 +163,13 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
     case 'view':
       return [{ tool: 'Read', file_path: abs(a.path) }]
     case 'rg': {
+      // How the result is printed, under the Grep tool's own names: the core
+      // reads a content result by them (spec 074; T022j).
+      const format = Object.fromEntries(
+        ['-n', '-A', '-B', '-C', 'output_mode'].filter((k) => k in a).map((k) => [k, a[k]])
+      )
       // Every path it searches is checked, not only the first (security review).
-      if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd }]
+      if (a.paths === undefined) return [{ tool: 'Grep', pattern: a.pattern, path: cwd, ...format }]
       // One path may come as a string (T021). How Copilot would read one with
       // a comma, a space or a glob in it is not known, so only plain path
       // characters pass; a path starting with - could be read as an rg flag.
@@ -180,6 +185,7 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
         tool: 'Grep',
         pattern: a.pattern,
         path: abs(path),
+        ...format,
       }))
     }
     case 'glob':
@@ -651,9 +657,20 @@ export async function run(payload: unknown): Promise<Answer> {
       if (dropped)
         notes.push(`Veilio removed ${dropped} line(s) from files it keeps from the model.`)
     }
-    const out = await g.afterTool(event.tool, event, { result: shown }, deadline, budget)
+    // An rg result in content mode is handed over as the Grep tool's own, so
+    // the core reads its lines as their files' text (spec 074 pass 2; T022j).
+    // One path is the event's; several are none, or the first would be read
+    // as the one file searched.
+    const content = tool === 'rg' && event.output_mode === 'content'
+    const out = await g.afterTool(
+      event.tool,
+      content && events.length > 1 ? { ...event, path: undefined } : event,
+      { result: content ? { mode: 'content', content: shown } : shown },
+      deadline,
+      budget
+    )
     if ('deny' in out) return { kind: 'withhold', reason: out.deny }
-    masked = String(out.result)
+    masked = String(content ? (out.result as { content?: unknown }).content : out.result)
   } else {
     return {
       kind: 'withhold',
