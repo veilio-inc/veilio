@@ -112,11 +112,12 @@ function payloadOf(payload: unknown): Payload {
  *  the untransformed prompt, a notification or an end is not handled. */
 export function moment(payload: unknown): Moment {
   const p = payloadOf(payload)
+  // A result is placed by `toolResult` alone, before anything is refused: an
+  // event this cannot place ends the hook with exit 2, and Copilot then
+  // passes the raw result on (T022m).
+  if ('toolResult' in p) return 'after-tool'
   if ('hookName' in p || 'toolInput' in p)
     throw new Error('a Copilot event this adapter does not handle')
-  // A result is placed by `toolResult` alone: an event this cannot place ends
-  // the hook with exit 2, and Copilot then passes the raw result on (T022m).
-  if ('toolResult' in p) return 'after-tool'
   if (typeof p.toolName === 'string' && 'toolArgs' in p) return 'before-tool'
   if (typeof p.transformedPrompt === 'string') return 'prompt'
   if (!('toolName' in p) && ('stopReason' in p || 'reason' in p)) return 'turn-end'

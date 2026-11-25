@@ -231,4 +231,13 @@ describe('the copilot adapter: a tool result is always placed', () => {
       expect(ADAPTERS.copilot!.moment(rest)).toBe('after-tool')
     }
   )
+
+  it('a result in a payload that also carries a field of an event not handled', () => {
+    const { payload } = payloadsFor('copilot', 'after-tool')[0]!
+    for (const field of ['hookName', 'toolInput'])
+      expect(
+        ADAPTERS.copilot!.moment({ ...(payload as Record<string, unknown>), [field]: 'x' }),
+        field
+      ).toBe('after-tool')
+  })
 })
