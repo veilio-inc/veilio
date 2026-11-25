@@ -39,6 +39,23 @@ import { removedFileFor, stashDirFor } from '../src/adapters/copilot.ts'
 
 const CANARY = 'ZorblaxQuintLedger'
 
+// nodeIO keeps its locks under the home folder whatever home a guard is
+// loaded with: every test here gets a temporary one, never the real
+// ~/.veilio (069 T022z6).
+let launchHome: [string | undefined, string | undefined]
+let tempHome: string
+beforeEach(() => {
+  launchHome = [process.env.HOME, process.env.USERPROFILE]
+  tempHome = mkdtempSync(join(tmpdir(), 'veilio-restore-home-'))
+  process.env.HOME = process.env.USERPROFILE = tempHome
+})
+afterEach(() => {
+  for (const [i, name] of (['HOME', 'USERPROFILE'] as const).entries())
+    if (launchHome[i] === undefined) delete process.env[name]
+    else process.env[name] = launchHome[i]
+  rmSync(tempHome, { recursive: true, force: true })
+})
+
 describe('writtenPaths: the files a tool call writes', () => {
   const cwd = '/p'
   it('apply_patch: every Add, Update, Delete and Move to header, the moved-from file too', () => {

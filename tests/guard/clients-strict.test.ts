@@ -30,6 +30,9 @@ const TEST_FILE = `export const env = { PGPASSWORD: '${WEAK}' }\n`
 
 let base: string
 let root: string
+// The CLI's map store records what it wrote under the home folder whatever
+// `io.home` says: never the real one (069 T022z6).
+let savedHome: [string | undefined, string | undefined]
 
 function git(...args: string[]): void {
   const env: NodeJS.ProcessEnv = {}
@@ -40,6 +43,8 @@ function git(...args: string[]): void {
 beforeEach(() => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-clients-strict-')))
   root = join(base, 'proj')
+  savedHome = [process.env.HOME, process.env.USERPROFILE]
+  process.env.HOME = process.env.USERPROFILE = join(base, 'home')
   mkdirSync(join(root, 'tests'), { recursive: true })
   writeFileSync(join(root, 'tests', 'x.test.ts'), TEST_FILE)
   git('init', '-q')
@@ -51,6 +56,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  for (const [i, name] of (['HOME', 'USERPROFILE'] as const).entries())
+    if (savedHome[i] === undefined) delete process.env[name]
+    else process.env[name] = savedHome[i]
   rmSync(base, { recursive: true, force: true })
 })
 
