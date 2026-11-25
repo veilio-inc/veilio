@@ -1,0 +1,10 @@
+{
+  "sessionId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417",
+  "timestamp": 1795636786027,
+  "cwd": "<project>",
+  "transcriptPath": "<copilot-home>/session-state/9266cca4-9d68-4f7e-bd54-ef61d0dd0417/events.jsonl",
+  "agentName": "general-purpose",
+  "agentId": "5439a81f-049f-4da3-8449-c13e36fe2ccd",
+  "agentType": "general-purpose",
+  "parentAgentId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417"
+}

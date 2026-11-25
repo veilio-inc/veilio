@@ -1,0 +1,13 @@
+{
+  "sessionId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417",
+  "timestamp": 1795636785659,
+  "cwd": "<project>",
+  "toolName": "task",
+  "toolArgs": {
+    "name": "readme-reader",
+    "prompt": "View the file README.md in the current working directory (<project>) and report its first line only.",
+    "agent_type": "general-purpose",
+    "description": "Read README first line",
+    "mode": "sync"
+  }
+}
