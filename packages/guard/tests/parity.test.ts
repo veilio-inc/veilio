@@ -15,6 +15,7 @@ import { Guard, type ToolEvent } from '../src/guard.ts'
 import type { Adapter } from '../src/hook/adapter.ts'
 import { nodeIO } from '../src/hook/node-io.ts'
 import { STAMP, hash } from '../src/hook/stamp.ts'
+import { useHome } from './fixtures/temp-home.ts'
 
 // Spec 069 T022j (the start of T036): one guard, whatever the agent. The same
 // tool result, given to the core as Claude Code gives it and to the Copilot
@@ -28,19 +29,20 @@ const SOURCE = `export class ${CANARY} {\n  settle() { return "ok" }\n}\n`
 
 let root: string
 let home: string
-let savedHome: string | undefined
+let restoreHome: () => void
 let copilot: Adapter
 
 function freshHome() {
   if (home) rmSync(home, { recursive: true, force: true })
   home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-parity-home-')))
-  process.env.HOME = home
+  process.env.HOME = process.env.USERPROFILE = home
   rmSync(join(root, '.veilio'), { recursive: true, force: true })
 }
 
 beforeEach(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-parity-project-')))
-  savedHome = process.env.HOME
+  // freshHome points both at each test's own folder.
+  restoreHome = useHome(process.env.HOME ?? tmpdir())
   execFileSync('git', ['init', '-q'], { cwd: root })
   for (const dir of ['src', 'deploy', 'secrets']) mkdirSync(join(root, dir))
   writeFileSync(join(root, 'src', 'ledger.ts'), SOURCE)
@@ -50,7 +52,7 @@ beforeEach(async () => {
   copilot = (await import('../src/adapters/copilot.ts')) as Adapter
 })
 afterEach(() => {
-  process.env.HOME = savedHome
+  restoreHome()
   rmSync(root, { recursive: true, force: true })
   rmSync(home, { recursive: true, force: true })
 })

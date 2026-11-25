@@ -9,7 +9,7 @@
 //   wrote are restored on disk first (restore-on-disk.ts);
 // - the prompt, rewritten whole (`modifiedTransformedPrompt`), also to block it.
 import { createHash } from 'node:crypto'
-import { readFile, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { Guard, type ToolEvent } from '../guard.ts'
@@ -76,6 +76,17 @@ type Payload = Record<string, unknown>
 const PROMPT_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'prompt', 'transformedPrompt'])
 const TOOL_FIELDS = new Set(['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult'])
 const RESULT_FIELDS = new Set(['resultType', 'textResultForLlm'])
+// Copilot 1.0.116 adds the call's id to a tool event (`call_` and hex digits,
+// recorded live 2026-11-25). An id of that form is not text; anything else
+// under that name is an unknown field like any other (T022z5).
+const CALL_ID = /^[A-Za-z0-9_-]{1,200}$/
+const unknownToolField = (p: Payload) =>
+  unknownTextField(
+    typeof p.toolCallId === 'string' && CALL_ID.test(p.toolCallId)
+      ? { ...p, toolCallId: undefined }
+      : p,
+    TOOL_FIELDS
+  )
 
 const short = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 
@@ -131,11 +142,10 @@ function payloadOf(payload: unknown): Payload {
   return p
 }
 
-/** The moment, from the fields each recorded event has. A permission request,
+/** The moment a payload's shape says, from the fields each recorded event has. A permission request,
  *  the untransformed prompt, a notification or a subagent's stop (`response`)
  *  is not handled. */
-export function moment(payload: unknown): Moment {
-  const p = eventOf(payload)
+function shape(p: Payload): Moment {
   // A result is placed by `toolResult` alone, before anything is refused: an
   // event this cannot place ends the hook with exit 2, and Copilot then
   // passes the raw result on (T022m).
@@ -156,8 +166,35 @@ export function moment(payload: unknown): Moment {
   throw new Error('a Copilot event this adapter does not handle')
 }
 
-export function format(answer: Answer, payload: unknown): unknown {
-  const at = moment(payload)
+// The events the installed hooks name on their command line (T022z2).
+const EVENTS: Record<string, Moment> = {
+  sessionStart: 'session-start',
+  preToolUse: 'before-tool',
+  postToolUse: 'after-tool',
+  postToolUseFailure: 'tool-failed',
+  userPromptTransformed: 'prompt',
+  agentStop: 'turn-end',
+  sessionEnd: 'turn-end',
+}
+
+/** The moment: the one the hook names, whatever the payload looks like (`run`
+ *  refuses a payload of another shape), so it never rests on shape alone.
+ *  With no name the adapter knows (a hook installed before the name was
+ *  passed, an empty one, a newer Copilot's), the shape - never a throw for
+ *  the name, which would end the hook with exit 2 and pass a raw result on
+ *  (T022z7). A failed tool's shape is a tool call with an `error`, and its
+ *  only answer is allow: read as the call, which the field check refuses
+ *  (T022z2). */
+const named = (event?: string): Moment | undefined =>
+  event !== undefined && Object.hasOwn(EVENTS, event) ? EVENTS[event] : undefined
+
+export function moment(payload: unknown, event?: string): Moment {
+  const at = named(event) ?? shape(eventOf(payload))
+  return at === 'tool-failed' && named(event) === undefined ? 'before-tool' : at
+}
+
+export function format(answer: Answer, payload: unknown, event?: string): unknown {
+  const at = moment(payload, event)
   if (!(expresses[at] ?? []).includes(answer.kind))
     throw new Error(`Copilot cannot be given ${answer.kind} at ${at}`)
   switch (answer.kind) {
@@ -287,9 +324,8 @@ function eventsOf(tool: string, args: unknown, cwd: string): ToolEvent[] | null 
 }
 
 /**
- * For the restore of a written file, which also runs where no session's
- * removed values have been learned (the sweeps at a turn's end and a
- * session's start, another session's stash): the strings in `texts` that
+ * For the restore of a written file, beside the values learned from the
+ * stash's session (checkFor): the strings in `texts` that
  * could be a credential the stash's session destroyed, to check against its
  * salted hashes: each word between spaces, with
  * the quotes, brackets and punctuation around it trimmed, and its pieces
@@ -330,9 +366,19 @@ function no(at: Moment, reason: string): Answer {
   return { kind: 'allow' }
 }
 
-export async function run(payload: unknown): Promise<Answer> {
-  const at = moment(payload)
+export async function run(payload: unknown, event?: string): Promise<Answer> {
+  const at = moment(payload, event)
   const p = payloadOf(payload)
+  // The named event and the payload's shape must agree (T022z2).
+  if (named(event) !== undefined) {
+    let seen: Moment | null = null
+    try {
+      seen = shape(p)
+    } catch {
+      // not a shape this adapter knows
+    }
+    if (seen !== at) return no(at, FAILED)
+  }
   const cwd = p.cwd as string
   const session = p.sessionId as string
   const deadline = Date.now() + 3_500
@@ -389,10 +435,17 @@ export async function run(payload: unknown): Promise<Answer> {
   const dead = (owner: number | null) => owner !== null && !alive(owner)
   const mine = (owner: number | null) => owner === process.ppid || dead(owner)
   // Each stash is checked against the state of the session that made it.
-  const checkFor = (made: string | null): Check => {
+  // What that session removed is learned first, so a removed value glued to
+  // other text is caught (T022z1, and T022z7 for the sweeps); `shown`: what it
+  // showed too, for this session's own stash. Any doubt: the file goes back.
+  const checkFor = (made: string | null, shown = false): Check => {
     if (made === null || g.state === 'stopped') return putBack
     const state = loadSession(g.root, 'copilot', made)
-    return state.ok ? restoreCheck(state.state) : putBack
+    const removed = state.ok && loadRemoved(removedFileFor(g.root, made), state.state)
+    if (!state.ok || !removed || !removed.ok) return putBack
+    g.destroyed.learn(removed.values)
+    if (shown) g.rememberShown(state.state.shown ?? {})
+    return restoreCheck(state.state)
   }
 
   if (at === 'turn-end') {
@@ -420,11 +473,14 @@ export async function run(payload: unknown): Promise<Answer> {
     // masked for it go back now, or they would hold placeholders for the rest
     // of the turn and the corrected edit would be refused. Only this call's
     // stash: another tool of the turn may still be running. A file the tool
-    // changed before it failed is restored as after a tool, all or nothing.
+    // changed before it failed is restored as after a tool, all or nothing,
+    // with what this session removed and showed (T022z1).
     const before = await readStash(stash)
     if (before) {
-      if (await inProject(before))
-        await restoreOnDisk(before, checkFor((await stashMeta(stash))?.session ?? null))
+      if (await inProject(before)) {
+        const made = (await stashMeta(stash))?.session ?? null
+        await restoreOnDisk(before, checkFor(made === session ? made : null, true))
+      }
       await dropStash(stash)
     }
     return { kind: 'allow' }
@@ -451,15 +507,24 @@ export async function run(payload: unknown): Promise<Answer> {
         // Written at each of its session's events: a day untouched, like the
         // session file itself (session-state.ts), and its session is over. A
         // write cut short left a `.tmp` beside it, removed the same way.
-        const st = await stat(join(stashes, name)).catch(() => null)
-        if (st && Date.now() - st.mtimeMs > 24 * 3600_000)
-          await rm(join(stashes, name), { force: true })
+        // Only a regular file, and one that cannot be removed does not stop
+        // the sweep (T022z4).
+        const st = await lstat(join(stashes, name)).catch(() => null)
+        if (st?.isFile() && Date.now() - st.mtimeMs > 24 * 3600_000)
+          await rm(join(stashes, name), { force: true }).catch(() => undefined)
       }
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
   if (g.state === 'off') return { kind: 'allow' }
-  const loaded = loadSession(g.root, 'copilot', session)
+  let loaded = loadSession(g.root, 'copilot', session)
+  // Copilot 1.0.116 starts the first prompt's hook beside the session start's
+  // (live run, 2026-11-25): a prompt that finds no state waits up to a second
+  // for it before it is blocked (T022z5).
+  for (let i = 0; at === 'prompt' && !loaded.ok && i < 10; i++) {
+    await new Promise((done) => setTimeout(done, 100))
+    loaded = loadSession(g.root, 'copilot', session)
+  }
   if (!loaded.ok)
     return no(
       at,
@@ -510,7 +575,7 @@ export async function run(payload: unknown): Promise<Answer> {
 
   if (at === 'before-tool') {
     if (SUBAGENT.has(tool)) return { kind: 'refuse', reason: NO_SUBAGENT }
-    if (unknownTextField(p, TOOL_FIELDS) !== undefined) return no(at, FAILED)
+    if (unknownToolField(p) !== undefined) return no(at, FAILED)
     // A path holding placeholders is followed to its real file (R13); the
     // links it needs are made only once every check below has passed.
     const named = placeholderPaths(tool, args, cwd)
@@ -643,7 +708,7 @@ export async function run(payload: unknown): Promise<Answer> {
   // Without its arguments the call cannot be read as any tool's (T022m).
   if (
     !('toolArgs' in p) ||
-    unknownTextField(p, TOOL_FIELDS) !== undefined ||
+    unknownToolField(p) !== undefined ||
     unknownTextField(result, RESULT_FIELDS) !== undefined
   )
     return no(at, FAILED)

@@ -385,8 +385,6 @@ function write(
         if (!state.destroyed.includes(h)) state.destroyed.push(h)
         marked.push(value)
       })
-      // Values first: a hash is never on record without its value.
-      if (removed !== undefined) saveRemoved(removed, marked)
       const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
       const fd = openSync(tmp, 'wx', 0o600)
       try {
@@ -405,6 +403,14 @@ function write(
       if (currentText(path) !== before) {
         unlinkSync(tmp)
         return { ok: false, reason: 'the session file changed during the update' }
+      }
+      // Values first: a hash is never on record without its value. After both
+      // checks: an update that lost writes nothing (T022z4).
+      try {
+        if (removed !== undefined) saveRemoved(removed, marked)
+      } catch (e) {
+        unlinkSync(tmp)
+        throw e
       }
       renameSync(tmp, path)
       return { ok: true, state }

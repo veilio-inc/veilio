@@ -10,11 +10,13 @@ export interface Adapter {
    *  missing here is never handled; every one present expresses its
    *  fail-closed answer (contracts/adapters.md, T015). */
   expresses: Partial<Record<Moment, readonly Answer['kind'][]>>
-  /** When the agent asked, read from its payload. Throws on a payload it does not know. */
-  moment(payload: unknown): Moment
+  /** When the agent asked: by `event`, the event's name as the installed hook
+   *  passes it on its command line, or read from the payload when the hook
+   *  passes none. Throws on an event or a payload it does not know. */
+  moment(payload: unknown, event?: string): Moment
   /** The answer in the agent's own output format (printed as JSON). Throws on
    *  an answer it cannot express, rather than writing something else. */
-  format(answer: Answer, payload: unknown): unknown
+  format(answer: Answer, payload: unknown, event?: string): unknown
   /** The guard's answer for this payload. */
-  run(payload: unknown): Promise<Answer>
+  run(payload: unknown, event?: string): Promise<Answer>
 }

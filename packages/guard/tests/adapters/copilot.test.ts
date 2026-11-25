@@ -19,6 +19,7 @@ import type { Adapter } from '../../src/hook/adapter.ts'
 import { FAILED, type Answer } from '../../src/hook/failclosed.ts'
 import { runHook } from '../../src/hook/main.ts'
 import { removedFileFor } from '../../src/adapters/copilot.ts'
+import { useHome } from '../fixtures/temp-home.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
 // (T002, Copilot 1.0.105). Each test runs a recorded payload through the
@@ -33,15 +34,14 @@ const KEY = 'AKIAIOSFODNN7EXAMPLE'
 
 let root: string
 let home: string
-let savedHome: string | undefined
+let restoreHome: () => void
 let copilot: Adapter
 
 beforeEach(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-project-')))
   home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-home-')))
   // Never the real ~/.veilio.
-  savedHome = process.env.HOME
-  process.env.HOME = home
+  restoreHome = useHome(home)
   execFileSync('git', ['init', '-q'], { cwd: root })
   mkdirSync(join(root, 'src'))
   writeFileSync(
@@ -54,7 +54,7 @@ beforeEach(async () => {
   await copilot.run(recorded('sessionStart'))
 })
 afterEach(() => {
-  process.env.HOME = savedHome
+  restoreHome()
   rmSync(root, { recursive: true, force: true })
   rmSync(home, { recursive: true, force: true })
 })
@@ -294,6 +294,17 @@ describe('Copilot: before a tool', () => {
 })
 
 describe('Copilot: the session', () => {
+  // T022z5: Copilot 1.0.116 starts the first prompt's hook beside the session
+  // start's (live run, 2026-11-25: the prompt's hook finished first, and the
+  // session was blocked). The prompt waits a moment for the state file.
+  it("a first prompt whose hook runs before the session start's has finished is masked, not blocked", async () => {
+    const other = (p: Record<string, unknown>) => (p.sessionId = 's2')
+    const prompt = copilot.run(recorded('userPromptTransformed', other))
+    await new Promise((done) => setTimeout(done, 300))
+    await copilot.run(recorded('sessionStart', other))
+    expect((await prompt).kind).toBe('prompt')
+  })
+
   it('an event in a session that never started fails closed', async () => {
     const other = (name: string) => recorded(name, (p) => (p.sessionId = 'never-started'))
     expect((await answer(other('postToolUse-view'))).answer.kind).toBe('withhold')
@@ -398,6 +409,23 @@ describe('Copilot: the credentials a session removed, kept for its next events (
     expect(existsSync(recent)).toBe(true)
     // The session's own is kept, whatever its age: its hashes still need it.
     expect(existsSync(file())).toBe(true)
+  })
+
+  // T022z4: only a regular file is removed, and one entry that cannot be
+  // does not stop the sweep.
+  it('a folder named like such a file is left, and the sweep goes on past it', async () => {
+    await remove()
+    const folder = removedFileFor(root, 'folder')
+    const old = removedFileFor(root, 'gone')
+    mkdirSync(folder)
+    writeFileSync(old, '["x"]', { mode: 0o600 })
+    const twoDaysAgo = new Date(Date.now() - 48 * 3600_000)
+    for (const f of [folder, old]) utimesSync(f, twoDaysAgo, twoDaysAgo)
+    expect(await copilot.run(recorded('sessionStart', (p) => (p.source = 'resume')))).toEqual({
+      kind: 'allow',
+    })
+    expect(existsSync(folder)).toBe(true)
+    expect(existsSync(old)).toBe(false)
   })
 })
 
@@ -637,6 +665,95 @@ describe('Copilot: a payload that cannot be read fails closed by its moment (T02
     })
     expect((await answer(payload)).answer).toEqual({ kind: 'refuse', reason: FAILED })
   })
+
+  // T022z2: the moment is the event the installed hook names, never the
+  // payload's shape alone. A call that carries an `error` has the shape of a
+  // failed tool, whose only answer is allow.
+  describe('a tool call that carries an `error`, the shape of a failed tool', () => {
+    const call = () => recorded('preToolUse-view', (p) => (p.error = 'x'))
+
+    it('named preToolUse by the hook: refused, exit 0', async () => {
+      expect(copilot.moment(call(), 'preToolUse')).toBe('before-tool')
+      expect(await copilot.run(call(), 'preToolUse')).toEqual({ kind: 'refuse', reason: FAILED })
+      const r = await runHook({
+        adapterUrl: new URL('../../src/adapters/copilot.ts', import.meta.url).href,
+        stdin: JSON.stringify(call()),
+        deadlineMs: 5_000,
+        event: 'preToolUse',
+      })
+      expect(r.code).toBe(0)
+      expect(JSON.parse(r.stdout)).toEqual({
+        permissionDecision: 'deny',
+        permissionDecisionReason: FAILED,
+      })
+    })
+
+    it('with no event named (a hook installed before the name was passed): refused too', async () => {
+      expect(copilot.moment(call())).toBe('before-tool')
+      expect(await copilot.run(call())).toEqual({ kind: 'refuse', reason: FAILED })
+    })
+
+    it.each([
+      ['postToolUse', 'withhold'],
+      ['userPromptTransformed', 'block-prompt'],
+    ])('named %s, which its shape is not: answered %s', async (event, kind) => {
+      expect(await copilot.run(call(), event)).toEqual({ kind, reason: FAILED })
+    })
+
+    it('a payload of another event than the one named is refused, with no unknown field in it', async () => {
+      expect(await copilot.run(recorded('postToolUse-view'), 'preToolUse')).toEqual({
+        kind: 'refuse',
+        reason: FAILED,
+      })
+    })
+
+    // T022z7: a name the adapter does not know (an empty one, a newer
+    // Copilot's) is no reason to exit 2, which after a tool passes the raw
+    // result on: the payload's shape places it, a tool result first.
+    it.each([[''], ['subagentStop'], ['toString']])(
+      'named %j, which the adapter does not know: placed by its shape, a result withheld',
+      async (event) => {
+        expect(copilot.moment(recorded('postToolUse-view'), event)).toBe('after-tool')
+        expect(copilot.moment(call(), event)).toBe('before-tool')
+        expect(await copilot.run(call(), event)).toEqual({ kind: 'refuse', reason: FAILED })
+        const r = await runHook({
+          adapterUrl: new URL('../../src/adapters/copilot.ts', import.meta.url).href,
+          stdin: JSON.stringify(recorded('postToolUse-view', (p) => delete p.toolArgs)),
+          deadlineMs: 5_000,
+          event,
+        })
+        expect(r.code).toBe(0)
+        expect(JSON.parse(r.stdout).modifiedResult.textResultForLlm).toBe(FAILED)
+      }
+    )
+  })
+
+  // T022z5: Copilot 1.0.116 adds the call's id to every tool event (recorded
+  // live, 2026-11-25: `call_` and 32 hex digits).
+  it("a tool event with the call's id, as Copilot 1.0.116 sends it, goes on as before", async () => {
+    const id = (p: Record<string, unknown>) => {
+      p.toolCallId = 'call_0e44516a235b496d821d680427850f3d'
+    }
+    expect((await answer(recorded('preToolUse-view', id))).answer.kind).toBe('allow')
+    expect((await answer(recorded('postToolUse-view', id))).answer.kind).toBe('replace-result')
+  })
+
+  it.each([['words'], [{ text: 'x' }]])(
+    'a call id that is not an id (%j) is a field that holds text: refused and withheld',
+    async (toolCallId) => {
+      const id = (p: Record<string, unknown>) => {
+        p.toolCallId = typeof toolCallId === 'string' ? `call_1 ${toolCallId}` : toolCallId
+      }
+      expect((await answer(recorded('preToolUse-view', id))).answer).toEqual({
+        kind: 'refuse',
+        reason: FAILED,
+      })
+      expect((await answer(recorded('postToolUse-view', id))).answer).toEqual({
+        kind: 'withhold',
+        reason: FAILED,
+      })
+    }
+  )
 
   it('a tool event with an unknown top-level field that holds no text goes on as before', async () => {
     const extra = (p: Record<string, unknown>) => {
@@ -1072,6 +1189,15 @@ describe('Copilot: a file Copilot loads as instructions gets no real name back (
     // pass, which here reads it as a value after the temp folder's random name.
     expect(out).toContain('back as it was; it was not written')
     expect(out).not.toContain(CANARY)
+  })
+
+  // T022z3 (not covered): the guard has no reader that names the files a
+  // shell command writes, so this pins what COVERAGE.md says.
+  it('a shell command that copies a source file onto AGENTS.md is not refused', async () => {
+    const cp = recorded('preToolUse-bash', (p) => {
+      p.toolArgs = { command: 'cp src/ledger.ts AGENTS.md', description: 'copy' }
+    })
+    expect((await answer(cp)).answer.kind).toBe('allow')
   })
 
   it('a name the user wrote there stays: an edit beside it is restored as before', async () => {

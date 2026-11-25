@@ -18,6 +18,7 @@ import { Guard, type GuardIO } from '../src/guard.ts'
 import { nodeIO } from '../src/hook/node-io.ts'
 import { withLock } from '../src/session-state.ts'
 import { writeRecordedMap } from './fixtures/recorded-map.ts'
+import { useHome } from './fixtures/temp-home.ts'
 
 // Spec 069 T022f (code review of the CE main merge, correctness #3): Copilot
 // runs each hook event in a process of its own, and a save is two writes -
@@ -30,7 +31,7 @@ const sha = (t: string) => createHash('sha256').update(t).digest('hex')
 
 let root: string
 let home: string
-let savedHome: string | undefined
+let restoreHome: () => void
 
 const mapPath = () => join(root, '.veilio', 'map.json')
 const mapText = () => readFileSync(mapPath(), 'utf8')
@@ -42,8 +43,7 @@ const lockFile = () => join(home, '.veilio', 'locks', `${sha(mapPath()).slice(0,
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-maplock-')))
   home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-maplock-home-')))
-  savedHome = process.env.HOME
-  process.env.HOME = home
+  restoreHome = useHome(home)
   execFileSync('git', ['init', '-q'], { cwd: root })
   mkdirSync(join(root, '.veilio'))
   writeFileSync(join(root, '.veilio', '.gitignore'), '*\n')
@@ -53,7 +53,7 @@ beforeEach(() => {
   writeRecordedMap(root, home, { __CLS__1: 'PaymentGateway' })
 })
 afterEach(() => {
-  process.env.HOME = savedHome
+  restoreHome()
   rmSync(root, { recursive: true, force: true })
   rmSync(home, { recursive: true, force: true })
 })

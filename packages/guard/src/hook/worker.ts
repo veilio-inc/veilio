@@ -5,11 +5,12 @@ import { parentPort, workerData } from 'node:worker_threads'
 import type { Adapter } from './adapter.ts'
 import { failClosed } from './failclosed.ts'
 
-const { adapterUrl, payload, moment, deadlineMs } = workerData as {
+const { adapterUrl, payload, event, moment, deadlineMs } = workerData as {
   adapterUrl: string
   payload: unknown
+  event?: string
   moment: Parameters<typeof failClosed>[0]
   deadlineMs: number
 }
 const adapter = (await import(adapterUrl)) as Adapter
-parentPort!.postMessage(await failClosed(moment, deadlineMs, () => adapter.run(payload)))
+parentPort!.postMessage(await failClosed(moment, deadlineMs, () => adapter.run(payload, event)))
