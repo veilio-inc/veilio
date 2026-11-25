@@ -217,15 +217,19 @@ export type Link = { owner: number; link: string; target: string }
 /** A link to make: where, and the real name beside it. */
 export type Plan = { link: string; target: string }
 
-/** Whether `path` lies inside `realRoot` by its real path (an entry that does
- *  not exist yet is judged by its folder's). */
-export async function insideProject(realRoot: string, path: string): Promise<boolean> {
-  const real = await realpath(path).catch(() =>
+/** The real path of `path`; of a file not there yet, by its folder's. */
+export const realOf = (path: string): Promise<string> =>
+  realpath(path).catch(() =>
     realpath(dirname(path)).then(
       (d) => join(d, basename(path)),
       () => path
     )
   )
+
+/** Whether `path` lies inside `realRoot` by its real path (an entry that does
+ *  not exist yet is judged by its folder's). */
+export async function insideProject(realRoot: string, path: string): Promise<boolean> {
+  const real = await realOf(path)
   const r = relative(realRoot, real)
   return r !== '' && !r.startsWith('..') && !isAbsolute(r)
 }

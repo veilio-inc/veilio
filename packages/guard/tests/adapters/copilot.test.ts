@@ -1,11 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Adapter } from '../../src/hook/adapter.ts'
 import { FAILED, type Answer } from '../../src/hook/failclosed.ts'
 import { runHook } from '../../src/hook/main.ts'
+import { removedFileFor } from '../../src/adapters/copilot.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
 // (T002, Copilot 1.0.105). Each test runs a recorded payload through the
@@ -311,6 +324,83 @@ describe('Copilot: the session', () => {
   })
 })
 
+// Audit of 2026-11-25, security finding 3 (T022y7): the next event's process
+// learns what the session removed from a file of the values, outside the
+// project. The forms it is then recognised in are the core's (parity.test.ts).
+describe('Copilot: the credentials a session removed, kept for its next events (T022y7)', () => {
+  const secret = 'Tr0ub4dor&3xq'
+  const shell = (text: string) =>
+    recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  const file = () => removedFileFor(root, 's1')
+  const remove = async () =>
+    expect((await answer(shell(`password = "${secret}"\n`))).out).not.toContain(secret)
+
+  it('kept under the home folder, private, and not in the project', async () => {
+    await remove()
+    expect(file().startsWith(join(home, '.veilio'))).toBe(true)
+    expect(JSON.parse(readFileSync(file(), 'utf8'))).toContain(secret)
+    expect(statSync(file()).mode & 0o777).toBe(0o600)
+    const inProject = readFileSync(join(root, '.veilio', 'sessions', 'copilot-s1.json'), 'utf8')
+    expect(inProject).not.toContain(secret)
+  })
+
+  it('glued to other text in a later event, it is removed again', async () => {
+    await remove()
+    // No key beside it: only the memory of the first event can find it.
+    const { out } = await answer(shell(`connecting as admin with (${secret}zz) now\n`))
+    expect(out).not.toContain(secret)
+  })
+
+  it('once that file is gone, nothing more is passed on: the session does not start over', async () => {
+    await remove()
+    rmSync(file())
+    const { answer: a, out } = await answer(shell(`connecting as admin with ${secret}\n`))
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(secret)
+    expect(out).toContain('Start a new Copilot session')
+    expect((await answer(recorded('preToolUse-view'))).answer.kind).toBe('refuse')
+  })
+
+  it('a file that has lost one of the removed values is not trusted either', async () => {
+    await remove()
+    writeFileSync(file(), '[]')
+    const { answer: a, out } = await answer(shell(`connecting as admin with ${secret}\n`))
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(secret)
+  })
+
+  it('a value put into that file by someone else is not taken for a removed one', async () => {
+    await remove()
+    writeFileSync(file(), JSON.stringify([secret, 'settlement-report']))
+    const { answer: a, out } = await answer(shell('the settlement-report is ready\n'))
+    expect(a.kind).toBe('replace-result')
+    expect(out).toContain('settlement-report')
+  })
+
+  it('a file readable by others is not trusted', async () => {
+    await remove()
+    chmodSync(file(), 0o644)
+    expect((await answer(shell('ok\n'))).answer.kind).toBe('withhold')
+  })
+
+  it("at a session's start, another session's file untouched for a day is removed", async () => {
+    await remove()
+    const old = removedFileFor(root, 'gone')
+    const recent = removedFileFor(root, 'other')
+    for (const f of [old, recent]) writeFileSync(f, '["x"]', { mode: 0o600 })
+    const twoDaysAgo = new Date(Date.now() - 48 * 3600_000)
+    utimesSync(old, twoDaysAgo, twoDaysAgo)
+    utimesSync(file(), twoDaysAgo, twoDaysAgo)
+    await copilot.run(recorded('sessionStart', (p) => (p.source = 'resume')))
+    expect(existsSync(old)).toBe(false)
+    expect(existsSync(recent)).toBe(true)
+    // The session's own is kept, whatever its age: its hashes still need it.
+    expect(existsSync(file())).toBe(true)
+  })
+})
+
 describe('Copilot: session start and resume (code review of T018)', () => {
   it('an interactive start without an initial prompt is a session start', async () => {
     const payload = recorded('sessionStart', (p) => {
@@ -580,6 +670,45 @@ describe('Copilot: rg content read as its files (T022j)', () => {
     expect(out).not.toContain('qx7mkplzrvnwtyb')
     expect(out).toContain('deploy/k8s.yaml:2:')
     expect(out).toContain('deploy/k8s.yaml-3-    value: ')
+  })
+
+  // Audit of 2026-11-25, I2 (T022y5). Copilot's rg prints line numbers only
+  // when the call asks for them (`-n`): a kept session log shows `path: text`
+  // for a call without it. No hook payload of such a call is recorded, so
+  // this default is taken from that log.
+  it.each(['rg', 'grep'])(
+    '%s content without -n, a key on one line and its value on the next: the value is redacted',
+    async (toolName) => {
+      mkdirSync(join(root, 'deploy'))
+      writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+      const call = rg(
+        'deploy/k8s.yaml:  - name: DB_PASSWORD\ndeploy/k8s.yaml-    value: qx7mkplzrvnwtyb',
+        {
+          '-A': 1,
+        }
+      )
+      delete (call.toolArgs as Record<string, unknown>)['-n']
+      const { answer: a, out } = await answer({ ...call, toolName })
+      expect(a.kind).toBe('replace-result')
+      expect(out).not.toContain('qx7mkplzrvnwtyb')
+      expect(out).toContain('deploy/k8s.yaml-    value: ')
+    }
+  )
+
+  // The declared limit (COVERAGE.md): should a Copilot version number the
+  // lines of a call that did not ask for it, the value under its key is not
+  // read as one. Pinned so the declaration changes with the behaviour.
+  it('content without -n whose lines are numbered all the same: the value under its key is not removed', async () => {
+    mkdirSync(join(root, 'deploy'))
+    writeFileSync(join(root, 'deploy', 'k8s.yaml'), 'x\n')
+    const call = rg(
+      'deploy/k8s.yaml:2:  - name: DB_PASSWORD\ndeploy/k8s.yaml-3-    value: qx7mkplzrvnwtyb',
+      {
+        '-A': 1,
+      }
+    )
+    delete (call.toolArgs as Record<string, unknown>)['-n']
+    expect((await answer(call)).out).toContain('qx7mkplzrvnwtyb')
   })
 
   it('a secret file named for its key: masked, and remembered for the next event', async () => {
@@ -860,6 +989,111 @@ describe('Copilot: edit and create, the write tools of Claude models (T022x)', (
     const { answer: a } = await answer(call(tool, args()))
     expect(a.kind).toBe('refuse')
     expect(JSON.stringify(a)).toContain('cannot tell which file')
+  })
+})
+
+// Audit of 2026-11-25, security finding 1 (T022y6). Copilot loads these files
+// into its own prompt and no hook sees that, so a real name the restore put
+// into one would reach the model unmasked.
+describe('Copilot: a file Copilot loads as instructions gets no real name back (T022y6)', () => {
+  const call = (toolName: string, toolArgs: unknown, text?: string) =>
+    recorded(text === undefined ? 'preToolUse-view' : 'postToolUse-view', (p) => {
+      p.toolName = toolName
+      p.toolArgs = toolArgs
+      if (text !== undefined) (p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  /** The placeholder the model learns for the canary class. */
+  const placeholder = async () =>
+    /__CLS__\d+/.exec((await answer(recorded('postToolUse-view'))).out)![0]
+  const REASON = /loads this file as instructions/
+
+  it.each([
+    'AGENTS.md',
+    'packages/api/AGENTS.md',
+    'agents.md',
+    '.github/copilot-instructions.md',
+    '.github/instructions/api.instructions.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+  ])('create %s with a placeholder is refused before it runs', async (rel) => {
+    const name = await placeholder()
+    const path = join(root, rel)
+    const { answer: a } = await answer(
+      call('create', { path, file_text: `The main class is ${name}.\n` })
+    )
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toMatch(REASON)
+    expect(existsSync(path)).toBe(false)
+  })
+
+  it('an edit through a link to AGENTS.md is refused', async () => {
+    const name = await placeholder()
+    writeFileSync(join(root, 'AGENTS.md'), 'Build with npm.\n')
+    mkdirSync(join(root, 'docs'))
+    symlinkSync('../AGENTS.md', join(root, 'docs', 'notes.md'))
+    const { answer: a } = await answer(
+      call('edit', {
+        path: join(root, 'docs', 'notes.md'),
+        old_str: 'npm',
+        new_str: `npm; see ${name}`,
+      })
+    )
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toMatch(REASON)
+  })
+
+  it('a patch that moves a file onto AGENTS.md with a placeholder in it is refused', async () => {
+    const name = await placeholder()
+    writeFileSync(join(root, 'notes.md'), 'old\n')
+    const { answer: a } = await answer(
+      call(
+        'apply_patch',
+        `*** Begin Patch\n*** Update File: ${join(root, 'notes.md')}\n*** Move to: ${join(root, 'AGENTS.md')}\n@@\n-old\n+See ${name}\n*** End Patch\n`
+      )
+    )
+    expect(a.kind).toBe('refuse')
+    expect(JSON.stringify(a)).toMatch(REASON)
+  })
+
+  // The chokepoint: a placeholder that reaches the file with none in the
+  // call's arguments (two harmless edits that join its halves) is not
+  // restored either; the file goes back to what it held.
+  it('a placeholder joined on disk by an edit that names none is not restored', async () => {
+    const name = await placeholder()
+    const path = join(root, 'AGENTS.md')
+    const split = name.replace('__CLS__', '__CLS_X_')
+    writeFileSync(path, `The main class is ${split}.\n`)
+    const args = { path, old_str: 'X', new_str: '' }
+    expect((await answer(call('edit', args))).answer.kind).toBe('allow')
+    writeFileSync(path, readFileSync(path, 'utf8').replace('X', ''))
+    const { out } = await answer(call('edit', args, `Edited ${path}`))
+    expect(readFileSync(path, 'utf8')).toBe(`The main class is ${split}.\n`)
+    // The reason itself is not asserted: the note goes through the masking
+    // pass, which here reads it as a value after the temp folder's random name.
+    expect(out).toContain('back as it was; it was not written')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('a name the user wrote there stays: an edit beside it is restored as before', async () => {
+    const name = await placeholder()
+    const path = join(root, 'AGENTS.md')
+    writeFileSync(path, `The main class is ${CANARY}.\nBuild with npm.\n`)
+    const args = { path, old_str: `is ${name}.`, new_str: `is ${name}, in src/ledger.ts.` }
+    expect((await answer(call('edit', args))).answer.kind).toBe('allow')
+    const masked = readFileSync(path, 'utf8')
+    expect(masked).not.toContain(CANARY)
+    writeFileSync(path, masked.replace(args.old_str, args.new_str))
+    await answer(call('edit', args, `Edited ${path}`))
+    expect(readFileSync(path, 'utf8')).toBe(
+      `The main class is ${CANARY}, in src/ledger.ts.\nBuild with npm.\n`
+    )
+  })
+
+  it('a write with no placeholder in it runs', async () => {
+    const path = join(root, '.github', 'copilot-instructions.md')
+    mkdirSync(dirname(path))
+    const args = { path, file_text: 'Build with npm.\n' }
+    expect((await answer(call('create', args))).answer.kind).toBe('allow')
   })
 })
 
