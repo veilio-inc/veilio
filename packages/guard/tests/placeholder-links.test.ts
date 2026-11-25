@@ -27,6 +27,7 @@ import {
   shellRefusal,
   splitChain,
 } from '../src/placeholder-links.ts'
+import { useHome } from './fixtures/temp-home.ts'
 
 // Spec 069 research R13: on Copilot the guard cannot put a real name into a
 // tool's arguments (R11), so a file whose name is masked could not be opened,
@@ -39,7 +40,7 @@ const FIXTURES = join(import.meta.dirname, 'fixtures', 'copilot', '1.0.105')
 
 let root: string
 let home: string
-let savedHome: string | undefined
+let restoreHome: () => void
 let copilot: Adapter
 
 const recorded = (name: string, over: Record<string, unknown> = {}): Record<string, unknown> => ({
@@ -69,8 +70,7 @@ const write = (rel: string, text: string) => {
 beforeEach(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-links-')))
   home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-links-home-')))
-  savedHome = process.env.HOME
-  process.env.HOME = home
+  restoreHome = useHome(home)
   execFileSync('git', ['init', '-q'], { cwd: root })
   mkdirSync(join(root, '.veilio'))
   writeFileSync(join(root, '.veilio', '.gitignore'), '*\n')
@@ -96,7 +96,7 @@ beforeEach(async () => {
   await copilot.run(recorded('sessionStart'))
 })
 afterEach(() => {
-  process.env.HOME = savedHome
+  restoreHome()
   rmSync(root, { recursive: true, force: true })
   rmSync(home, { recursive: true, force: true })
 })

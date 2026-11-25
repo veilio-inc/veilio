@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Adapter } from '../../src/hook/adapter.ts'
 import { writeRecordedMap } from '../fixtures/recorded-map.ts'
+import { useHome } from '../fixtures/temp-home.ts'
 
 // Spec 069 T022d (code review of the CE main merge): outside git, spec 085
 // restores only placeholders the session has shown. Copilot runs each hook
@@ -16,7 +17,7 @@ const FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'copilot', '1.0.105
 
 let root: string
 let home: string
-let savedHome: string | undefined
+let restoreHome: () => void
 let copilot: Adapter
 
 const recorded = (name: string, over: Record<string, unknown> = {}) => ({
@@ -51,8 +52,7 @@ beforeEach(async () => {
   // Not a git checkout: nobody can tell who wrote the map (spec 078 R7).
   root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-shown-')))
   home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-shown-home-')))
-  savedHome = process.env.HOME
-  process.env.HOME = home
+  restoreHome = useHome(home)
   mkdirSync(join(root, '.veilio'))
   writeFileSync(join(root, '.veilio', '.gitignore'), '*\n')
   writeRecordedMap(root, home, { __CLS__1: CANARY })
@@ -62,7 +62,7 @@ beforeEach(async () => {
   await copilot.run(recorded('sessionStart'))
 })
 afterEach(() => {
-  process.env.HOME = savedHome
+  restoreHome()
   rmSync(root, { recursive: true, force: true })
   rmSync(home, { recursive: true, force: true })
 })

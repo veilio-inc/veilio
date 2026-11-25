@@ -30,6 +30,7 @@ import { Guard } from '../src/guard.ts'
 import { nodeIO } from '../src/hook/node-io.ts'
 import { writeRecordedMap } from './fixtures/recorded-map.ts'
 import { removedFileFor, stashDirFor } from '../src/adapters/copilot.ts'
+import { useHome } from './fixtures/temp-home.ts'
 
 // Spec 069 T017 (research R11): Copilot writes rewritten arguments back into
 // the conversation history, so names are never restored through them. The
@@ -42,17 +43,14 @@ const CANARY = 'ZorblaxQuintLedger'
 // nodeIO keeps its locks under the home folder whatever home a guard is
 // loaded with: every test here gets a temporary one, never the real
 // ~/.veilio (069 T022z6).
-let launchHome: [string | undefined, string | undefined]
+let restoreLaunchHome: () => void
 let tempHome: string
 beforeEach(() => {
-  launchHome = [process.env.HOME, process.env.USERPROFILE]
   tempHome = mkdtempSync(join(tmpdir(), 'veilio-restore-home-'))
-  process.env.HOME = process.env.USERPROFILE = tempHome
+  restoreLaunchHome = useHome(tempHome)
 })
 afterEach(() => {
-  for (const [i, name] of (['HOME', 'USERPROFILE'] as const).entries())
-    if (launchHome[i] === undefined) delete process.env[name]
-    else process.env[name] = launchHome[i]
+  restoreLaunchHome()
   rmSync(tempHome, { recursive: true, force: true })
 })
 
@@ -315,7 +313,7 @@ describe('restoreWritten: redaction tokens of every form', () => {
 describe('Copilot: writes', () => {
   let root: string
   let home: string
-  let savedHome: string | undefined
+  let restoreHome: () => void
   let copilot: Adapter
   const FIXTURES = join(import.meta.dirname, 'fixtures', 'copilot', '1.0.105')
   const recorded = (name: string): Record<string, unknown> => ({
@@ -328,8 +326,7 @@ describe('Copilot: writes', () => {
   beforeEach(async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-writes-')))
     home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-home-')))
-    savedHome = process.env.HOME
-    process.env.HOME = home
+    restoreHome = useHome(home)
     execFileSync('git', ['init', '-q'], { cwd: root })
     mkdirSync(join(root, 'src'))
     mkdirSync(join(root, '.veilio'), { recursive: true })
@@ -344,7 +341,7 @@ describe('Copilot: writes', () => {
     await copilot.run(recorded('sessionStart'))
   })
   afterEach(() => {
-    process.env.HOME = savedHome
+    restoreHome()
     rmSync(root, { recursive: true, force: true })
     rmSync(home, { recursive: true, force: true })
   })

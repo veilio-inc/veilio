@@ -19,6 +19,7 @@ import type { Adapter } from '../../src/hook/adapter.ts'
 import { FAILED, type Answer } from '../../src/hook/failclosed.ts'
 import { runHook } from '../../src/hook/main.ts'
 import { removedFileFor } from '../../src/adapters/copilot.ts'
+import { useHome } from '../fixtures/temp-home.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
 // (T002, Copilot 1.0.105). Each test runs a recorded payload through the
@@ -33,15 +34,14 @@ const KEY = 'AKIAIOSFODNN7EXAMPLE'
 
 let root: string
 let home: string
-let savedHome: string | undefined
+let restoreHome: () => void
 let copilot: Adapter
 
 beforeEach(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-project-')))
   home = realpathSync(mkdtempSync(join(tmpdir(), 'veilio-copilot-home-')))
   // Never the real ~/.veilio.
-  savedHome = process.env.HOME
-  process.env.HOME = home
+  restoreHome = useHome(home)
   execFileSync('git', ['init', '-q'], { cwd: root })
   mkdirSync(join(root, 'src'))
   writeFileSync(
@@ -54,7 +54,7 @@ beforeEach(async () => {
   await copilot.run(recorded('sessionStart'))
 })
 afterEach(() => {
-  process.env.HOME = savedHome
+  restoreHome()
   rmSync(root, { recursive: true, force: true })
   rmSync(home, { recursive: true, force: true })
 })
