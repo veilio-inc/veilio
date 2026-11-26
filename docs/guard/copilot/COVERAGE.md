@@ -1,6 +1,6 @@
 # The Veilio guard on GitHub Copilot CLI: what it covers
 
-Verified on Copilot CLI **1.0.105** (the runtime version `copilot --version` prints). `veilio guard install --agent copilot` refuses a newer minor or major version (1.1, 2.0) unless given `--accept-unverified`. A newer patch version (1.0.106) installs without a warning.
+Verified on Copilot CLI **1.0.116** (the runtime version `copilot --version` prints). `veilio guard install --agent copilot` refuses a newer minor or major version (1.1, 2.0) unless given `--accept-unverified`. A newer patch version (1.0.117) installs without a warning.
 
 Each section below is one row of the vendor table checked on 2026-11-01. Under it: what the guard does, what it cannot do, and what stands behind each claim. That is either a test in this repository, named as `file` › test name, or a live run against Copilot 1.0.105 (2026-11-02 and 2026-11-05).
 

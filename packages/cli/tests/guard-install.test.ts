@@ -77,7 +77,7 @@ function deps(
       if (over.killed && args[0] === 'plugin')
         return { code: 1, stdout: '', stderr: 'killed by SIGTERM' }
       if (args[0] === '--version')
-        return { code: 0, stdout: `GitHub Copilot CLI ${over.version ?? '1.0.105'}.\n`, stderr: '' }
+        return { code: 0, stdout: `GitHub Copilot CLI ${over.version ?? '1.0.116'}.\n`, stderr: '' }
       if (args[0] === 'plugin' && args[1] === 'list')
         return over.registered === null
           ? { code: 1, stdout: '', stderr: 'unknown option --json' }
