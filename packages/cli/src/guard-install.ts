@@ -132,6 +132,13 @@ function newerThanVerified(seen: [number, number, number], verified: string): bo
   return seen[0] > v[0] || (seen[0] === v[0] && seen[1] > v[1])
 }
 
+/** Any older version than verified, patch included: below the floor. */
+function olderThanVerified(seen: [number, number, number], verified: string): boolean {
+  const v = parseVersion(verified)!
+  const i = seen.findIndex((n, k) => n !== v[k])
+  return i !== -1 && seen[i] < v[i]
+}
+
 export async function runGuardInstall(
   opts: { agent: string | null; acceptUnverified: boolean },
   io: Io,
@@ -171,6 +178,16 @@ export async function runGuardInstall(
   if (version.code !== 0 || !seen) {
     io.stderr(
       `veilio guard: could not read the Copilot version (${version.stderr.trim() || 'no version printed'}).\n`
+    )
+    return 1
+  }
+  // An older Copilot may not read the hooks folder: the guard would silently
+  // not run, so no flag gets past this.
+  if (olderThanVerified(seen, VERIFIED.copilot)) {
+    io.stderr(
+      `veilio guard: Copilot ${seen.join('.')} is older than ${VERIFIED.copilot}, the oldest version this guard works with. ` +
+        'It may not load the hooks file, and then the guard would not run. ' +
+        'Update Copilot (copilot update), then run this again. Nothing was written.\n'
     )
     return 1
   }
