@@ -40,12 +40,12 @@
     "@codemirror/lang-javascript": "^6.2.5",
     "@codemirror/lang-python": "^6.2.1",
     "@codemirror/lang-rust": "^6.0.2",
-    "@uiw/codemirror-themes": "^4.25.12",
-    "@uiw/react-codemirror": "^4.25.12",
+    "@uiw/codemirror-themes": "^4.25.13",
+    "@uiw/react-codemirror": "^4.25.13",
     "@veilio-inc/engine": "*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-router-dom": "^7.18.4"
+    "react-router-dom": "^7.18.7"
   },
   "devDependencies": {
     "@changesets/changelog-github": "1.0.1",
