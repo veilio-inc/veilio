@@ -141,13 +141,6 @@ describe('placeholder-named links (R13)', () => {
 
   // Code review: links only along the path the tool names, from its own folder.
   it('a path is linked only where it leads: from its own folder, not beside every file of that name', async () => {
-    // --root moves the folder the test runner reads from; the guard follows
-    // the words as written, so the file is not found and nothing is linked.
-    const a = await pre('bash', {
-      command: 'npx vitest run --root gateway tests/__PKG__16.test.ts',
-    })
-    expect(a.kind).toBe('refuse')
-    expect(existsSync(join(root, 'gateway', 'tests', '__PKG__16.test.ts'))).toBe(false)
     const b = await pre('view', { path: 'packages/b/__PKG__30.ts' })
     expect(b.kind).toBe('allow')
     expect(isLink(join(root, 'packages', 'b', '__PKG__30.ts'))).toBe(true)
@@ -168,7 +161,6 @@ describe('placeholder-named links (R13)', () => {
       'find src -name __PKG__16.ts -delete',
       'find src/__PKG__16.ts -exec rm {} ;',
       'cat $(echo src/__PKG__16.ts)',
-      'cd src && cat __PKG__16.ts',
       'rm src/__PKG__16.ts',
       // Security review: flags of allowed commands that write or run, and
       // control operators the chain split does not see.
@@ -232,6 +224,54 @@ describe('placeholder-named links (R13)', () => {
       'npx vitest run src/__PKG__16.ts 2>&1 | tail -20',
     ])
       expect((await pre('bash', { command })).kind, command).toBe('allow')
+  })
+
+  // T022R2/R4: a placeholder path is followed from the folder the command
+  // names - a leading cd, or a test runner's --root, --dir or -C.
+  it('a placeholder path relative to the folder a leading cd or --root names is linked there', async () => {
+    for (const command of [
+      'cd gateway && npx vitest run tests/__PKG__16.test.ts',
+      'cd gateway; npx vitest run tests/__PKG__16.test.ts 2>&1 | tail -20',
+      'npx vitest run --root gateway tests/__PKG__16.test.ts',
+      'npx vitest run --root=gateway tests/__PKG__16.test.ts',
+    ]) {
+      expect((await pre('bash', { command })).kind, command).toBe('allow')
+      expect(isLink(join(root, 'gateway', 'tests', '__PKG__16.test.ts')), command).toBe(true)
+      rmSync(join(root, 'gateway', 'tests', '__PKG__16.test.ts'))
+    }
+    // T022R4: a cd into a masked folder, then a read of a masked file in it.
+    expect((await pre('bash', { command: 'cd lib/__PKG__9; cat __PKG__16.ts' })).kind).toBe('allow')
+    expect(readlinkSync(join(root, 'lib', '__PKG__9'))).toBe('vellumGate')
+    expect(readlinkSync(join(root, 'lib', 'vellumGate', '__PKG__16.ts'))).toBe('vellumExpiry.ts')
+    expect((await pre('bash', { command: 'cd src && cat __PKG__16.ts' })).kind).toBe('allow')
+  })
+
+  it('a cd that leaves the project, a built folder, or a raw-only file reached from --root is still refused', async () => {
+    for (const command of [
+      'cd .. && cat src/__PKG__16.ts',
+      `cd ${tmpdir()} && cat src/__PKG__16.ts`,
+      'cd $(echo gateway) && npx vitest run tests/__PKG__16.test.ts',
+      'cd $D && npx vitest run tests/__PKG__16.test.ts',
+      'cd gateway || npx vitest run tests/__PKG__16.test.ts',
+      'cd gateway && cd tests && cat __PKG__16.test.ts',
+      'npx vitest run --root keys ./__PKG__21',
+      'cd keys && cat __PKG__21',
+    ]) {
+      expect((await pre('bash', { command })).kind, command).toBe('refuse')
+      expect(existsSync(join(root, 'gateway', 'tests', '__PKG__16.test.ts')), command).toBe(false)
+      expect(existsSync(join(root, 'keys', '__PKG__21')), command).toBe(false)
+    }
+  })
+
+  // T022R1: a path sent back with placeholders only in the project's own path
+  // is judged as the root; the tool cannot open the masked spelling, so the
+  // refusal names the root as it is written.
+  it("a path whose placeholders are only in the project's own path names the root instead", async () => {
+    const masked = root.replace(basename(root), '__PKG__41')
+    const a = await pre('view', { path: `${masked}/src/__PKG__16.ts` })
+    expect(a.kind).toBe('refuse')
+    expect(reason(a)).toContain(root)
+    expect(reason(a)).not.toMatch(/outside the project/)
   })
 
   it('a shell command with a placeholder that names no file is still refused', async () => {
