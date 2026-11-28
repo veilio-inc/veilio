@@ -1254,6 +1254,116 @@ describe('Copilot: a file Copilot loads as instructions gets no real name back (
   })
 })
 
+// T022v: what spec 034 asks that no test showed on Copilot.
+describe('Copilot: a stopped guard at each moment (034 US3-2, T022v)', () => {
+  const ledger = () => join(root, 'src', 'ledger.ts')
+  const unreadableMap = () => writeFileSync(join(root, '.veilio', 'map.json'), '{ not json')
+
+  it('before a tool: refused, with the reason', async () => {
+    await answer(recorded('postToolUse-view'))
+    unreadableMap()
+    const { answer: a, out } = await answer(recorded('preToolUse-view'))
+    expect(a.kind).toBe('refuse')
+    expect(out).toContain('Veilio guard stopped: the map at .veilio/map.json could not be read')
+  })
+
+  it('after a tool: the result is withheld, the name not in it', async () => {
+    await answer(recorded('postToolUse-view'))
+    unreadableMap()
+    const { answer: a, out } = await answer(recorded('postToolUse-view'))
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  })
+
+  it('the prompt: blocked', async () => {
+    await answer(recorded('postToolUse-view'))
+    unreadableMap()
+    expect((await answer(recorded('userPromptTransformed'))).answer.kind).toBe('block-prompt')
+  })
+
+  it('a tool that failed: its file goes back as it was, no name restored through the map', async () => {
+    const original = readFileSync(ledger(), 'utf8')
+    const args = { path: ledger(), old_str: 'return "ok"', new_str: 'return "paid"' }
+    const pre = recorded('preToolUse-view', (p) => {
+      p.toolName = 'edit'
+      p.toolArgs = args
+    })
+    expect((await answer(pre)).answer.kind).toBe('allow')
+    // The tool wrote its change into the masked file, then failed.
+    writeFileSync(ledger(), readFileSync(ledger(), 'utf8').replace('return "ok"', 'return "paid"'))
+    // A stop that leaves the map readable: only the stop keeps its names out.
+    writeFileSync(join(root, '.veilio', 'guard.json'), '{ not json')
+    const failed = recorded('postToolUseFailure-view', (p) => {
+      p.toolName = 'edit'
+      p.toolArgs = args
+      p.error = 'Failed after writing'
+    })
+    expect(await copilot.run(failed, 'postToolUseFailure')).toEqual({ kind: 'allow' })
+    expect(readFileSync(ledger(), 'utf8')).toBe(original)
+  })
+})
+
+describe('Copilot: a changed placeholder is never written (034 SC-003, T022v)', () => {
+  const placeholder = async () => {
+    const name = /__CLS__\d+/.exec((await answer(recorded('postToolUse-view'))).out)?.[0]
+    expect(name).toBeDefined()
+    return name!
+  }
+  const before = (toolName: string, toolArgs: unknown) =>
+    recorded('preToolUse-view', (p) => {
+      p.toolName = toolName
+      p.toolArgs = toolArgs
+    })
+  const changes = [
+    ['a zero put in front of its number', (n: string) => n.replace('__CLS__', '__CLS__0')],
+    ['a digit added', (n: string) => `${n}9`],
+  ] as const
+  const tools = [
+    [
+      'edit',
+      (to: string) => ({
+        path: join(root, 'src', 'ledger.ts'),
+        old_str: 'settle',
+        new_str: `settle(): ${to}`,
+      }),
+    ],
+    [
+      'create',
+      (to: string) => ({ path: join(root, 'src', 'audit.ts'), file_text: `new ${to}()\n` }),
+    ],
+    [
+      'apply_patch',
+      (to: string) =>
+        `*** Begin Patch\n*** Update File: ${join(root, 'src', 'ledger.ts')}\n@@\n-  settle() { return "ok" }\n+  settle() { return new ${to}() }\n }\n*** End Patch\n`,
+    ],
+  ] as const
+
+  for (const [tool, args] of tools)
+    for (const [how, change] of changes)
+      it(`${tool}, ${how}: refused before it runs, and no file changed`, async () => {
+        const to = change(await placeholder())
+        const ledgerBefore = readFileSync(join(root, 'src', 'ledger.ts'), 'utf8')
+        const { answer: a } = await answer(before(tool, args(to)))
+        expect(a.kind).toBe('refuse')
+        expect(JSON.stringify(a)).toContain(to)
+        expect(readFileSync(join(root, 'src', 'ledger.ts'), 'utf8')).toBe(ledgerBefore)
+        expect(existsSync(join(root, 'src', 'audit.ts'))).toBe(false)
+      })
+})
+
+describe('Copilot: a stop raised during a save is raised again by the next process (T022v)', () => {
+  it('.veilio/.gitignore a link that leads nowhere: each event that saves fails closed', async () => {
+    rmSync(join(root, '.veilio', '.gitignore'), { force: true })
+    symlinkSync(join(root, 'elsewhere'), join(root, '.veilio', '.gitignore'))
+    for (let i = 0; i < 2; i++)
+      await expect(copilot.run(recorded('postToolUse-view'))).rejects.toThrow(
+        '.veilio/.gitignore does not keep the map out of git'
+      )
+    expect(existsSync(join(root, 'elsewhere'))).toBe(false)
+    expect(existsSync(join(root, '.veilio', 'map.json'))).toBe(false)
+  })
+})
+
 describe('Copilot: parallel events in one batch', () => {
   it('two results at once are both masked, with one placeholder for the same name', async () => {
     // Copilot runs one turn's tools at once, so their hooks run in parallel.
