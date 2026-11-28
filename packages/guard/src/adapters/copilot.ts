@@ -358,6 +358,9 @@ export function fileOfLine(line: string): string | null {
   return bare !== '' && bare !== '--' && looksLikePath(bare) ? bare : null
 }
 
+const SAVE_FAILED = 'Veilio could not save what this session must keep redacted.'
+const NO = new Set<Answer['kind']>(['refuse', 'withhold', 'block-prompt'])
+
 /** The fail-closed answer, with a reason. */
 function no(at: Moment, reason: string): Answer {
   if (at === 'before-tool') return { kind: 'refuse', reason }
@@ -541,7 +544,8 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       `Veilio could not read this session's state (${removed.reason}). Start a new Copilot session.`
     )
   g.destroyed.learn(removed.values)
-  g.rememberShown(loaded.state.shown ?? {})
+  const held = loaded.state
+  g.rememberShown(held.shown ?? {})
   const budget = g.invocation()
 
   // ...and one destroyed now is kept for the rest of the session. If that
@@ -560,340 +564,363 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       removedFile
     ).ok
 
-  if (at === 'prompt') {
-    if (unknownTextField(p, PROMPT_FIELDS) !== undefined) return no(at, FAILED)
-    const text = p.transformedPrompt as string
-    const state = g.index?.state
-    if (state === 'new' || state === 'indexing')
-      await g.indexProject(deadline, budget).catch(() => undefined)
-    const [scan] = g.learnTogether([text])
-    await g.learnRuleNames([text], budget)
-    const masked = g.applyText(text, 'prompt', scan, budget)
-    if (!keep()) return no(at, 'Veilio could not save what this session must keep redacted.')
-    return { kind: 'prompt', text: masked }
+  // T022p: what the event learned is kept however it ends, a withheld result
+  // included; a refusal stands, anything else is refused when it cannot be.
+  let kept: boolean
+  let answer: Answer
+  try {
+    answer = await toolEvent()
+  } finally {
+    kept = keep()
   }
+  return kept || NO.has(answer.kind) ? answer : no(at, SAVE_FAILED)
 
-  if (at === 'before-tool') {
-    if (SUBAGENT.has(tool)) return { kind: 'refuse', reason: NO_SUBAGENT }
-    if (unknownToolField(p) !== undefined) return no(at, FAILED)
-    // A path holding placeholders is followed to its real file (R13); the
-    // links it needs are made only once every check below has passed.
-    const named = placeholderPaths(tool, args, cwd)
-    const plans: Plan[] = []
-    for (const word of named) {
-      const walk = await resolvePlaceholders(word, cwd, (seg) => {
-        const r = g.restoreWritten(seg, '')
-        return 'deny' in r ? null : r.text
-      })
-      if ('deny' in walk) return { kind: 'refuse', reason: `Veilio refused this: ${walk.deny}.` }
-      // Raw-only is judged by the core check below, on the restored path's real file.
-      plans.push(...walk.plan)
+  async function toolEvent(): Promise<Answer> {
+    if (at === 'prompt') {
+      if (unknownTextField(p, PROMPT_FIELDS) !== undefined) return no(at, FAILED)
+      const text = p.transformedPrompt as string
+      const state = g.index?.state
+      if (state === 'new' || state === 'indexing')
+        await g.indexProject(deadline, budget).catch(() => undefined)
+      const [scan] = g.learnTogether([text])
+      await g.learnRuleNames([text], budget)
+      const masked = g.applyText(text, 'prompt', scan, budget)
+      return { kind: 'prompt', text: masked }
     }
-    if (named.length && tool === 'bash') {
-      const why = shellRefusal(String((args as Payload | null)?.command ?? ''))
-      if (why)
-        return { kind: 'refuse', reason: `Veilio refused this: ${why}. Ask the user to run it.` }
-    }
-    if (tool === 'apply_patch' && typeof args === 'string' && patchMovesPlaceholder(args))
-      return {
-        kind: 'refuse',
-        reason:
-          'Veilio cannot delete or rename a file by its placeholder name; ask the user to do it.',
+
+    if (at === 'before-tool') {
+      if (SUBAGENT.has(tool)) return { kind: 'refuse', reason: NO_SUBAGENT }
+      if (unknownToolField(p) !== undefined) return no(at, FAILED)
+      // A path holding placeholders is followed to its real file (R13); the
+      // links it needs are made only once every check below has passed.
+      const named = placeholderPaths(tool, args, cwd)
+      const plans: Plan[] = []
+      for (const word of named) {
+        const walk = await resolvePlaceholders(word, cwd, (seg) => {
+          const r = g.restoreWritten(seg, '')
+          return 'deny' in r ? null : r.text
+        })
+        if ('deny' in walk) return { kind: 'refuse', reason: `Veilio refused this: ${walk.deny}.` }
+        // Raw-only is judged by the core check below, on the restored path's real file.
+        plans.push(...walk.plan)
       }
-    const link = async (): Promise<{ made: Plan[] } | { deny: string }> =>
-      plans.length ? makeLinks(plans, { root: g.root, dir: linksDir }) : { made: [] }
-    const events = eventsOf(tool, args, cwd)
-    if (events === null)
-      return {
-        kind: 'refuse',
-        reason: 'Veilio refused this: its arguments are not in a form it can check.',
+      if (named.length && tool === 'bash') {
+        const why = shellRefusal(String((args as Payload | null)?.command ?? ''))
+        if (why)
+          return { kind: 'refuse', reason: `Veilio refused this: ${why}. Ask the user to run it.` }
       }
-    for (const event of events) {
-      const checked = await g.beforeTool(event, budget)
-      if ('deny' in checked) return { kind: 'refuse', reason: checked.deny }
-    }
-    const writes = writtenPaths(tool, args, cwd)
-    // A patch whose files cannot be named was checked against none of them;
-    // one that names no file at all likewise (T022y4).
-    if ((writes === null || writes.length === 0) && tool === 'apply_patch')
-      return {
-        kind: 'refuse',
-        reason: 'Veilio refused this patch: it cannot tell which files it writes.',
-      }
-    // An edit or a create likewise (T022x): neither is recorded, and one that
-    // names its file another way than `path` was checked against no file.
-    if (writes === null && (tool === 'edit' || tool === 'create'))
-      return {
-        kind: 'refuse',
-        reason: 'Veilio refused this edit: it cannot tell which file it writes.',
-      }
-    if (writes === null) {
-      // The files it writes cannot be named, so they could not be restored:
-      // with a placeholder in it, it would write the placeholder (R11).
-      // A shell command's placeholders were all linked above (R13), or it was refused.
-      if (
-        tool !== 'bash' &&
-        PLACEHOLDER.test(typeof args === 'string' ? args : JSON.stringify(args ?? null))
-      )
+      if (tool === 'apply_patch' && typeof args === 'string' && patchMovesPlaceholder(args))
         return {
           kind: 'refuse',
           reason:
-            'Veilio refused this: it holds a placeholder, and on Copilot the real name cannot be put into a command or a tool it cannot follow. Ask the user to run it.',
+            'Veilio cannot delete or rename a file by its placeholder name; ask the user to do it.',
         }
-      const linked = await link()
-      if ('deny' in linked)
-        return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
-      return { kind: 'allow' }
-    }
-    if (writes.length > 0) {
-      // Only a file in the project is masked and restored (code review).
-      if (!(await inProject(new Map(writes.map((w) => [w, { original: null, baseline: null }])))))
+      const link = async (): Promise<{ made: Plan[] } | { deny: string }> =>
+        plans.length ? makeLinks(plans, { root: g.root, dir: linksDir }) : { made: [] }
+      const events = eventsOf(tool, args, cwd)
+      if (events === null)
         return {
           kind: 'refuse',
-          reason:
-            'Veilio refused this edit: it writes a file outside the project, which Veilio cannot restore.',
+          reason: 'Veilio refused this: its arguments are not in a form it can check.',
         }
-      // No real name goes into a file Copilot loads unmasked (T022y6); the
-      // restore's own check holds the same line for what the arguments do not show.
-      const written = typeof args === 'string' ? args : JSON.stringify(args ?? null)
-      for (const path of writes)
+      for (const event of events) {
+        const checked = await g.beforeTool(event, budget)
+        if ('deny' in checked) return { kind: 'refuse', reason: checked.deny }
+      }
+      const writes = writtenPaths(tool, args, cwd)
+      // A patch whose files cannot be named was checked against none of them;
+      // one that names no file at all likewise (T022y4).
+      if ((writes === null || writes.length === 0) && tool === 'apply_patch')
+        return {
+          kind: 'refuse',
+          reason: 'Veilio refused this patch: it cannot tell which files it writes.',
+        }
+      // An edit or a create likewise (T022x): neither is recorded, and one that
+      // names its file another way than `path` was checked against no file.
+      if (writes === null && (tool === 'edit' || tool === 'create'))
+        return {
+          kind: 'refuse',
+          reason: 'Veilio refused this edit: it cannot tell which file it writes.',
+        }
+      if (writes === null) {
+        // The files it writes cannot be named, so they could not be restored:
+        // with a placeholder in it, it would write the placeholder (R11).
+        // A shell command's placeholders were all linked above (R13), or it was refused.
         if (
-          (await instructionFile(path)) &&
-          gains(written, await readFile(path, 'utf8').catch(() => ''))
+          tool !== 'bash' &&
+          PLACEHOLDER.test(typeof args === 'string' ? args : JSON.stringify(args ?? null))
         )
           return {
             kind: 'refuse',
-            reason: `Veilio refused this edit: ${NO_NAME_IN_INSTRUCTIONS}; leave the placeholder out or ask the user to write it.`,
+            reason:
+              'Veilio refused this: it holds a placeholder, and on Copilot the real name cannot be put into a command or a tool it cannot follow. Ask the user to run it.',
           }
-      // Every check passed: the links (R13), then the files masked for the tool.
+        const linked = await link()
+        if ('deny' in linked)
+          return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
+        return { kind: 'allow' }
+      }
+      if (writes.length > 0) {
+        // Only a file in the project is masked and restored (code review).
+        if (!(await inProject(new Map(writes.map((w) => [w, { original: null, baseline: null }])))))
+          return {
+            kind: 'refuse',
+            reason:
+              'Veilio refused this edit: it writes a file outside the project, which Veilio cannot restore.',
+          }
+        // No real name goes into a file Copilot loads unmasked (T022y6); the
+        // restore's own check holds the same line for what the arguments do not show.
+        const written = typeof args === 'string' ? args : JSON.stringify(args ?? null)
+        for (const path of writes)
+          if (
+            (await instructionFile(path)) &&
+            gains(written, await readFile(path, 'utf8').catch(() => ''))
+          )
+            return {
+              kind: 'refuse',
+              reason: `Veilio refused this edit: ${NO_NAME_IN_INSTRUCTIONS}; leave the placeholder out or ask the user to write it.`,
+            }
+        // Every check passed: the links (R13), then the files masked for the tool.
+        const linked = await link()
+        if ('deny' in linked)
+          return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
+        const made = linked.made
+        // The edit's text matches the file as the model saw it: masked (R11).
+        let stashed: Awaited<ReturnType<typeof stashBefore>>
+        try {
+          stashed = await stashBefore(writes, stash, (path, text) =>
+            g.maskForEdit(path, text, deadline, budget)
+          )
+        } catch (err) {
+          // stashBefore undoes its own work when cut short (security review).
+          await unmakeLinks(made, { root: g.root, dir: linksDir })
+          return {
+            kind: 'refuse',
+            reason: `Veilio refused this edit: ${err instanceof Error ? err.message : 'its files could not be prepared'}.`,
+          }
+        }
+        // Masking may have destroyed a credential: kept for the rest of the
+        // session, or the tool does not run (security review).
+        if (!keep()) {
+          // Refused, so the tool will not run: its files go back now.
+          await restoreOnDisk(stashed, putBack)
+          await dropStash(stash)
+          await unmakeLinks(made, { root: g.root, dir: linksDir })
+          return {
+            kind: 'refuse',
+            reason: SAVE_FAILED,
+          }
+        }
+        return { kind: 'allow' }
+      }
       const linked = await link()
       if ('deny' in linked)
         return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
-      const made = linked.made
-      // The edit's text matches the file as the model saw it: masked (R11).
-      let stashed: Awaited<ReturnType<typeof stashBefore>>
-      try {
-        stashed = await stashBefore(writes, stash, (path, text) =>
-          g.maskForEdit(path, text, deadline, budget)
-        )
-      } catch (err) {
-        // stashBefore undoes its own work when cut short (security review).
-        await unmakeLinks(made, { root: g.root, dir: linksDir })
-        return {
-          kind: 'refuse',
-          reason: `Veilio refused this edit: ${err instanceof Error ? err.message : 'its files could not be prepared'}.`,
-        }
-      }
-      // Masking may have destroyed a credential: kept for the rest of the
-      // session, or the tool does not run (security review).
-      if (!keep()) {
-        // Refused, so the tool will not run: its files go back now.
-        await restoreOnDisk(stashed, putBack)
-        await dropStash(stash)
-        await unmakeLinks(made, { root: g.root, dir: linksDir })
-        return {
-          kind: 'refuse',
-          reason: 'Veilio could not save what this session must keep redacted.',
-        }
-      }
       return { kind: 'allow' }
     }
-    const linked = await link()
-    if ('deny' in linked) return { kind: 'refuse', reason: `Veilio refused this: ${linked.deny}.` }
-    return { kind: 'allow' }
-  }
 
-  // After the tool.
-  const result = (p.toolResult ?? {}) as Payload
-  // Without its arguments the call cannot be read as any tool's (T022m).
-  if (
-    !('toolArgs' in p) ||
-    unknownToolField(p) !== undefined ||
-    unknownTextField(result, RESULT_FIELDS) !== undefined
-  )
-    return no(at, FAILED)
-  const text = result.textResultForLlm
-  if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
-  const writes = writtenPaths(tool, args, cwd)
-  // The session's links, read once ([] when the folder is absent). A tool
-  // that replaced one with its own file: back onto the real file, only
-  // through the strict restore.
-  const links = await readLinks(linksDir)
-  // The stash of this call's files, read once: the relink and the restore
-  // below both judge a file against its own original.
-  const before = writes && writes.length > 0 ? await readStash(stash) : null
-  const relinked = links.length
-    ? await relinkReplaced(links, (link, t) =>
-        restoreText(
-          link,
-          t,
-          before?.get(link) ?? { original: null, baseline: null },
-          restoreCheck(loaded.state)
+    // After the tool.
+    const result = (p.toolResult ?? {}) as Payload
+    // Without its arguments the call cannot be read as any tool's (T022m).
+    if (
+      !('toolArgs' in p) ||
+      unknownToolField(p) !== undefined ||
+      unknownTextField(result, RESULT_FIELDS) !== undefined
+    )
+      return no(at, FAILED)
+    const text = result.textResultForLlm
+    if (typeof text !== 'string') return no(at, 'Veilio withheld this result: it is not text.')
+    const writes = writtenPaths(tool, args, cwd)
+    // The session's links, read once ([] when the folder is absent). A tool
+    // that replaced one with its own file: back onto the real file, only
+    // through the strict restore.
+    const links = await readLinks(linksDir)
+    // The stash of this call's files, read once: the relink and the restore
+    // below both judge a file against its own original.
+    const before = writes && writes.length > 0 ? await readStash(stash) : null
+    const relinked = links.length
+      ? await relinkReplaced(links, (link, t) =>
+          restoreText(
+            link,
+            t,
+            before?.get(link) ?? { original: null, baseline: null },
+            restoreCheck(held)
+          )
         )
-      )
-    : []
-  let notes: string[] = relinked.map(
-    (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
-  )
-  let restored = false
-  if (writes && writes.length > 0) {
-    if (!before || !(await inProject(before)))
-      return no(
-        at,
-        'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'
-      )
-    const r = await restoreOnDisk(before, restoreCheck(loaded.state))
-    // Only once every file is done: a restore cut short is finished at the turn's end.
-    await dropStash(stash)
-    restored = true
-    notes = [
-      ...notes,
-      ...r.putBack.map(
-        (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
-      ),
-    ]
-  }
-  // A search whose paths could not be read (refused before it ran, unless
-  // the hook failed open) is still masked as a search, not as shell output.
-  const events =
-    eventsOf(tool, args, cwd) ??
-    (SEARCH.has(tool)
-      ? [{ tool: 'Grep', pattern: (args as Payload | null)?.pattern, path: cwd }]
-      : [])
-  const known = KNOWN.has(tool)
-  let masked: string
-  if (tool === 'view' && events[0]) {
-    const path = String(events[0].file_path)
-    const lines = text.split('\n').length
-    const out = await g.afterTool(
-      'Read',
-      events[0],
-      {
-        result: {
-          type: 'text',
-          file: { filePath: path, content: text, numLines: lines, startLine: 1, totalLines: lines },
+      : []
+    let notes: string[] = relinked.map(
+      (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
+    )
+    let restored = false
+    if (writes && writes.length > 0) {
+      if (!before || !(await inProject(before)))
+        return no(
+          at,
+          'Veilio withheld this result: it has no record of the files from before the tool ran, so it could not restore them. They may hold placeholders.'
+        )
+      const r = await restoreOnDisk(before, restoreCheck(held))
+      // Only once every file is done: a restore cut short is finished at the turn's end.
+      await dropStash(stash)
+      restored = true
+      notes = [
+        ...notes,
+        ...r.putBack.map(
+          (x) => `Veilio put ${x.path} back as it was; it was not written: ${x.reason}`
+        ),
+      ]
+    }
+    // A search whose paths could not be read (refused before it ran, unless
+    // the hook failed open) is still masked as a search, not as shell output.
+    const events =
+      eventsOf(tool, args, cwd) ??
+      (SEARCH.has(tool)
+        ? [{ tool: 'Grep', pattern: (args as Payload | null)?.pattern, path: cwd }]
+        : [])
+    const known = KNOWN.has(tool)
+    let masked: string
+    if (tool === 'view' && events[0]) {
+      const path = String(events[0].file_path)
+      const lines = text.split('\n').length
+      const out = await g.afterTool(
+        'Read',
+        events[0],
+        {
+          result: {
+            type: 'text',
+            file: {
+              filePath: path,
+              content: text,
+              numLines: lines,
+              startLine: 1,
+              totalLines: lines,
+            },
+          },
         },
-      },
-      deadline,
-      budget
-    )
-    if ('deny' in out) return { kind: 'withhold', reason: out.deny }
-    masked = String((out.result as { file?: { content?: unknown } })?.file?.content ?? '')
-  } else if (known) {
-    const event = events[0] ?? { tool: 'Bash', command: '' }
-    let shown = text
-    if (SEARCH.has(tool) || tool === 'glob') {
-      // Copilot returns matches as one text, so a line naming a raw-only file
-      // is dropped here, as the guard drops it from Claude Code's (code review).
-      const kept: string[] = []
-      let dropped = 0
-      // Each line names its file (path:N:text, path-N-text, path:N, a bare
-      // path), or follows the last heading (rg's heading mode). Failing closed
-      // (security reviews): a raw-only path starts a dropped block whether or
-      // not it is on disk; in heading mode a block ends only at a blank line,
-      // so a content line that looks like a path cannot end it; a numbered
-      // line never changes the file; any line naming a raw-only path is
-      // dropped whatever block it is in.
-      const abs = (path: string) => (isAbsolute(path) ? path : resolve(cwd, path))
-      const rawOnly = new Map<string, Promise<boolean>>()
-      const onDisk = new Map<string, Promise<boolean>>()
-      const isRaw = (p: string) => {
-        const a = abs(p)
-        if (!rawOnly.has(a)) rawOnly.set(a, g.isRawOnlyPath(a))
-        return rawOnly.get(a)!
-      }
-      const exists = (p: string) => {
-        const a = abs(p)
-        if (!onDisk.has(a)) onDisk.set(a, nodeIO.exists(a))
-        return onDisk.get(a)!
-      }
-      let inRawOnly = false
-      let headings = false
-      let boundary = true
-      // A line listing a link (R13) beside the same line for its real file is
-      // the same match twice: the link's is dropped.
-      const linkTo = linkMap(links)
-      const lines = new Set(text.split('\n'))
-      const twin = (line: string) => {
-        const path = fileOfLine(line.trim())
-        const real = path === null ? undefined : linkTo.get(abs(path))
-        if (real === undefined) return false
-        return lines.has(line.replace(path!, isAbsolute(path!) ? real : relative(cwd, real)))
-      }
-      // A twin heading (rg heading mode) drops its whole block, to the next blank line.
-      let twinBlock = false
-      for (const line of text.split('\n')) {
-        if (twinBlock && line.trim() !== '') continue
-        twinBlock = false
-        if (twin(line)) {
-          twinBlock = SEARCH.has(tool) && fileOfLine(line.trim()) === line.trim()
-          continue
+        deadline,
+        budget
+      )
+      if ('deny' in out) return { kind: 'withhold', reason: out.deny }
+      masked = String((out.result as { file?: { content?: unknown } })?.file?.content ?? '')
+    } else if (known) {
+      const event = events[0] ?? { tool: 'Bash', command: '' }
+      let shown = text
+      if (SEARCH.has(tool) || tool === 'glob') {
+        // Copilot returns matches as one text, so a line naming a raw-only file
+        // is dropped here, as the guard drops it from Claude Code's (code review).
+        const kept: string[] = []
+        let dropped = 0
+        // Each line names its file (path:N:text, path-N-text, path:N, a bare
+        // path), or follows the last heading (rg's heading mode). Failing closed
+        // (security reviews): a raw-only path starts a dropped block whether or
+        // not it is on disk; in heading mode a block ends only at a blank line,
+        // so a content line that looks like a path cannot end it; a numbered
+        // line never changes the file; any line naming a raw-only path is
+        // dropped whatever block it is in.
+        const abs = (path: string) => (isAbsolute(path) ? path : resolve(cwd, path))
+        const rawOnly = new Map<string, Promise<boolean>>()
+        const onDisk = new Map<string, Promise<boolean>>()
+        const isRaw = (p: string) => {
+          const a = abs(p)
+          if (!rawOnly.has(a)) rawOnly.set(a, g.isRawOnlyPath(a))
+          return rawOnly.get(a)!
         }
-        if (Date.now() > deadline)
-          return {
-            kind: 'withhold',
-            reason: 'Veilio withheld a search result it could not check in time.',
+        const exists = (p: string) => {
+          const a = abs(p)
+          if (!onDisk.has(a)) onDisk.set(a, nodeIO.exists(a))
+          return onDisk.get(a)!
+        }
+        let inRawOnly = false
+        let headings = false
+        let boundary = true
+        // A line listing a link (R13) beside the same line for its real file is
+        // the same match twice: the link's is dropped.
+        const linkTo = linkMap(links)
+        const lines = new Set(text.split('\n'))
+        const twin = (line: string) => {
+          const path = fileOfLine(line.trim())
+          const real = path === null ? undefined : linkTo.get(abs(path))
+          if (real === undefined) return false
+          return lines.has(line.replace(path!, isAbsolute(path!) ? real : relative(cwd, real)))
+        }
+        // A twin heading (rg heading mode) drops its whole block, to the next blank line.
+        let twinBlock = false
+        for (const line of text.split('\n')) {
+          if (twinBlock && line.trim() !== '') continue
+          twinBlock = false
+          if (twin(line)) {
+            twinBlock = SEARCH.has(tool) && fileOfLine(line.trim()) === line.trim()
+            continue
           }
-        if (line.trim() === '' || line === '--') {
-          if (line.trim() === '') boundary = true
-          kept.push(line)
-          continue
-        }
-        const bare = line.trim()
-        const isHeading = SEARCH.has(tool) && fileOfLine(bare) === bare
-        if (isHeading) headings = true
-        const path = isHeading ? bare : /^\d+[:-]/.test(line) ? null : fileOfLine(line)
-        if (tool === 'glob') inRawOnly = false
-        if (path !== null) {
-          if (await isRaw(path)) inRawOnly = true
-          else if ((!inRawOnly || boundary || !headings) && (await exists(path))) inRawOnly = false
-        }
-        boundary = false
-        let named = false
-        for (const word of line.split(/[\s:'"=]+/))
-          if (/[/.]/.test(word) && (await isRaw(word))) {
-            named = true
-            break
+          if (Date.now() > deadline)
+            return {
+              kind: 'withhold',
+              reason: 'Veilio withheld a search result it could not check in time.',
+            }
+          if (line.trim() === '' || line === '--') {
+            if (line.trim() === '') boundary = true
+            kept.push(line)
+            continue
           }
-        if (inRawOnly || named) dropped++
-        else kept.push(line)
+          const bare = line.trim()
+          const isHeading = SEARCH.has(tool) && fileOfLine(bare) === bare
+          if (isHeading) headings = true
+          const path = isHeading ? bare : /^\d+[:-]/.test(line) ? null : fileOfLine(line)
+          if (tool === 'glob') inRawOnly = false
+          if (path !== null) {
+            if (await isRaw(path)) inRawOnly = true
+            else if ((!inRawOnly || boundary || !headings) && (await exists(path)))
+              inRawOnly = false
+          }
+          boundary = false
+          let named = false
+          for (const word of line.split(/[\s:'"=]+/))
+            if (/[/.]/.test(word) && (await isRaw(word))) {
+              named = true
+              break
+            }
+          if (inRawOnly || named) dropped++
+          else kept.push(line)
+        }
+        shown = kept.join('\n')
+        if (dropped)
+          notes.push(`Veilio removed ${dropped} line(s) from files it keeps from the model.`)
       }
-      shown = kept.join('\n')
-      if (dropped)
-        notes.push(`Veilio removed ${dropped} line(s) from files it keeps from the model.`)
+      // An rg result in content mode is handed over as the Grep tool's own, so
+      // the core reads its lines as their files' text (spec 074 pass 2; T022j).
+      // One path is the event's; several are none, or the first would be read
+      // as the one file searched.
+      const content = SEARCH.has(tool) && event.output_mode === 'content'
+      // The shell's output likewise, as the Bash tool's stdout: one plain grep
+      // or rg is read as its files' text unless its own command moved the shell
+      // first. No earlier call has: a cd does not outlive its call on Copilot
+      // (live/copilot.md, 2026-11-25), and each event is a new guard.
+      const field = content ? 'content' : tool === 'bash' ? 'stdout' : null
+      const out = await g.afterTool(
+        event.tool,
+        content && events.filter((e) => e.tool === 'Grep').length > 1
+          ? { ...event, path: undefined }
+          : event,
+        {
+          result: content
+            ? { mode: 'content', content: shown }
+            : field
+              ? { [field]: shown }
+              : shown,
+        },
+        deadline,
+        budget
+      )
+      if ('deny' in out) return { kind: 'withhold', reason: out.deny }
+      masked = String(field ? (out.result as Record<string, unknown>)[field] : out.result)
+    } else {
+      return {
+        kind: 'withhold',
+        reason: `Veilio withheld the result of ${tool || 'a tool'}: a tool it does not know.`,
+      }
     }
-    // An rg result in content mode is handed over as the Grep tool's own, so
-    // the core reads its lines as their files' text (spec 074 pass 2; T022j).
-    // One path is the event's; several are none, or the first would be read
-    // as the one file searched.
-    const content = SEARCH.has(tool) && event.output_mode === 'content'
-    // The shell's output likewise, as the Bash tool's stdout: one plain grep
-    // or rg is read as its files' text unless its own command moved the shell
-    // first. No earlier call has: a cd does not outlive its call on Copilot
-    // (live/copilot.md, 2026-11-25), and each event is a new guard.
-    const field = content ? 'content' : tool === 'bash' ? 'stdout' : null
-    const out = await g.afterTool(
-      event.tool,
-      content && events.filter((e) => e.tool === 'Grep').length > 1
-        ? { ...event, path: undefined }
-        : event,
-      {
-        result: content ? { mode: 'content', content: shown } : field ? { [field]: shown } : shown,
-      },
-      deadline,
-      budget
-    )
-    if ('deny' in out) return { kind: 'withhold', reason: out.deny }
-    masked = String(field ? (out.result as Record<string, unknown>)[field] : out.result)
-  } else {
-    return {
-      kind: 'withhold',
-      reason: `Veilio withheld the result of ${tool || 'a tool'}: a tool it does not know.`,
-    }
+    if (notes.length) masked += `\n${g.applyText(notes.join('\n'), 'result', undefined, budget)}`
+    return restored && writes
+      ? { kind: 'restore-on-disk', paths: writes, text: masked }
+      : { kind: 'replace-result', text: masked }
   }
-  if (notes.length) masked += `\n${g.applyText(notes.join('\n'), 'result', undefined, budget)}`
-  if (!keep()) return no(at, 'Veilio could not save what this session must keep redacted.')
-  return restored && writes
-    ? { kind: 'restore-on-disk', paths: writes, text: masked }
-    : { kind: 'replace-result', text: masked }
 }
