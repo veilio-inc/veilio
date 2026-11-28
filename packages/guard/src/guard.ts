@@ -59,6 +59,7 @@ import {
   newCost,
   isTextScript,
   parseShell,
+  leadingCd,
   restoreRefusal,
   spend,
   type Cost,
@@ -1640,12 +1641,17 @@ export class Guard {
     budget: RuleBudget
   ): MaskContext {
     const rules = this.rules.rules
-    if (!this.index) return { ...NO_CONTEXT, language, kind, rules, budget }
+    // The root as written, and with or without macOS's /private (T022R1).
+    const roots = this.root
+      ? [this.root, this.root.replace(/^\/private(?=\/)/, ''), `/private${this.root}`]
+      : []
+    if (!this.index) return { ...NO_CONTEXT, language, kind, rules, budget, roots }
     return {
       language,
       kind,
       rules,
       budget,
+      roots,
       projectLanguages: this.index.languages,
       // Less every name the project declares anywhere (spec 050 data-model).
       // Only once every file is indexed: before that, a name imported here may
@@ -1796,6 +1802,20 @@ export class Guard {
     if (cdIntoRawOnly(rel(dir), rawDirs)) return true
     const real = await this.io.realPath(dir)
     return real !== undefined && cdIntoRawOnly(rel(normalisePath(real)), rawDirs)
+  }
+  /** Whether a cd to `target` lands in the project (its root included) from
+   *  every directory the shell may be in, by the real path (069 T022R2). */
+  private async landsInProject(target: string): Promise<boolean> {
+    const realRoot = normalisePath((await this.io.realPath(this.root)) ?? this.root)
+    const starts: (string | null)[] = this.dirs.dirs.length ? [...this.dirs.dirs] : [this.cwd]
+    for (const start of starts) {
+      const dir = this.moved(start, target)
+      const real = dir === null ? undefined : await this.io.realPath(dir)
+      if (real === undefined) return false
+      const r = normalisePath(real)
+      if (r !== realRoot && !r.startsWith(`${realRoot}/`)) return false
+    }
+    return true
   }
   /** Windows, as the host says; undefined: the engine reads the platform. */
   private windows: boolean | undefined
@@ -2655,10 +2675,13 @@ export class Guard {
     // the real name or send it off the machine.
     if (policy.command && resolved.size > 0) {
       const command = e[policy.command]
-      const why = restoreRefusal(
-        typeof command === 'string' ? command : '',
-        e.tool === 'PowerShell' ? 'PowerShell' : 'Bash'
-      )
+      const text = typeof command === 'string' ? command : ''
+      // 069 T022R2/R4: a leading cd, its target restored, judged on where it
+      // really lands.
+      const lead = leadingCd(text)
+      const cdInside =
+        lead !== null && (await this.landsInProject(restoreArgs(lead.dir, restorable).text))
+      const why = restoreRefusal(text, e.tool === 'PowerShell' ? 'PowerShell' : 'Bash', cdInside)
       if (why) return this.deny(why)
     }
     return { args }

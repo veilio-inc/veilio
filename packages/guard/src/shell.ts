@@ -262,35 +262,88 @@ function unsafeWord(program: string, word: string): boolean {
   return false
 }
 
+// 069 T022R3 (strings-draft R3a, R3b; pending approval): refusals that say
+// what works instead, one wording for Claude Code's restore and Copilot's links.
+/** After a word that is not a path (a class name, a test filter, a glob). */
+export const NOT_A_PATH =
+  "is not a path to a file. On Copilot a placeholder works only in a file's path, not in a class name, a test filter or a pattern. Name the test file by its placeholder path, or run the module's whole test run (for example `mvn test`)"
+export const GIT_WITH_NO_PATH =
+  'git diff and git status take no placeholder path. Run `git diff` or `git status` with no path instead: their output is masked, so you see the same placeholders there'
+// Copilot cannot run what was refused; the user can.
+const ASK = '. Ask the user to run it'
+
+/** A command that starts `cd D &&` or `cd D;` (or is only `cd D`), with D
+ *  one plain word: D and what runs after it (069 T022R2). A built D
+ *  (`$(…)`, a variable, a glob), `||`, a pipe or any other form: null. */
+export function leadingCd(command: string): { dir: string; rest: string } | null {
+  const first = splitChain(command)?.[0]
+  if (first === undefined || shellExpands(first) || CONTROL.test(first)) return null
+  const words = shellWords(first)
+  if (words?.length !== 2 || words[0] !== 'cd' || /^[-~]/.test(words[1]!)) return null
+  const at = first.length
+  const sep = command[at]
+  const skip = sep === undefined ? 0 : sep === ';' ? 1 : command.startsWith('&&', at) ? 2 : -1
+  return skip === -1 ? null : { dir: words[1]!, rest: command.slice(at + skip) }
+}
+
 /** Why a shell command naming a file by its placeholder may not run, or null
- *  when it only reads or tests. `2>&1` is not a write. */
-export function shellRefusal(command: string): string | null {
+ *  when it only reads or tests. `2>&1` is not a write. A leading `cd D` is
+ *  judged by the caller (whether D is in the project); what follows it here. */
+export function shellRefusal(command: string, afterCd = false): string | null {
+  // One leading cd only: a cd after it is judged as any other program.
+  const lead = afterCd ? null : leadingCd(command)
+  if (lead) return lead.rest.trim() === '' ? null : shellRefusal(lead.rest, true)
   // `2>&1` only as itself: `>&1out` writes a file.
   const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
   if (shellExpands(c))
-    return 'a command that names a file by its placeholder may only read or test it: no variables, globs or other expansions'
+    return (
+      'a command that names a file by its placeholder may only read or test it: no variables, globs or other expansions' +
+      ASK
+    )
   if (CONTROL.test(c))
-    return 'a command that names a file by its placeholder may only read or test it: no subshell, background job, heredoc or second line'
+    return (
+      'a command that names a file by its placeholder may only read or test it: no subshell, background job, heredoc or second line' +
+      ASK
+    )
   const chain = splitChain(c)
   if (chain === null)
-    return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
+    return (
+      'a command that names a file by its placeholder may only read or test it: its quotes do not close' +
+      ASK
+    )
   if (WRITES_OR_RUNS.test(c) || chain.some((x) => UNSAFE_FLAGS.test(x.trim())))
-    return 'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code'
+    return (
+      'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code' +
+      ASK
+    )
   for (const part of chain) {
     const words = shellWords(part)
     if (words === null)
-      return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
+      return (
+        'a command that names a file by its placeholder may only read or test it: its quotes do not close' +
+        ASK
+      )
     const program = words[0] ?? ''
     if (words.slice(1).some((w) => unsafeWord(program, w)))
-      return `a command that names a file by its placeholder may only read or test it, and ${program} is given an option that writes or runs`
+      return (
+        `a command that names a file by its placeholder may only read or test it, and ${program} is given an option that writes or runs` +
+        ASK
+      )
     // node --test takes paths only: its options load or run code.
     if (
       program === 'node' &&
       (words[1] !== '--test' || words.slice(2).some((w) => w.startsWith('-')))
     )
-      return 'a command that names a file by its placeholder may only read or test it: node --test takes paths only'
+      return (
+        'a command that names a file by its placeholder may only read or test it: node --test takes paths only' +
+        ASK
+      )
+    if (program === 'git' && (words[1] === 'diff' || words[1] === 'status')) return GIT_WITH_NO_PATH
     if (words.length > 0 && !readsOrTests(words))
-      return `a command that names a file by its placeholder may only read or test it, and ${words[0]} is not one of those`
+      return (
+        `a command that names a file by its placeholder may only read or test it, and ${words[0]} is not one of those` +
+        ASK
+      )
   }
   return null
 }
@@ -371,9 +424,17 @@ const SYNTAX = (what: string) =>
 /** Why a placeholder may not be put back into this command (the reason a
  *  refusal states, spec 078 strings.md #1-#7), or null when it only reads
  *  files or runs tests. `tool` is Claude Code's shell tool. */
-export function restoreRefusal(command: string, tool: 'Bash' | 'PowerShell'): string | null {
+export function restoreRefusal(
+  command: string,
+  tool: 'Bash' | 'PowerShell',
+  cdInside = false
+): string | null {
   if (tool === 'PowerShell')
     return 'PowerShell commands get no real names back yet. Use the Read, Edit, Write or Grep tool'
+  // 069 T022R2/R4: a leading cd that the caller found lands in the project;
+  // what follows it is judged as any command, and a cd in it is refused.
+  const lead = cdInside ? leadingCd(command) : null
+  if (lead) return lead.rest.trim() === '' ? null : restoreRefusal(lead.rest, tool)
   const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
   const chain = splitChain(c)
   const parts = chain?.map((p) => shellWords(p)) ?? null
@@ -405,6 +466,7 @@ export function restoreRefusal(command: string, tool: 'Bash' | 'PowerShell'): st
   if (shellExpands(c)) return SYNTAX('a variable, a glob or another expansion')
   if (/[>`]|\btee\b/.test(bare)) return SYNTAX('a redirection or tee')
   for (const w of words) {
+    if (w[0] === 'git' && (w[1] === 'diff' || w[1] === 'status')) return GIT_WITH_NO_PATH
     if (w.length > 0 && !readsOrTests(w))
       return `${READS}, and \`${w[0]}\` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path`
   }

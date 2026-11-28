@@ -36,14 +36,6 @@ export async function buildProjectIndex(
   await g.load(cwd, home)
   if (g.state === 'stopped')
     return { root: g.root, state: 'stopped', files: 0, stopped: g.stoppedReason, saved: false }
-  if (g.state === 'off')
-    return {
-      root: g.root,
-      state: 'off',
-      files: 0,
-      stopped: "the guard is turned off in this project's Veilio settings",
-      saved: false,
-    }
   await g.indexProject(Number.POSITIVE_INFINITY)
   return {
     root: g.root,

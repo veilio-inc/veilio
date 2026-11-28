@@ -28,6 +28,13 @@ import {
   splitChain,
 } from '../src/placeholder-links.ts'
 import { useHome } from './fixtures/temp-home.ts'
+import {
+  GIT_WITH_NO_PATH,
+  NOT_A_PATH,
+  restoreRefusal,
+  shellRefusal as coreShellRefusal,
+  splitChain as coreSplitChain,
+} from '../src/shell.ts'
 
 // Spec 069 research R13: on Copilot the guard cannot put a real name into a
 // tool's arguments (R11), so a file whose name is masked could not be opened,
@@ -103,11 +110,78 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true })
 })
 
+// The shell commands the link rule refuses (one list for the tests below).
+const REFUSED = [
+  'git commit -m "fix __PKG__16.ts" src/__PKG__16.ts',
+  'cat src/__PKG__16.ts > out.txt',
+  'cat src/__PKG__16.ts >> out.txt',
+  'cat src/__PKG__16.ts | tee out.txt',
+  "sed -i 's/a/b/' src/__PKG__16.ts",
+  'perl -pi -e s/a/b/ src/__PKG__16.ts',
+  'python3 -c \'open("src/__PKG__16.ts")\'',
+  'node -e x src/__PKG__16.ts',
+  'find src -name __PKG__16.ts -delete',
+  'find src/__PKG__16.ts -exec rm {} ;',
+  'cat $(echo src/__PKG__16.ts)',
+  'rm src/__PKG__16.ts',
+  // Security review: flags of allowed commands that write or run, and
+  // control operators the chain split does not see.
+  'find src -name __PKG__16.ts -fprint out.txt',
+  'find src -fls out.txt -name __PKG__16.ts',
+  'rg --pre ./run x src/__PKG__16.ts',
+  'rg --pre-glob "*.ts" x src/__PKG__16.ts',
+  'rg -z x src/__PKG__16.ts',
+  'git --output=out.txt diff src/__PKG__16.ts',
+  'git diff --output=out.txt src/__PKG__16.ts',
+  'git diff --ext-diff src/__PKG__16.ts',
+  'git log --textconv src/__PKG__16.ts',
+  'git -c diff.external=./run diff src/__PKG__16.ts',
+  'cat src/__PKG__16.ts\nrm -rf src',
+  'cat src/__PKG__16.ts & rm -rf src',
+  '(cat src/__PKG__16.ts)',
+  'cat <(cat src/__PKG__16.ts)',
+  'cat <<EOF src/__PKG__16.ts',
+  // Security review: quoting does not hide a flag, and node --test takes
+  // paths only.
+  "rg --'pre' ./run x src/__PKG__16.ts",
+  'rg "--pre=./run" x src/__PKG__16.ts',
+  'rg -nz x src/__PKG__16.ts',
+  'git diff --ext"-diff" src/__PKG__16.ts',
+  'git diff --out\\put=o src/__PKG__16.ts',
+  'find src/__PKG__16.ts "-fprint" o',
+  'node --test --import ./x.mjs src/__PKG__16.ts',
+  'node --test --test-reporter-destination=o src/__PKG__16.ts',
+  'node --test -r ./x src/__PKG__16.ts',
+  'find src/__PKG__16.ts "-exec" rm {} ;',
+  'find src/__PKG__16.ts "-delete"',
+  "find src/__PKG__16.ts -ok'dir' rm {} ;",
+  'node --test-reporter=./x src/__PKG__16.ts',
+  'node --test-reporter-destination=o --test src/__PKG__16.ts',
+  'cat "src/__PKG__16.ts',
+  // A glob could expand to a flag (a file named -exec in the folder).
+  'find src/__PKG__16.ts -exe? rm {} ;',
+  'find src/__PKG__16.ts ?delete',
+  'rg --pr[e] ./run x src/__PKG__16.ts',
+  'git diff --ext-dif* src/__PKG__16.ts',
+  // Shell expansions the word split does not model (security review).
+  "find src/__PKG__16.ts $'-delete'",
+  'find src/__PKG__16.ts $X',
+  'rg ${PRE} x src/__PKG__16.ts',
+  'cat "$HOME/.ssh/id_rsa" src/__PKG__16.ts',
+  'cat src/__PKG__16.ts keys/*',
+  // The shell reader (spec 078) restores only for readers and test runners.
+  'grep -n class src/__PKG__16.ts && git diff src/__PKG__16.ts',
+]
+
 describe('placeholder-named links (R13)', () => {
   // T022R1: the project's own absolute path is never masked in what the model
   // reads, so it never sends a masked root back.
   it("a result naming the project's absolute path shows the path as written, and the names after it masked", async () => {
-    const a = await post('bash', { command: 'pwd' }, `${root}/src/vellumExpiry.ts\n${basename(root)}\n`)
+    const a = await post(
+      'bash',
+      { command: 'pwd' },
+      `${root}/src/vellumExpiry.ts\n${basename(root)}\n`
+    )
     const text = (a as { text?: string }).text ?? ''
     expect(text).toContain(`${root}/src/__PKG__16.ts`)
     // Elsewhere in the same result the name is still masked.
@@ -149,68 +223,7 @@ describe('placeholder-named links (R13)', () => {
   })
 
   it('a shell command naming a file by its placeholder runs only if it reads or tests', async () => {
-    const refused = [
-      'git commit -m "fix __PKG__16.ts" src/__PKG__16.ts',
-      'cat src/__PKG__16.ts > out.txt',
-      'cat src/__PKG__16.ts >> out.txt',
-      'cat src/__PKG__16.ts | tee out.txt',
-      "sed -i 's/a/b/' src/__PKG__16.ts",
-      'perl -pi -e s/a/b/ src/__PKG__16.ts',
-      'python3 -c \'open("src/__PKG__16.ts")\'',
-      'node -e x src/__PKG__16.ts',
-      'find src -name __PKG__16.ts -delete',
-      'find src/__PKG__16.ts -exec rm {} ;',
-      'cat $(echo src/__PKG__16.ts)',
-      'rm src/__PKG__16.ts',
-      // Security review: flags of allowed commands that write or run, and
-      // control operators the chain split does not see.
-      'find src -name __PKG__16.ts -fprint out.txt',
-      'find src -fls out.txt -name __PKG__16.ts',
-      'rg --pre ./run x src/__PKG__16.ts',
-      'rg --pre-glob "*.ts" x src/__PKG__16.ts',
-      'rg -z x src/__PKG__16.ts',
-      'git --output=out.txt diff src/__PKG__16.ts',
-      'git diff --output=out.txt src/__PKG__16.ts',
-      'git diff --ext-diff src/__PKG__16.ts',
-      'git log --textconv src/__PKG__16.ts',
-      'git -c diff.external=./run diff src/__PKG__16.ts',
-      'cat src/__PKG__16.ts\nrm -rf src',
-      'cat src/__PKG__16.ts & rm -rf src',
-      '(cat src/__PKG__16.ts)',
-      'cat <(cat src/__PKG__16.ts)',
-      'cat <<EOF src/__PKG__16.ts',
-      // Security review: quoting does not hide a flag, and node --test takes
-      // paths only.
-      "rg --'pre' ./run x src/__PKG__16.ts",
-      'rg "--pre=./run" x src/__PKG__16.ts',
-      'rg -nz x src/__PKG__16.ts',
-      'git diff --ext"-diff" src/__PKG__16.ts',
-      'git diff --out\\put=o src/__PKG__16.ts',
-      'find src/__PKG__16.ts "-fprint" o',
-      'node --test --import ./x.mjs src/__PKG__16.ts',
-      'node --test --test-reporter-destination=o src/__PKG__16.ts',
-      'node --test -r ./x src/__PKG__16.ts',
-      'find src/__PKG__16.ts "-exec" rm {} ;',
-      'find src/__PKG__16.ts "-delete"',
-      "find src/__PKG__16.ts -ok'dir' rm {} ;",
-      'node --test-reporter=./x src/__PKG__16.ts',
-      'node --test-reporter-destination=o --test src/__PKG__16.ts',
-      'cat "src/__PKG__16.ts',
-      // A glob could expand to a flag (a file named -exec in the folder).
-      'find src/__PKG__16.ts -exe? rm {} ;',
-      'find src/__PKG__16.ts ?delete',
-      'rg --pr[e] ./run x src/__PKG__16.ts',
-      'git diff --ext-dif* src/__PKG__16.ts',
-      // Shell expansions the word split does not model (security review).
-      "find src/__PKG__16.ts $'-delete'",
-      'find src/__PKG__16.ts $X',
-      'rg ${PRE} x src/__PKG__16.ts',
-      'cat "$HOME/.ssh/id_rsa" src/__PKG__16.ts',
-      'cat src/__PKG__16.ts keys/*',
-      // The shell reader (spec 078) restores only for readers and test runners.
-      'grep -n class src/__PKG__16.ts && git diff src/__PKG__16.ts',
-    ]
-    for (const command of refused) {
+    for (const command of REFUSED) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')
       expect(existsSync(join(root, 'src', '__PKG__16.ts')), command).toBe(false)
     }
@@ -272,6 +285,38 @@ describe('placeholder-named links (R13)', () => {
     expect(a.kind).toBe('refuse')
     expect(reason(a)).toContain(root)
     expect(reason(a)).not.toMatch(/outside the project/)
+  })
+
+  // T022R3: a refusal that gives the next step, one wording per case.
+  it('a placeholder that is not a path is refused with what works instead', async () => {
+    for (const [tool, args] of [
+      ['bash', { command: 'mvn -q test -Dtest=__CLS__1' }],
+      ['bash', { command: 'mvn test -Dtest=com.__PKG__9.ledger.__CLS__1' }],
+      ['bash', { command: "mvn test -Dtest='__CLS__1*'" }],
+      ['bash', { command: "find . -path '*__PKG__9*'" }],
+      ['glob', { pattern: '**/__PKG__16.ts' }],
+      ['glob', { pattern: 'lib/**/__PKG__16.ts' }],
+      ['rg', { pattern: 'x', glob: '__PKG__16.ts' }],
+    ] as const) {
+      const a = await pre(tool, args)
+      expect(a.kind, JSON.stringify(args)).toBe('refuse')
+      expect(reason(a), JSON.stringify(args)).toContain(NOT_A_PATH)
+    }
+    // A path that names no file keeps its own reason.
+    expect(reason(await pre('view', { path: 'lib/__PKG__16.ts' }))).toMatch(/nothing named/)
+  })
+
+  it('git diff or git status on a placeholder path says to run it with no path', async () => {
+    for (const command of [
+      'git diff -- src/__PKG__16.ts',
+      'git status --short && git diff src/__PKG__16.ts',
+      'git status src/__PKG__16.ts',
+    ]) {
+      const a = await pre('bash', { command })
+      expect(a.kind, command).toBe('refuse')
+      expect(reason(a), command).toContain(GIT_WITH_NO_PATH)
+      expect(reason(a), command).not.toMatch(/Ask the user to run it/)
+    }
   })
 
   it('a shell command with a placeholder that names no file is still refused', async () => {
@@ -390,6 +435,16 @@ describe('placeholder-named links (R13)', () => {
     } finally {
       chmodSync(sessions, 0o755)
     }
+  })
+
+  // T022s: one shell allow-list. The link rule is the core's own check, and
+  // everything it refuses Claude Code's restore refuses too.
+  it('the link rule is the core shell check, and the restore refuses all it refuses', () => {
+    expect(shellRefusal).toBe(coreShellRefusal)
+    expect(splitChain).toBe(coreSplitChain)
+    for (const command of REFUSED)
+      if (shellRefusal(command) !== null)
+        expect(restoreRefusal(command, 'Bash'), command).not.toBeNull()
   })
 
   it('2>&1 is allowed only as itself; rg options that run a program are refused; quoted operators are not split', () => {
