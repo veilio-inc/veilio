@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { writeRecordedMap } from './fixtures/recorded-map.ts'
 import type { Adapter } from '../src/hook/adapter.ts'
@@ -82,6 +82,8 @@ beforeEach(async () => {
     __PKG__21: 'id_rsa',
     __PKG__30: 'index',
     __PKG__22: 'creds',
+    // T022R1: a segment of the project's own path, as `var` once was.
+    __PKG__41: basename(root),
   })
   write('src/vellumExpiry.ts', `export class ${CANARY} {}\n`)
   write('gateway/tests/vellumExpiry.test.ts', `import { ${CANARY} } from '../x'\n`)
@@ -102,6 +104,16 @@ afterEach(() => {
 })
 
 describe('placeholder-named links (R13)', () => {
+  // T022R1: the project's own absolute path is never masked in what the model
+  // reads, so it never sends a masked root back.
+  it("a result naming the project's absolute path shows the path as written, and the names after it masked", async () => {
+    const a = await post('bash', { command: 'pwd' }, `${root}/src/vellumExpiry.ts\n${basename(root)}\n`)
+    const text = (a as { text?: string }).text ?? ''
+    expect(text).toContain(`${root}/src/__PKG__16.ts`)
+    // Elsewhere in the same result the name is still masked.
+    expect(text).toContain('\n__PKG__41\n')
+  })
+
   it('a view of a masked file name links it to the real file, and the tool may run', async () => {
     const a = await pre('view', { path: join(root, 'src', '__PKG__16.ts') })
     expect(a.kind).toBe('allow')
