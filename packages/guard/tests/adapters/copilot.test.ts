@@ -429,6 +429,37 @@ describe('Copilot: the credentials a session removed, kept for its next events (
   })
 })
 
+// T022p: what an event learned is saved however it ends. A result withheld
+// after the core learned a credential from it used to leave before the save,
+// so the next event's process did not know the value.
+describe('Copilot: a credential learned in a withheld result is kept (T022p)', () => {
+  const secret = 'Tr0ub4dor&3xq&7mz1kq'
+  const shell = (text: string) =>
+    recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  const later = async () => {
+    const { out } = await answer(shell(`connecting as admin with ${secret}\n`))
+    expect(out).not.toContain(secret)
+  }
+
+  it('withheld because it also held the value reversed: redacted in the next event', async () => {
+    const reversed = [...secret].reverse().join('')
+    const first = await answer(shell(`password = "${secret}"\nbackup: ${reversed}\n`))
+    expect(first.answer.kind).toBe('withhold')
+    expect(first.out).not.toContain(secret)
+    await later()
+  })
+
+  it('withheld because it held a project name encoded: redacted in the next event', async () => {
+    await answer(recorded('postToolUse-view'))
+    const encoded = Buffer.from(CANARY).toString('base64')
+    const first = await answer(shell(`password = "${secret}"\n${encoded}\n`))
+    expect(first.answer.kind).toBe('withhold')
+    await later()
+  })
+})
+
 describe('Copilot: session start and resume (code review of T018)', () => {
   it('an interactive start without an initial prompt is a session start', async () => {
     const payload = recorded('sessionStart', (p) => {
