@@ -122,8 +122,8 @@ describe('parity with the plugin IO (T022q)', () => {
     symlinkSync(join(root, 'elsewhere'), join(root, '.veilio', '.gitignore'))
     const g = guard()
     await g.load(root, home)
-    const out = await read(g)
-    expect(out).toHaveProperty('deny')
+    // The save throws, so the hook fails closed and nothing is passed on.
+    await expect(read(g)).rejects.toThrow('.veilio/.gitignore does not keep the map out of git')
     expect(g.state).toBe('stopped')
     expect(lstatSync(join(root, '.veilio', '.gitignore')).isSymbolicLink()).toBe(true)
     expect(existsSync(join(root, 'elsewhere'))).toBe(false)
