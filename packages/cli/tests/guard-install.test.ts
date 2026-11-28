@@ -178,6 +178,53 @@ describe('veilio guard install --agent copilot', () => {
     expect(calls).toEqual([['copilot', '--version']])
   })
 
+  // An older Copilot may not read the hooks folder at all: the guard would
+  // silently not run, so install fails closed (T022z5 floor).
+  for (const [version, acceptUnverified] of [
+    ['1.0.115', false],
+    ['1.0.105', false],
+    ['1.0.115', true],
+  ] as const)
+    it(`an older Copilot (${version}${acceptUnverified ? ', --accept-unverified' : ''}) is refused with the fix, and nothing is written`, async () => {
+      mkdirSync(join(hooksFile(), '..'), { recursive: true })
+      writeFileSync(hooksFile(), '{"version":1,"hooks":{}}')
+      expect(
+        await runGuardInstall({ agent: 'copilot', acceptUnverified }, io(), deps({ version }))
+      ).not.toBe(0)
+      expect(err.join('')).toContain(`Copilot ${version} is older than 1.0.116`)
+      expect(err.join('')).toContain('copilot update')
+      expect(out.join('')).toBe('')
+      // An existing hooks file is left as it was.
+      expect(readFileSync(hooksFile(), 'utf8')).toBe('{"version":1,"hooks":{}}')
+      expect(calls).toEqual([['copilot', '--version']])
+      expect(built).toEqual([])
+    })
+
+  it('the verified Copilot installs with no warning', async () => {
+    expect(
+      await runGuardInstall(
+        { agent: 'copilot', acceptUnverified: false },
+        io(),
+        deps({ version: '1.0.116' })
+      )
+    ).toBe(0)
+    expect(existsSync(hooksFile())).toBe(true)
+    expect(all()).not.toMatch(/not verified|older than/)
+  })
+
+  // R7: only a newer major or minor is unverified; a newer patch installs as the verified one.
+  it('a newer patch (1.0.117) installs, with no warning', async () => {
+    expect(
+      await runGuardInstall(
+        { agent: 'copilot', acceptUnverified: false },
+        io(),
+        deps({ version: '1.0.117' })
+      )
+    ).toBe(0)
+    expect(existsSync(hooksFile())).toBe(true)
+    expect(all()).not.toMatch(/not verified|older than/)
+  })
+
   it('--accept-unverified installs anyway, and says what may not hold', async () => {
     expect(
       await runGuardInstall(
