@@ -49,6 +49,7 @@ import {
   resolvePlaceholders,
   shellRefusal,
   unmakeLinks,
+  wordDir,
   type Plan,
 } from '../placeholder-links.ts'
 import { unknownTextField } from '../prompt-fields.ts'
@@ -516,7 +517,6 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
-  if (g.state === 'off') return { kind: 'allow' }
   let loaded = loadSession(g.root, 'copilot', session)
   // Copilot 1.0.116 starts the first prompt's hook beside the session start's
   // (live run, 2026-11-25): a prompt that finds no state waits up to a second
@@ -581,18 +581,30 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     const named = placeholderPaths(tool, args, cwd)
     const plans: Plan[] = []
     for (const word of named) {
-      const walk = await resolvePlaceholders(word, cwd, (seg) => {
-        const r = g.restoreWritten(seg, '')
-        return 'deny' in r ? null : r.text
-      })
+      // T022R2: from the folder the command names (a leading cd, --root).
+      const from = tool === 'bash' ? wordDir(String((args as Payload).command), word) : ''
+      const walk = await resolvePlaceholders(
+        join(from, word),
+        cwd,
+        (seg) => {
+          const r = g.restoreWritten(seg, '')
+          return 'deny' in r ? null : r.text
+        },
+        g.root
+      )
       if ('deny' in walk) return { kind: 'refuse', reason: `Veilio refused this: ${walk.deny}.` }
+      // The core below reads the command's words from the session's folder.
+      if (from !== '' && (await g.isRawOnlyPath(walk.real)))
+        return {
+          kind: 'refuse',
+          reason: `Veilio keeps ${word} away from the model. Ask the user for what you need from it.`,
+        }
       // Raw-only is judged by the core check below, on the restored path's real file.
       plans.push(...walk.plan)
     }
     if (named.length && tool === 'bash') {
       const why = shellRefusal(String((args as Payload | null)?.command ?? ''))
-      if (why)
-        return { kind: 'refuse', reason: `Veilio refused this: ${why}. Ask the user to run it.` }
+      if (why) return { kind: 'refuse', reason: `Veilio refused this: ${why}.` }
     }
     if (tool === 'apply_patch' && typeof args === 'string' && patchMovesPlaceholder(args))
       return {

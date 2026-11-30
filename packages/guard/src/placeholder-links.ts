@@ -29,179 +29,11 @@ import {
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
 import { PLACEHOLDER } from './scrub.ts'
+import { NOT_A_PATH, leadingCd, shellRefusal, shellWords, splitChain } from './shell.ts'
 export { PLACEHOLDER }
 
-// The commands that may name a file by its placeholder (code review): test
-// runners and read-only commands, as the start of every command in a chain.
-const READS_OR_TESTS = [
-  /^npx vitest\b/,
-  /^npm (run )?test\b/,
-  /^(pnpm|yarn)( run)? test\b/,
-  /^python3? -m (unittest|pytest)\b/,
-  /^pytest\b/,
-  /^go test\b/,
-  /^cargo test\b/,
-  /^mvn( -\S+)* test\b/,
-  /^ruby -Itest\b/,
-  /^rake test\b/,
-  /^(cat|head|tail|wc|ls|grep|rg|find)\b/,
-  /^git (diff|status|log|show)\b/,
-  /^node --test\b/,
-]
-// Flags of those commands that write a file or run a program (security
-// review), and shell syntax the chain split below does not see: a newline,
-// a lone &, a subshell, process substitution, a heredoc.
-const UNSAFE_FLAGS =
-  /\s-(fprint\w*|fls)\b|\s(--pre|--pre-glob|--search-zip|-z)\b|\s--(output|ext-diff|textconv)\b|^git\s+-c\b|\s-c\s/
-const CONTROL = /\n|\r|(^|[^&])&([^&]|$)|[(){}]|<</
-// Anything that could write, run code or rewrite the command line.
-const WRITES_OR_RUNS =
-  /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(sed|awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
-
-/** A command's words as the shell passes them: quotes and backslashes
- *  removed, so a quoted flag is judged as the program will see it (security
- *  review). */
-export function shellWords(command: string): string[] | null {
-  const words: string[] = []
-  let word = ''
-  let started = false
-  let quote: string | null = null
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i]!
-    if (quote) {
-      if (c === quote) quote = null
-      else if (c === '\\' && quote === '"' && i + 1 < command.length) word += command[++i]
-      else word += c
-      continue
-    }
-    if (c === "'" || c === '"') {
-      quote = c
-      started = true
-    } else if (c === '\\' && i + 1 < command.length) {
-      word += command[++i]
-      started = true
-    } else if (/\s/.test(c)) {
-      if (started) words.push(word)
-      word = ''
-      started = false
-    } else {
-      word += c
-      started = true
-    }
-  }
-  if (quote) return null // unbalanced: not a command to judge
-  if (started) words.push(word)
-  return words
-}
-
-/** Whether the shell would expand anything in the command: a glob character
- *  outside quotes, or a $ (a variable, ${...}, $'...') or a backtick outside
- *  single quotes. The word split above does not model these, so a flag or a
- *  raw-only path could appear only after expansion (security reviews). */
-export function shellExpands(command: string): boolean {
-  let quote: string | null = null
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i]!
-    if (quote === "'") {
-      if (c === "'") quote = null
-      continue
-    }
-    if (c === '$' || c === '`') return true
-    if (quote === '"') {
-      if (c === '"') quote = null
-      else if (c === '\\') i++
-      continue
-    }
-    if (c === "'" || c === '"') quote = c
-    else if (c === '\\') i++
-    else if (c === '*' || c === '?' || c === '[') return true
-  }
-  return false
-}
-
-/** The commands of a chain (&&, ||, ;, |), split outside quotes only, so
- *  `grep "a|b" f` is one command; null when a quote does not close. */
-export function splitChain(command: string): string[] | null {
-  const parts: string[] = []
-  let part = ''
-  let quote: string | null = null
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i]!
-    if (quote) {
-      if (c === quote) quote = null
-      else if (c === '\\' && quote === '"') {
-        part += c + (command[++i] ?? '')
-        continue
-      }
-      part += c
-      continue
-    }
-    if (c === "'" || c === '"') quote = c
-    else if (c === '\\') {
-      part += c + (command[++i] ?? '')
-      continue
-    } else if ((c === '&' || c === '|') && command[i + 1] === c) {
-      parts.push(part)
-      part = ''
-      i++
-      continue
-    } else if (c === ';' || c === '|') {
-      parts.push(part)
-      part = ''
-      continue
-    }
-    part += c
-  }
-  if (quote) return null
-  parts.push(part)
-  return parts
-}
-
-/** A flag of an allowed command that writes a file or runs a program. */
-function unsafeWord(program: string, word: string): boolean {
-  if (program === 'find') return /^-(fprint\w*|fls|exec|execdir|ok|okdir|delete)$/.test(word)
-  if (program === 'rg')
-    return (
-      /^--(pre|pre-glob|search-zip|hostname-bin|hyperlink-format)(=|$)/.test(word) ||
-      /^-[A-Za-z]*z/.test(word)
-    )
-  if (program === 'git') return /^--(output|ext-diff|textconv)(=|$)/.test(word) || word === '-c'
-  return false
-}
-
-/** Why a shell command naming a file by its placeholder may not run, or null
- *  when it only reads or tests. `2>&1` is not a write. */
-export function shellRefusal(command: string): string | null {
-  // `2>&1` only as itself: `>&1out` writes a file.
-  const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
-  if (shellExpands(c))
-    return 'a command that names a file by its placeholder may only read or test it: no variables, globs or other expansions'
-  if (CONTROL.test(c))
-    return 'a command that names a file by its placeholder may only read or test it: no subshell, background job, heredoc or second line'
-  const chain = splitChain(c)
-  if (chain === null)
-    return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
-  if (WRITES_OR_RUNS.test(c) || chain.some((x) => UNSAFE_FLAGS.test(x.trim())))
-    return 'a command that names a file by its placeholder may only read or test it: no redirection, in-place edit or inline code'
-  for (const part of chain) {
-    const words = shellWords(part)
-    if (words === null)
-      return 'a command that names a file by its placeholder may only read or test it: its quotes do not close'
-    const program = words[0] ?? ''
-    if (words.slice(1).some((w) => unsafeWord(program, w)))
-      return `a command that names a file by its placeholder may only read or test it, and ${program} is given an option that writes or runs`
-    // node --test takes paths only: its options load or run code.
-    if (
-      program === 'node' &&
-      (words[1] !== '--test' || words.slice(2).some((w) => w.startsWith('-')))
-    )
-      return 'a command that names a file by its placeholder may only read or test it: node --test takes paths only'
-    const cmd = words.join(' ')
-    if (cmd && !READS_OR_TESTS.some((r) => r.test(cmd)))
-      return `a command that names a file by its placeholder may only read or test it, and ${cmd.split(/\s+/)[0]} is not one of those`
-  }
-  return null
-}
+// T022s: one shell allow-list, the core's (shell.ts), for both agents.
+export { shellRefusal, splitChain }
 
 /** Whether a patch deletes or renames a file by its placeholder name. */
 export function patchMovesPlaceholder(patch: string): boolean {
@@ -244,8 +76,14 @@ export async function insideProject(realRoot: string, path: string): Promise<boo
 export async function resolvePlaceholders(
   word: string,
   cwd: string,
-  restore: (segment: string) => string | null
+  restore: (segment: string) => string | null,
+  root?: string
 ): Promise<{ real: string; plan: Plan[] } | { deny: string }> {
+  // T022R1: placeholders only in the project's own path are the root, which
+  // the model is now shown as written; no link outside the project can stand
+  // for it, so the refusal names it.
+  const masked = root === undefined ? null : maskedRoot(word, root, restore)
+  if (masked !== null) return { deny: maskedRootText(masked, root!) }
   let at = isAbsolute(word) ? '/' : cwd
   const plan: Plan[] = []
   for (const seg of word.split('/')) {
@@ -262,12 +100,72 @@ export async function resolvePlaceholders(
     if (real === null || real === seg || real.includes('/'))
       return { deny: `${seg} is not a name Veilio can put back` }
     if (!(await lstat(join(at, real)).catch(() => null)))
-      return { deny: `nothing named ${seg} is in that folder` }
+      return {
+        // T022R3: a word with no folder, or a pattern, was not meant as a path.
+        deny:
+          !word.includes('/') || /[*?[]/.test(word)
+            ? `${word} ${NOT_A_PATH}`
+            : `nothing named ${seg} is in that folder`,
+      }
     plan.push({ link: join(at, seg), target: real })
     at = join(at, real)
   }
   return { real: at, plan }
 }
+
+/** The leading part of an absolute `word` that is the project root (as
+ *  written, or with or without macOS's /private) with a placeholder in place
+ *  of some of its segments; null otherwise. */
+function maskedRoot(
+  word: string,
+  root: string,
+  restore: (segment: string) => string | null
+): string | null {
+  if (!isAbsolute(word) || !PLACEHOLDER.test(word)) return null
+  const segs = word.split('/')
+  for (const form of [root, root.replace(/^\/private(?=\/)/, ''), `/private${root}`]) {
+    const want = form.split('/')
+    if (segs.length < want.length) continue
+    const head = segs.slice(0, want.length)
+    if (!head.some((seg) => PLACEHOLDER.test(seg))) continue
+    if (
+      head.every((seg, i) => seg === want[i] || (PLACEHOLDER.test(seg) && restore(seg) === want[i]))
+    )
+      return head.join('/')
+  }
+  return null
+}
+
+/** T022R1, strings-draft #R1 (pending approval). */
+export const maskedRootText = (masked: string, root: string) =>
+  `${masked} is this project's own folder, which is ${root}. Name the file under ${root}, or by its path from there`
+
+/** The folder, from the session's, that the shell reads `word` of `command`
+ *  from (T022R2): a leading `cd D`'s, then a test runner's `--root D`,
+ *  `--dir D` or `-C D` in the same command. The cd's own target is read from
+ *  the session's folder. Where a link may go is still judged on the real path. */
+export function wordDir(command: string, word: string): string {
+  if (isAbsolute(word)) return ''
+  const lead = leadingCd(command)
+  if (lead && lead.dir === word) return ''
+  const base = lead ? lead.dir : ''
+  for (const part of splitChain(lead ? lead.rest : command) ?? []) {
+    const words = shellWords(part) ?? []
+    if (!words.some((w) => w.split(/[=:,]/).includes(word))) continue
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i]!
+      const value = RUNNER_DIRS.has(w)
+        ? words[i + 1]
+        : /^--(root|dir)=/.test(w)
+          ? w.slice(w.indexOf('=') + 1)
+          : undefined
+      if (value !== undefined) return join(base, value)
+    }
+    return base
+  }
+  return base
+}
+const RUNNER_DIRS = new Set(['--root', '--dir', '-C'])
 
 const entryFile = (dir: string, link: string) =>
   join(dir, `${createHash('sha256').update(link).digest('hex').slice(0, 24)}.json`)

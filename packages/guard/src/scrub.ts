@@ -59,6 +59,9 @@ export type MaskContext = {
   /** The hook invocation's allowance of rule-matching steps, shared by every
    *  file and tool output it masks (security review). */
   budget?: RuleBudget
+  /** The project root's absolute path in each form a tool may print it
+   *  (T022R1): kept as written, so the model never sends a masked root back. */
+  roots?: readonly string[]
 }
 
 export const NO_CONTEXT: MaskContext = {
@@ -338,11 +341,25 @@ function neverMasked(name: string): boolean {
   return LANGUAGES.every((language) => isKeyword(name, language))
 }
 
+/** Where the project root's own path stands in `text`: [start, end) spans. */
+function rootSpans(text: string, roots: readonly string[] = []): [number, number][] {
+  const spans: [number, number][] = []
+  for (const r of roots) {
+    if (r.length < 2) continue
+    // indexOf from the last hit on: linear in the text for each form.
+    for (let at = text.indexOf(r); at !== -1; at = text.indexOf(r, at + r.length))
+      spans.push([at, at + r.length])
+  }
+  return spans
+}
+
 function replaceNames(text: string, map: SymbolMap, ctx: MaskContext = NO_CONTEXT): string {
   const m = matcher(map)
   const { re, byName } = m
   if (!re) return text
+  const kept = rootSpans(text, ctx.roots)
   return text.replace(re, (name, offset: number) => {
+    if (kept.some(([s, e]) => offset >= s && offset + name.length <= e)) return name
     // A whole token only: `settledTotal` in `settledTotals` is another name.
     const before = text[offset - 1]
     const after = text[offset + name.length]
