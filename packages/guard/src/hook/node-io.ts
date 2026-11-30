@@ -4,7 +4,18 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  access,
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { GuardIO } from '../guard.ts'
@@ -54,11 +65,40 @@ export const nodeIO: GuardIO = {
     await mkdir(dir, { recursive: true, mode: 0o700 })
     return withLock(join(dir, createHash('sha256').update(key).digest('hex').slice(0, 32)), fn)
   },
-  // The tracked files, as the plugin lists them; not a checkout: null.
-  list: (root) =>
-    new Promise((resolve) =>
-      execFile('git', ['ls-files', '-z'], { cwd: root, maxBuffer: 64 << 20 }, (err, stdout) =>
-        resolve(err ? null : stdout.split('\0').filter(Boolean))
-      )
+  // Review round 1 #5: the path itself, not where it leads (a link that leads
+  // nowhere included).
+  isLink: (path) =>
+    lstat(path).then(
+      (s) => s.isSymbolicLink(),
+      () => false
     ),
+  // Spec 078 R6: made owner-only, and checked. Windows: neither (ACLs, as the CLI).
+  ...(process.platform === 'win32'
+    ? {}
+    : {
+        chmod: (path: string) => chmod(path, 0o600),
+        mode: (path: string) =>
+          stat(path).then(
+            (s) => s.mode & 0o7777,
+            () => undefined
+          ),
+      }),
+  // A leftover of an older version's off switch (retireLegacyOffRecord).
+  remove: (path) => rm(path, { force: true }),
+  // The tracked files, as the plugin lists them; not a checkout: null.
+  list: (root) => gitList(root, []),
+  listVeilio: (root) => gitList(root, ['--', ':(icase).veilio']),
+}
+
+/** `git ls-files -z` in `root`, or null. Review round 1 #2: the repository's
+ *  config cannot start a program (core.fsmonitor). */
+function gitList(root: string, pathspec: readonly string[]): Promise<string[] | null> {
+  return new Promise((resolve) =>
+    execFile(
+      'git',
+      ['-c', 'core.fsmonitor=false', 'ls-files', '-z', ...pathspec],
+      { cwd: root, maxBuffer: 64 << 20 },
+      (err, stdout) => resolve(err ? null : stdout.split('\0').filter(Boolean))
+    )
+  )
 }
