@@ -13,7 +13,7 @@
 // Matched word by word, never as a prefix of the command line: `cat.sh`,
 // `ls-foo` and `cat=x curl` are not `cat` or `ls` (security review of
 // 232d48f; spec 069's regex list had the same hole).
-const READERS = new Set(['cat', 'head', 'tail', 'wc', 'ls', 'grep', 'rg', 'find'])
+export const READERS = new Set(['cat', 'head', 'tail', 'wc', 'ls', 'grep', 'rg', 'find'])
 
 // Review round 2 #1: each test runner with the only options it may be given
 // (true: the option takes a value, as the next word or after `=`; a list: the

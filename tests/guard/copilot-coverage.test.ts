@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { READERS } from '../../packages/guard/src/shell.ts'
 
 // Spec 069 FR-015: the Copilot coverage statement has a test behind each claim.
 // Every test it names must exist, under the name it gives, so renaming or
@@ -62,5 +63,23 @@ describe('docs/guard/copilot/COVERAGE.md', () => {
     expect(coverage).toMatch(/a payload of another shape is refused or withheld/)
     expect(coverage).not.toMatch(/an event the guard cannot read/)
     expect(coverage).not.toMatch(/Live check pending\*\* with Copilot's own tools/)
+  })
+  it('the shell line names exactly the readers the code lets a placeholder through (T022r)', () => {
+    const line = coverage
+      .split('\n')
+      .find((l) =>
+        l.startsWith('- A shell command may name a file by its placeholder only to read or test it')
+      )
+    expect(line).toBeDefined()
+    const listed = line!.slice(0, line!.indexOf(' at the start'))
+    const named = [...listed.matchAll(/`([a-z]+)`/g)].map((m) => m[1]!)
+    expect(new Set(named)).toEqual(new Set(READERS))
+    expect(listed).not.toMatch(/git/)
+  })
+
+  it("a cd or a runner's --root into the project is not claimed to be refused (T022R2)", () => {
+    expect(coverage).not.toMatch(
+      /a command that moves its own working folder \(`cd`, a test runner's `--root`\) is refused/
+    )
   })
 })
