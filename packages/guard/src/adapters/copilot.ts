@@ -395,6 +395,11 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
   if (process.env.CDPATH) g.cdpath = { value: process.env.CDPATH }
   await g.load(cwd, homedir())
 
+  // Each process loads the guard again, and says its notices again: the
+  // session keeps each one once (T022t).
+  const note = (state: { notices?: string[] }) => {
+    state.notices = [...new Set([...(state.notices ?? []), ...g.notices.splice(0)])]
+  }
   const stashDir = stashDirFor(g.root, session)
   const linksDir = linksDirFor(g.root, session)
   // Every file a stash names lies inside the project, or nothing of it is
@@ -494,9 +499,24 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     // Only a new session starts a fresh state file; a resumed one whose file is
     // gone fails closed (what it destroyed is not known).
     // `startup` and `new` begin a session; `resume` (or anything else) continues one.
-    startSession(g.root, 'copilot', session, Date.now(), {
+    const started = startSession(g.root, 'copilot', session, Date.now(), {
       resumed: p.source !== 'new' && p.source !== 'startup',
     })
+    // What the plugin shows on screen at its start (T022t). No recorded run
+    // shows a sessionStart answer reaching the person: kept for `veilio guard
+    // status` instead.
+    if (started.ok)
+      updateSession(
+        g.root,
+        'copilot',
+        session,
+        (state) => {
+          if (g.state === 'stopped') state.stopped = g.stoppedReason
+          else delete state.stopped
+          note(state)
+        },
+        Date.now()
+      )
     // A Copilot killed mid-turn left its stashes: restored here once the
     // process that made them has exited, this session's or another's.
     const stashes = dirname(stashDir)
@@ -517,6 +537,9 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
         if (st?.isFile() && Date.now() - st.mtimeMs > 24 * 3600_000)
           await rm(join(stashes, name), { force: true }).catch(() => undefined)
       }
+    // As the plugin does: the files changed since the index was saved are
+    // indexed now, within the hook's time; the rest when a result needs them.
+    if (started.ok && g.state === 'on') await g.indexProject(deadline).catch(() => undefined)
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -559,6 +582,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
         for (const value of g.destroyed.values) mark(value)
         // ...and what it showed, for the events after this one (T022d).
         state.shown = { ...state.shown, ...g.shownNames() }
+        note(state)
       },
       Date.now(),
       removedFile

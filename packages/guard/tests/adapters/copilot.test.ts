@@ -1360,12 +1360,21 @@ describe('Copilot: a stop raised during a save is raised again by the next proce
   it('.veilio/.gitignore a link that leads nowhere: each event that saves fails closed', async () => {
     rmSync(join(root, '.veilio', '.gitignore'), { force: true })
     symlinkSync(join(root, 'elsewhere'), join(root, '.veilio', '.gitignore'))
+    // The session start indexed the project and saved its map (T022t): a
+    // name it has not seen makes the event save, and nothing is saved.
+    const mapNow = () => readFileSync(join(root, '.veilio', 'map.json'), 'utf8')
+    const mapBefore = mapNow()
+    const added = 'export class HarborUnsavedTally {}\n'
+    writeFileSync(join(root, 'src', 'ledger.ts'), `export class ${CANARY} {}\n${added}`)
+    const view = recorded('postToolUse-view', (p) => {
+      ;(p.toolResult as { textResultForLlm: string }).textResultForLlm += added
+    })
     for (let i = 0; i < 2; i++)
-      await expect(copilot.run(recorded('postToolUse-view'))).rejects.toThrow(
+      await expect(copilot.run(view)).rejects.toThrow(
         '.veilio/.gitignore does not keep the map out of git'
       )
     expect(existsSync(join(root, 'elsewhere'))).toBe(false)
-    expect(existsSync(join(root, '.veilio', 'map.json'))).toBe(false)
+    expect(mapNow()).toBe(mapBefore)
   })
 })
 
@@ -1494,7 +1503,10 @@ describe('Copilot: tools from the census (T022n)', () => {
 // status` (T025) to read.
 describe('Copilot: the session start does what the plugin does (T022t)', () => {
   const start = (session: string) =>
-    copilot.run(recorded('sessionStart', (p) => (p.sessionId = session)), 'sessionStart')
+    copilot.run(
+      recorded('sessionStart', (p) => (p.sessionId = session)),
+      'sessionStart'
+    )
   const state = (session: string) => {
     const loaded = loadSession(root, 'copilot', session)
     if (!loaded.ok) throw new Error(loaded.reason)
