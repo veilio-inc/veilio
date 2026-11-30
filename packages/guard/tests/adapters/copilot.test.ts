@@ -19,6 +19,11 @@ import type { Adapter } from '../../src/hook/adapter.ts'
 import { FAILED, type Answer } from '../../src/hook/failclosed.ts'
 import { runHook } from '../../src/hook/main.ts'
 import { removedFileFor } from '../../src/adapters/copilot.ts'
+import { Guard, MCP_IGNORED } from '../../src/guard.ts'
+import { DEADLINE_MS } from '../../src/hook/failclosed.ts'
+import { nodeIO } from '../../src/hook/node-io.ts'
+import { STAMP, hash } from '../../src/hook/stamp.ts'
+import { loadSession } from '../../src/session-state.ts'
 import { useHome } from '../fixtures/temp-home.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
@@ -1480,5 +1485,55 @@ describe('Copilot: tools from the census (T022n)', () => {
     const { answer: a, out } = await answer(after)
     expect(a.kind).toBe('withhold')
     expect(out).not.toContain(CANARY)
+  })
+})
+
+// T022t: the session start does what the Claude Code plugin's does. No
+// recorded run shows a sessionStart answer reaching the person, so what the
+// plugin says on screen is kept in the session's state, for `veilio guard
+// status` (T025) to read.
+describe('Copilot: the session start does what the plugin does (T022t)', () => {
+  const start = (session: string) =>
+    copilot.run(recorded('sessionStart', (p) => (p.sessionId = session)), 'sessionStart')
+  const state = (session: string) => {
+    const loaded = loadSession(root, 'copilot', session)
+    if (!loaded.ok) throw new Error(loaded.reason)
+    return loaded.state
+  }
+
+  it('a file changed since the index was built is indexed at session start, within the budget', async () => {
+    // The index as an earlier session left it.
+    const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
+    await g.load(root, home)
+    await g.indexProject(Date.now() + 60_000)
+    expect(existsSync(join(root, '.veilio', 'index.json'))).toBe(true)
+    const ledger = join(root, 'src', 'ledger.ts')
+    writeFileSync(ledger, `${readFileSync(ledger, 'utf8')}export class FreshKettleRegistry {}\n`)
+    const began = Date.now()
+    expect(await start('s2')).toEqual({ kind: 'allow' })
+    expect(Date.now() - began).toBeLessThan(DEADLINE_MS.copilot)
+    expect(readFileSync(join(root, '.veilio', 'map.json'), 'utf8')).toContain('FreshKettleRegistry')
+  })
+
+  it('a guard stopped at session start leaves its reason in the session state', async () => {
+    mkdirSync(join(root, '.veilio'), { recursive: true })
+    writeFileSync(join(root, '.veilio', 'map.json'), '{ not json')
+    expect(await start('s2')).toEqual({ kind: 'allow' })
+    expect(state('s2').stopped).toContain('the map at .veilio/map.json could not be read')
+  })
+
+  it('a running guard leaves no stop reason', async () => {
+    await start('s2')
+    expect(state('s2').stopped).toBeUndefined()
+  })
+
+  it('each notice is kept once a session, however many events load it', async () => {
+    mkdirSync(join(root, '.veilio'), { recursive: true })
+    writeFileSync(join(root, '.veilio', 'guard.json'), JSON.stringify({ mcpRestore: ['x'] }))
+    await start('s2')
+    const s2 = (p: Record<string, unknown>) => (p.sessionId = 's2')
+    await copilot.run(recorded('userPromptTransformed', s2))
+    await copilot.run(recorded('postToolUse-view', s2))
+    expect(state('s2').notices).toEqual([MCP_IGNORED])
   })
 })
