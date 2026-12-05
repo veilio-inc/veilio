@@ -73,7 +73,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           # No npm cache: this job runs registry code, and a cache it saved
@@ -109,7 +109,7 @@ jobs:
       # 24, not the engine workflow's 22. Both tools declare `engines: >=24` and
       # use Node APIs that floor there, so publishing from 22 would be testing a
       # runtime neither package claims to support.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
