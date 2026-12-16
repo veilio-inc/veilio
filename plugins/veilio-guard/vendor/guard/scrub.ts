@@ -917,13 +917,9 @@ type Cut = [number, number, number, number]
 type ValueSpan = ReturnType<typeof valueSpans>[number]
 
 /** The values of credential-named keys in `redacted` (its findings already
- *  tokens) that applyMap removes one-way: not a name `held` holds. `code`: a
- *  file of a known language, read as code as a Read of it is, not with the
- *  configuration grammars (`key=lambda c: ...` is no credential). */
-function keyedSpans(redacted: string, held: ReadonlySet<string>, code = false): ValueSpan[] {
-  return credentialsAmong(valueSpans(redacted, code ? { kind: 'code' } : {})).filter(
-    (s) => !held.has(s.value)
-  )
+ *  tokens) that applyMap removes one-way: not a name `held` holds. */
+function keyedSpans(redacted: string, held: ReadonlySet<string>): ValueSpan[] {
+  return credentialsAmong(valueSpans(redacted)).filter((s) => !held.has(s.value))
 }
 
 // Whether a value the key rule removes is learned for the session (work
@@ -1073,17 +1069,11 @@ function keyedParts(span: ValueSpan, code: boolean): { slot: string; learned: st
  *  pass while the text and the map are as they were. */
 export type Keyed = { redacted: string; spans: ValueSpan[] }
 
-function keyedOf(
-  text: string,
-  scan: ScanResult,
-  map: SymbolMap,
-  known: Destroyed,
-  code = false
-): Keyed {
+function keyedOf(text: string, scan: ScanResult, map: SymbolMap, known: Destroyed): Keyed {
   const redacted = redactFindings(text, scan, namesOf(readableView(map)), (core) =>
     known.tokenFor(core)
   )
-  return { redacted, spans: keyedSpans(redacted, namesOf(map), code) }
+  return { redacted, spans: keyedSpans(redacted, namesOf(map)) }
 }
 
 /** `text` with each cut [from, to) replaced by its token (security review
@@ -1217,7 +1207,7 @@ export function destroyedValues(
     const found = scan ?? scanSecrets(text, 'redact', scanOptions)
     for (const value of learnable(text, found, map)) values.add(value)
     if (options.keyed === false) continue
-    const keyed = keyedOf(text, found, map, known, code)
+    const keyed = keyedOf(text, found, map, known)
     options.prepared?.set(text, { scan: found, keyed, code, fileKind })
     for (const span of keyed.spans)
       for (const value of keyedParts(span, code).learned) values.add(value)
@@ -1430,7 +1420,7 @@ export function applyMap(
   // left as written now, so a credential that is one is redacted (code review).
   const shown = readableView(map)
   known.learn(learnable(text, scan, shown))
-  const keyed = options.keyed ?? keyedOf(text, scan, map, known, options.code ?? false)
+  const keyed = options.keyed ?? keyedOf(text, scan, map, known)
   let redacted = keyed.redacted
   // The value of a credential-named key - one CONTAINS a credential word -
   // whole, up to its delimiter, whatever the map holds (security review: with
