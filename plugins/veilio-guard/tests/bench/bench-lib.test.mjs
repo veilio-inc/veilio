@@ -439,9 +439,57 @@ test('Copilot gets the tools every Claude arm has: writes, and the same shell co
   assert.equal(COPILOT_TOOLS[0], 'write')
   const shells = TOOLS.split(',').filter((t) => t.startsWith('Bash('))
   assert.equal(COPILOT_TOOLS.length, shells.length + 1)
-  for (const t of ['shell(npx vitest)', 'shell(npm run test)', 'shell(mvn)', 'shell(git diff)'])
+  for (const t of [
+    'shell(npx vitest:*)',
+    'shell(npm run test:*)',
+    'shell(mvn:*)',
+    'shell(git diff:*)',
+  ])
     assert.ok(COPILOT_TOOLS.includes(t), t)
-  assert.ok(!COPILOT_TOOLS.some((t) => t.includes(':*')))
+  // Copilot names a python3 command `python3`: the narrower rule never matches.
+  assert.ok(COPILOT_TOOLS.includes('shell(python3:*)'))
+  assert.ok(COPILOT_TOOLS.every((t) => t === 'write' || t.endsWith(':*)')))
+})
+
+test("a Claude model on Copilot: its system prompt is the agent's own, tool calls and results are read", () => {
+  const s = copilotSent([
+    {
+      model: 'claude-sonnet-5.5',
+      system: [{ type: 'text', text: '- `todos`: id, created_at, updated_at' }],
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'fix\nPromptName' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'AssistantName' },
+            { type: 'tool_use', id: 'u1', name: 'bash', input: { command: 'cat a.py' } },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'u1',
+              content: [{ type: 'text', text: 'x\nResultName' }],
+            },
+          ],
+        },
+        { role: 'user', content: [{ type: 'something_new', body: 'OddPart' }] },
+      ],
+    },
+  ])
+  assert.ok(words(s.agentPrompt).has('created_at'))
+  assert.ok(!words(s.sent).has('created_at'))
+  for (const n of ['PromptName', 'ResultName', 'OddPart']) assert.ok(words(s.sent).has(n), n)
+  assert.ok(!words(s.sent).has('AssistantName'))
+  assert.deepEqual(s.toolResults, ['x\nResultName'])
+  assert.deepEqual(s.toolCalls, { bash: 1 })
+  assert.deepEqual(s.shellCommands, ['cat a.py'])
+  assert.deepEqual(leaksOf(s.sent, s.agentPrompt, new Set(['created_at', 'ResultName'])), {
+    leakedNames: ['created_at', 'ResultName'],
+    leakedOnlyInAgentPrompt: ['created_at'],
+  })
 })
 
 test('a Copilot session is headless, offline for its tools and logs what the model was sent', () => {

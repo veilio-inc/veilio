@@ -29,12 +29,17 @@ export const TOOLS = [
 ].join(',')
 
 // The same tools for Copilot: writes (Copilot's reading tools need no
-// permission) and each shell command TOOLS gives Claude Code's Bash.
+// permission) and each shell command TOOLS gives Claude Code's Bash, with
+// its `:*` (Copilot 1.0.116: `shell(mvn)` allows only a bare `mvn`). Copilot
+// names a python3 command `python3` whatever follows, so no rule can allow
+// only `python3 -m unittest`: both Copilot arms get every python3 alike
+// (live probe, 2026-11-30).
 export const COPILOT_TOOLS = [
   'write',
   ...TOOLS.split(',').flatMap((t) => {
     const m = /^Bash\((.+):\*\)$/.exec(t)
-    return m ? [`shell(${m[1]})`] : []
+    if (!m) return []
+    return [`shell(${m[1].startsWith('python3 ') ? 'python3' : m[1]}:*)`]
   }),
 ]
 
@@ -252,6 +257,32 @@ function commandOf(item) {
  * or an item in a shape not known here counts whole, every string in it: a
  * leak is over-reported, never missed.
  */
+/** An Anthropic Messages request (Copilot with a Claude model): `system` is
+ *  the agent's own prompt; an assistant's `tool_use` is a call, a
+ *  `tool_result` its result; any other part is counted whole, so a leak is
+ *  over-, never under-, reported. */
+function messagesRequest(r, n, { add, addOwn, calls, results }) {
+  if (r.system != null) addOwn(textOf(r.system))
+  for (const [i, m] of r.messages.entries()) {
+    if (m?.role === 'system' || m?.role === 'developer') {
+      addOwn(textOf(m.content))
+      continue
+    }
+    const parts = Array.isArray(m?.content) ? m.content : [m?.content ?? m]
+    for (const [j, part] of parts.entries()) {
+      if (part?.type === 'tool_use') {
+        calls.set(part.id ?? `${n}.${i}.${j}`, { name: part.name, arguments: part.input })
+      } else if (part?.type === 'tool_result') {
+        const t = textOf(part.content)
+        results.set(part.tool_use_id ?? `${n}.${i}.${j}`, t)
+        add(t)
+      } else if (m?.role === 'assistant' && (part?.type === 'text' || part?.type === 'thinking')) {
+        continue
+      } else add(textOf(part))
+    }
+  }
+}
+
 export function copilotSent(requests) {
   const texts = new Set()
   const add = (t) => t && texts.add(t)
@@ -263,6 +294,10 @@ export function copilotSent(requests) {
   const calls = new Map()
   const results = new Map()
   for (const r of requests) {
+    if (!Array.isArray(r.input) && Array.isArray(r.messages)) {
+      messagesRequest(r, requests.indexOf(r), { add, addOwn, calls, results })
+      continue
+    }
     if (!Array.isArray(r.input)) {
       add(textOf(r))
       continue
