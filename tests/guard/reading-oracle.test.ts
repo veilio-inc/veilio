@@ -337,6 +337,9 @@ describe.skipIf(process.platform === 'win32')('the reading oracle', () => {
         )
         for (const [shell, c] of row) {
           if (c.read > 0) continue
+          // bash and zsh do not take PS4 from the environment as root (act's
+          // container), so that channel cannot read there; it does as a user.
+          if (value === 'channel: PS4= -x' && process.getuid?.() === 0) continue
           // A value with two samples reads nothing when a loaded runner kills
           // both at the time limit: its commands get a second run, one at a time.
           let alive = false
