@@ -51,6 +51,11 @@ export type SessionState = {
   /** placeholder -> the name it stood for when shown (spec 085's shown set,
    *  T022d); absent in a file from before it */
   shown?: Record<string, string>
+  /** why the guard was stopped at the session's start, for `veilio guard
+   *  status`: no Copilot answer is known to reach the person (T022t) */
+  stopped?: string
+  /** what the guard had to say this session, each once (T022t) */
+  notices?: string[]
 }
 
 export type Loaded = { ok: true; state: SessionState } | { ok: false; reason: string }
@@ -141,7 +146,9 @@ function parse(text: string, agent: Agent, session: string): Loaded {
       (s.shown === null ||
         typeof s.shown !== 'object' ||
         Array.isArray(s.shown) ||
-        !Object.values(s.shown).every((v) => typeof v === 'string')))
+        !Object.values(s.shown).every((v) => typeof v === 'string'))) ||
+    (s.stopped !== undefined && typeof s.stopped !== 'string') ||
+    (s.notices !== undefined && !isStringArray(s.notices))
   )
     return { ok: false, reason: 'the session file is malformed' }
   return { ok: true, state: s as SessionState }

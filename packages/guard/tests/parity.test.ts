@@ -68,6 +68,8 @@ async function throughClaude(tool: string, args: ToolEvent, result: unknown) {
   freshHome()
   const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
   await g.load(root, home)
+  // The plugin's session start indexes the project, as Copilot's does (T022t).
+  await g.indexProject(Date.now() + 60_000)
   const out = await g.afterTool(tool, args, { result })
   if ('deny' in out) throw new Error(`withheld: ${out.deny}`)
   return { result: out.result, map: map() }
