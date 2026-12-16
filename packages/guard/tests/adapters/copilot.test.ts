@@ -88,6 +88,42 @@ describe('Copilot: the prompt', () => {
   })
 })
 
+describe('Copilot: a source file printed in the shell is read as code', () => {
+  // Pilot bench, 2026-11-30: `cat` of Python showed the model
+  // `key=__REDACTED_CREDENTIAL_1__ c: ...`, the configuration grammars
+  // reading `key=lambda` as a credential, and the session gave up.
+  const PY = [
+    'def plan(calls, slips):',
+    '    ordered = sorted(calls, key=lambda c: (-c.priority, c.eta_min))',
+    '    for slip in slips:',
+    '        key = (slip.length_m, slip.slip_id)',
+    '        if best is None or key < best[0]:',
+    '            best = (key, slip)',
+    `    api_key = "${KEY}"`,
+    '',
+  ].join('\n')
+  it.each([
+    'cat planner/plan.py',
+    'cd planner && cat plan.py',
+    'cat planner/plan.py planner/other.py',
+  ])('%s: code is kept, a real credential still goes', async (command) => {
+    mkdirSync(join(root, 'planner'))
+    writeFileSync(join(root, 'planner', 'plan.py'), PY)
+    writeFileSync(join(root, 'planner', 'other.py'), 'x = 1\n')
+    const payload = recorded('postToolUse-bash', (p) => {
+      ;(p.toolArgs as Record<string, unknown>).command = command
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `${PY}<shellId: 0 completed with exit code 0>`
+    })
+    const { out } = await answer(payload)
+    const text = JSON.parse(out).modifiedResult.textResultForLlm as string
+    expect(text).toContain('key=lambda c: (-c.priority')
+    expect(text).toContain('if best is None or key < best[0]:')
+    expect(text).toContain('best = (key, slip)')
+    expect(text).not.toContain(KEY)
+  })
+})
+
 describe('Copilot: after a tool', () => {
   it.each(['postToolUse-view', 'postToolUse-rg', 'postToolUse-bash'])(
     '%s: the result comes back masked as modifiedResult',

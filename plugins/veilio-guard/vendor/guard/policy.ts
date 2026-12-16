@@ -209,8 +209,9 @@ const FILTERS = new Set([
   'more',
 ])
 
-/** The language of a command's output, when the command prints exactly one
- *  source file (`cat src/a.ts | head -50`); otherwise unknown (spec 050 R2). */
+/** The language of a command's output, when the command prints source files
+ *  of one language (`cat src/a.ts | head -50`, `cat a.py b.py`); otherwise
+ *  unknown (spec 050 R2). */
 export function languageOfCommand(command: string): Language | 'unknown' {
   // `cd dir && cat file` is the one compound form worth reading: Claude writes it often.
   const body = command.replace(/^\s*cd\s+\S+\s*&&\s*/, '')
@@ -221,10 +222,13 @@ export function languageOfCommand(command: string): Language | 'unknown' {
   let args = first.slice(1).filter((w) => !w.startsWith('-') && !/^\d+$/.test(w))
   // sed's first operand is its script unless -e gave one.
   if (first[0] === 'sed' && !first.includes('-e')) args = args.slice(1)
-  const [file] = args
-  if (args.length !== 1 || file === undefined || /[*?[\]]/.test(file)) return 'unknown'
-  const language = languageOf(file.replace(/^['"]|['"]$/g, ''))
-  return language === 'auto' ? 'unknown' : language
+  // Several files of one language print that language (`cat a.py b.py`).
+  if (args.length === 0 || args.some((f) => /[*?[\]]/.test(f))) return 'unknown'
+  const languages = new Set(args.map((f) => languageOf(f.replace(/^['"]|['"]$/g, ''))))
+  const [language] = languages
+  return languages.size !== 1 || language === undefined || language === 'auto'
+    ? 'unknown'
+    : language
 }
 
 export function isSourcePath(path: string): boolean {

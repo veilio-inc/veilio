@@ -208,6 +208,13 @@ else {
   out.push(
     `| …of which only in the agent's own prompt | ${arms.map((a) => of(a).filter(has('leakedOnlyInAgentPrompt')).length).join(' | ')} |`
   )
+  // The headline: a name from the project's own text (a tool result, the
+  // prompt), not one the agent's built-in prompt happens to share.
+  const outside = (r) =>
+    (r.leakedNames ?? []).some((n) => !(r.leakedOnlyInAgentPrompt ?? []).includes(n))
+  out.push(
+    `| …outside the agent's own prompt | ${arms.map((a) => of(a).filter(outside).length).join(' | ')} |`
+  )
   out.push(
     `| distinct project names that reached it, most in one session | ${arms.map((a) => Math.max(0, ...of(a).map((r) => r.leakedNames?.length ?? 0))).join(' | ')} |`
   )
@@ -301,9 +308,11 @@ for (const r of runs) {
   const wantsGuard = r.arm.startsWith('guard-') || r.arm === 'copilot-guard'
   if (r.arm !== baselineOf(r.arm) && r.mapAfter === 0 && wantsGuard)
     warnings.push(`${r.task} ${r.arm} #${r.rep}: the map is empty after the session`)
-  if (r.arm !== baselineOf(r.arm) && r.leakedNames?.length)
+  const ownOnly = r.leakedOnlyInAgentPrompt ?? []
+  const leaked = (r.leakedNames ?? []).filter((n) => !ownOnly.includes(n))
+  if (r.arm !== baselineOf(r.arm) && leaked.length)
     warnings.push(
-      `${r.task} ${r.arm} #${r.rep}: project names reached the model (${r.leakedNames.slice(0, 5).join(', ')})`
+      `${r.task} ${r.arm} #${r.rep}: project names reached the model (${leaked.slice(0, 5).join(', ')})`
     )
   if (r.arm !== baselineOf(r.arm) && r.maskedKeywords?.length)
     warnings.push(

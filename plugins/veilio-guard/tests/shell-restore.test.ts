@@ -153,19 +153,22 @@ test('a command with no placeholder runs as before', async ($, on) => {
 // Security review of the git and MCP changes: reading git's configuration to
 // guard it was a deny-list with holes (global and system scopes, hooks
 // already in .git/hooks, submodule configs, a change between check and run).
-// git is no longer a reader: its output is still masked.
+// git is no longer a reader: its output is still masked. git diff and git
+// status say to run them with no path, as their output shows the same
+// placeholders (069 T022R3).
 test('a git command that names a placeholder is refused: git is not a reader', async ($, on) => {
   const seen = shell(on)
-  for (const command of [
-    'git diff __DIR__1',
-    'git log --oneline -- __DIR__1',
-    'git show HEAD:src/__CLS__1.ts',
-    'git status __DIR__1',
+  const notReader = `${READS}, and \`git\` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path.`
+  const noPath =
+    'git diff and git status take no placeholder path. Run `git diff` or `git status` with no path instead: their output is masked, so you see the same placeholders there.'
+  for (const [command, why] of [
+    ['git diff __DIR__1', noPath],
+    ['git log --oneline -- __DIR__1', notReader],
+    ['git show HEAD:src/__CLS__1.ts', notReader],
+    ['git status __DIR__1', noPath],
   ]) {
     const out = await $.tool.call({ tool: 'Bash', command, description: 'x' })
-    expect(`${command} -> ${out.deny}`).toBe(
-      `${command} -> Veilio refused this call: ${READS}, and \`git\` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path.`
-    )
+    expect(`${command} -> ${out.deny}`).toBe(`${command} -> Veilio refused this call: ${why}`)
   }
   expect(seen.length).toBe(0)
 })
