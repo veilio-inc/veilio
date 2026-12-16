@@ -32,6 +32,9 @@ import { writeRecordedMap } from './fixtures/recorded-map.ts'
 import { removedFileFor, stashDirFor } from '../src/adapters/copilot.ts'
 import { useHome } from './fixtures/temp-home.ts'
 
+// chmod cannot make a write fail for root (act's container); as a user it does.
+const AS_ROOT = process.getuid?.() === 0
+
 // Spec 069 T017 (research R11): Copilot writes rewritten arguments back into
 // the conversation history, so names are never restored through them. The
 // tool writes with placeholders; after it, the guard restores each file it
@@ -652,51 +655,57 @@ describe('Copilot: writes', () => {
     expect(readFileSync(b, 'utf8')).toBe(`import { ${CANARY} } from './ledger'\n`)
   })
 
-  it('an edit refused after its file was masked (the session could not be saved): the file goes back at once', async () => {
-    const path = join(root, 'src', 'ledger.ts')
-    const original = readFileSync(path, 'utf8')
-    const sessions = join(root, '.veilio', 'sessions')
-    // The stash (under the home directory) can be written, the session file cannot.
-    chmodSync(sessions, 0o555)
-    try {
-      const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
-      const a = await copilot.run({
-        ...recorded('preToolUse-apply_patch'),
-        toolName: 'edit',
-        toolArgs: args,
-      })
-      expect(a.kind).toBe('refuse')
-      expect(readFileSync(path, 'utf8')).toBe(original)
-      const left = stashDirFor(root, 's1')
-      expect(existsSync(left) ? readdirSync(left) : []).toEqual([])
-    } finally {
-      chmodSync(sessions, 0o755)
+  it.skipIf(AS_ROOT)(
+    'an edit refused after its file was masked (the session could not be saved): the file goes back at once',
+    async () => {
+      const path = join(root, 'src', 'ledger.ts')
+      const original = readFileSync(path, 'utf8')
+      const sessions = join(root, '.veilio', 'sessions')
+      // The stash (under the home directory) can be written, the session file cannot.
+      chmodSync(sessions, 0o555)
+      try {
+        const args = { path, old_str: 'export class __CLS__1 {', new_str: 'x' }
+        const a = await copilot.run({
+          ...recorded('preToolUse-apply_patch'),
+          toolName: 'edit',
+          toolArgs: args,
+        })
+        expect(a.kind).toBe('refuse')
+        expect(readFileSync(path, 'utf8')).toBe(original)
+        const left = stashDirFor(root, 's1')
+        expect(existsSync(left) ? readdirSync(left) : []).toEqual([])
+      } finally {
+        chmodSync(sessions, 0o755)
+      }
     }
-  })
+  )
 
-  it('an after-tool restore that fails partway keeps its stash, and the turn end finishes it', async () => {
-    const a = join(root, 'src', 'ledger.ts')
-    const sub = join(root, 'src', 'sub')
-    mkdirSync(sub)
-    const b = join(sub, 'use.ts')
-    const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Add File: ${b}\n+import { __CLS__1 } from '../ledger'\n*** End Patch\n`
-    await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
-    writeFileSync(a, readFileSync(a, 'utf8').replace('"ok"', '"done"'))
-    writeFileSync(b, "import { __CLS__1 } from '../ledger'\n")
-    chmodSync(sub, 0o555) // its restore cannot be written
-    const post = {
-      ...recorded('postToolUse-apply_patch'),
-      toolArgs: patch,
-      toolResult: { resultType: 'success', textResultForLlm: 'Done' },
+  it.skipIf(AS_ROOT)(
+    'an after-tool restore that fails partway keeps its stash, and the turn end finishes it',
+    async () => {
+      const a = join(root, 'src', 'ledger.ts')
+      const sub = join(root, 'src', 'sub')
+      mkdirSync(sub)
+      const b = join(sub, 'use.ts')
+      const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Add File: ${b}\n+import { __CLS__1 } from '../ledger'\n*** End Patch\n`
+      await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+      writeFileSync(a, readFileSync(a, 'utf8').replace('"ok"', '"done"'))
+      writeFileSync(b, "import { __CLS__1 } from '../ledger'\n")
+      chmodSync(sub, 0o555) // its restore cannot be written
+      const post = {
+        ...recorded('postToolUse-apply_patch'),
+        toolArgs: patch,
+        toolResult: { resultType: 'success', textResultForLlm: 'Done' },
+      }
+      await expect(copilot.run(post)).rejects.toThrow()
+      chmodSync(sub, 0o755)
+      await copilot.run(recorded('agentStop'))
+      expect(readFileSync(b, 'utf8')).toBe(`import { ${CANARY} } from '../ledger'\n`)
+      expect(readFileSync(a, 'utf8')).toBe(
+        `export class ${CANARY} {\n  settle() { return "done" }\n}\n`
+      )
     }
-    await expect(copilot.run(post)).rejects.toThrow()
-    chmodSync(sub, 0o755)
-    await copilot.run(recorded('agentStop'))
-    expect(readFileSync(b, 'utf8')).toBe(`import { ${CANARY} } from '../ledger'\n`)
-    expect(readFileSync(a, 'utf8')).toBe(
-      `export class ${CANARY} {\n  settle() { return "done" }\n}\n`
-    )
-  })
+  )
 
   // Security review: a repository can carry a .veilio folder of its own. A
   // stash planted there, or one naming a path outside the project, is never
@@ -805,26 +814,29 @@ describe('Copilot: writes', () => {
     expect(readFileSync(outside, 'utf8')).toBe(`export class ${CANARY} {}\n`)
   })
 
-  it('an edit whose files cannot all be prepared puts the masked ones back at once', async () => {
-    const a = join(root, 'src', 'ledger.ts')
-    const original = readFileSync(a, 'utf8')
-    const sub = join(root, 'src', 'ro')
-    mkdirSync(sub)
-    const b = join(sub, 'b.ts')
-    writeFileSync(b, `export const x = new ${CANARY}()\n`)
-    chmodSync(sub, 0o555) // b cannot be written masked
-    try {
-      const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Update File: ${b}\n@@\n-x\n+y\n*** End Patch\n`
-      const r = await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
-      expect(r.kind).toBe('refuse')
-      expect(readFileSync(a, 'utf8')).toBe(original)
-      expect(readFileSync(b, 'utf8')).toBe(`export const x = new ${CANARY}()\n`)
-      const left = stashDirFor(root, 's1')
-      expect(existsSync(left) ? readdirSync(left) : []).toEqual([])
-    } finally {
-      chmodSync(sub, 0o755)
+  it.skipIf(AS_ROOT)(
+    'an edit whose files cannot all be prepared puts the masked ones back at once',
+    async () => {
+      const a = join(root, 'src', 'ledger.ts')
+      const original = readFileSync(a, 'utf8')
+      const sub = join(root, 'src', 'ro')
+      mkdirSync(sub)
+      const b = join(sub, 'b.ts')
+      writeFileSync(b, `export const x = new ${CANARY}()\n`)
+      chmodSync(sub, 0o555) // b cannot be written masked
+      try {
+        const patch = `*** Begin Patch\n*** Update File: ${a}\n@@\n-  settle() { return "ok" }\n+  settle() { return "done" }\n*** Update File: ${b}\n@@\n-x\n+y\n*** End Patch\n`
+        const r = await copilot.run({ ...recorded('preToolUse-apply_patch'), toolArgs: patch })
+        expect(r.kind).toBe('refuse')
+        expect(readFileSync(a, 'utf8')).toBe(original)
+        expect(readFileSync(b, 'utf8')).toBe(`export const x = new ${CANARY}()\n`)
+        const left = stashDirFor(root, 's1')
+        expect(existsSync(left) ? readdirSync(left) : []).toEqual([])
+      } finally {
+        chmodSync(sub, 0o755)
+      }
     }
-  })
+  )
 
   // Security review: two identical calls share a stash key.
   it('an identical edit while the first is still pending is refused, and the first is left alone', async () => {
@@ -870,7 +882,7 @@ describe('Copilot: writes', () => {
     }
   })
 
-  it('a read-only file is not masked: the edit is refused', async () => {
+  it.skipIf(AS_ROOT)('a read-only file is not masked: the edit is refused', async () => {
     const path = join(root, 'src', 'ledger.ts')
     const original = readFileSync(path, 'utf8')
     chmodSync(path, 0o444)

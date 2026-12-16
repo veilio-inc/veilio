@@ -36,6 +36,9 @@ import {
   splitChain as coreSplitChain,
 } from '../src/shell.ts'
 
+// chmod cannot make a write fail for root (act's container); as a user it does.
+const AS_ROOT = process.getuid?.() === 0
+
 // Spec 069 research R13: on Copilot the guard cannot put a real name into a
 // tool's arguments (R11), so a file whose name is masked could not be opened,
 // run or edited (the T022 pilot: 0/1). Before the tool runs, the guard links
@@ -423,19 +426,22 @@ describe('placeholder-named links (R13)', () => {
     expect(readlinkSync(join(root, 'src', '__PKG__16.ts'))).toBe('vellumExpiry.ts')
   })
 
-  it('an edit refused after its links were made (the session could not be saved) takes them away again', async () => {
-    const sessions = join(root, '.veilio', 'sessions')
-    chmodSync(sessions, 0o555)
-    try {
-      const path = join(root, 'src', '__PKG__16.ts')
-      const a = await pre('edit', { path, old_str: 'export class __CLS__1 {}', new_str: 'x' })
-      expect(a.kind).toBe('refuse')
-      expect(existsSync(path)).toBe(false)
-      expect(readFileSync(join(root, 'src', 'vellumExpiry.ts'), 'utf8')).toContain(CANARY)
-    } finally {
-      chmodSync(sessions, 0o755)
+  it.skipIf(AS_ROOT)(
+    'an edit refused after its links were made (the session could not be saved) takes them away again',
+    async () => {
+      const sessions = join(root, '.veilio', 'sessions')
+      chmodSync(sessions, 0o555)
+      try {
+        const path = join(root, 'src', '__PKG__16.ts')
+        const a = await pre('edit', { path, old_str: 'export class __CLS__1 {}', new_str: 'x' })
+        expect(a.kind).toBe('refuse')
+        expect(existsSync(path)).toBe(false)
+        expect(readFileSync(join(root, 'src', 'vellumExpiry.ts'), 'utf8')).toContain(CANARY)
+      } finally {
+        chmodSync(sessions, 0o755)
+      }
     }
-  })
+  )
 
   // T022s: one shell allow-list. The link rule is the core's own check, and
   // everything it refuses Claude Code's restore refuses too.
