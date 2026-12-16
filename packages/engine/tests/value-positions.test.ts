@@ -125,10 +125,11 @@ describe('under warn and off a credential-keyed value is redacted, never mapped'
 })
 
 describe('value scanning stays linear on adversarial lines', () => {
-  // The fastest of three runs, so a JIT pause is not read as growth.
+  // The fastest of five runs, so a JIT pause or a loaded machine is not read
+  // as growth.
   const time = (text: string, opts: AnonymizeOptions): number => {
     let best = Infinity
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 5; i++) {
       const t = performance.now()
       anonymize(text, opts)
       best = Math.min(best, performance.now() - t)
