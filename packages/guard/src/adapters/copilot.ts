@@ -31,6 +31,7 @@ import {
 } from '../restore-on-disk.ts'
 import {
   hasDestroyed,
+  isQuarantined,
   loadRemoved,
   loadSession,
   startSession,
@@ -585,11 +586,12 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
         for (const [own, name] of g.quarantined) quarantine(name, own)
         // ...and what it showed, for the events after this one (T022d). Merged,
         // so a parallel event's entries stay; a name quarantined since it was
-        // shown is dropped, or it would stay in the project as written.
+        // shown is dropped, or it would stay in the project as written: here,
+        // or by a parallel event whose quarantine is only in the file.
         const held = new Set(g.quarantined.map(([, name]) => name))
         state.shown = Object.fromEntries(
           Object.entries({ ...state.shown, ...g.shownNames() }).filter(
-            ([, name]) => !held.has(name)
+            ([, name]) => !held.has(name) && !isQuarantined(state, name)
           )
         )
         note(state)

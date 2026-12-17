@@ -83,6 +83,12 @@ export function hasDestroyed(state: SessionState, value: string): boolean {
   return state.destroyed.includes(hashOf(state.salt, value))
 }
 
+/** Whether `state` records `name` as quarantined (T022u), by its salted hash:
+ *  called under updateSession's lock, it sees what parallel events wrote. */
+export function isQuarantined(state: SessionState, name: string): boolean {
+  return Object.hasOwn(state.quarantined ?? {}, hashOf(state.salt, name))
+}
+
 const code = (e: unknown) => (e as { code?: string }).code
 
 /** A path that exists must not be a link; a missing one is fine. */
