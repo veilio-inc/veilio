@@ -583,8 +583,15 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       (state, mark, quarantine) => {
         for (const value of g.destroyed.values) mark(value)
         for (const [own, name] of g.quarantined) quarantine(name, own)
-        // ...and what it showed, for the events after this one (T022d).
-        state.shown = { ...state.shown, ...g.shownNames() }
+        // ...and what it showed, for the events after this one (T022d). Merged,
+        // so a parallel event's entries stay; a name quarantined since it was
+        // shown is dropped, or it would stay in the project as written.
+        const held = new Set(g.quarantined.map(([, name]) => name))
+        state.shown = Object.fromEntries(
+          Object.entries({ ...state.shown, ...g.shownNames() }).filter(
+            ([, name]) => !held.has(name)
+          )
+        )
         note(state)
       },
       Date.now(),
