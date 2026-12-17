@@ -547,6 +547,22 @@ describe('placeholder-named links (R13)', () => {
     expect(existsSync(link)).toBe(false)
   })
 
+  // Code review of T022u: two sessions' hooks each read, change and write
+  // .git/info/exclude; without a lock one write can drop the other's block.
+  it('the exclude file is changed only under its lock', async () => {
+    const exclude = join(root, '.git', 'info', 'exclude')
+    writeFileSync(exclude, '# mine\n')
+    writeFileSync(`${exclude}.lock`, 'another hook')
+    write('locked/real.ts', 'export const r = 1\n')
+    const link = join(root, 'locked', '__PKG__57.ts')
+    const making = makeLinks([{ link, target: 'real.ts' }], { root, dir: join(home, 'links-lock') })
+    await new Promise((r) => setTimeout(r, 150))
+    expect(readFileSync(exclude, 'utf8')).toBe('# mine\n')
+    rmSync(`${exclude}.lock`)
+    await making
+    expect(readFileSync(exclude, 'utf8')).toContain('/locked/__PKG__57.ts')
+  })
+
   it('a new file under a placeholder name is still refused', async () => {
     const a = await pre('create', { path: 'src/__PKG__77.ts', file_text: 'x' })
     expect(a.kind).toBe('refuse')
