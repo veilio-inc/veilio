@@ -15,7 +15,12 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DEADLINE_MS } from '@veilio-inc/guard'
 import { parseArgs } from '../src/args.js'
-import { runGuardInstall, runGuardUninstall, type GuardDeps } from '../src/guard-install.js'
+import {
+  INSTRUCTIONS_NAME_MASKED,
+  runGuardInstall,
+  runGuardUninstall,
+  type GuardDeps,
+} from '../src/guard-install.js'
 import type { Io } from '../src/commands.js'
 
 // Spec 069 T019: `veilio guard install|uninstall --agent copilot`. Copilot
@@ -448,6 +453,51 @@ describe('veilio guard install --agent copilot', () => {
       }
     }
   )
+
+  // 034 edge case (founder decision of 2026-12-07, T022w): Copilot puts
+  // AGENTS.md and .github/copilot-instructions.md into its own prompt, which
+  // no hook sees, so install warns when one names something the map masks.
+  describe('an instructions file that names a masked name', () => {
+    const map = () => {
+      mkdirSync(join(cwd, '.veilio'), { recursive: true })
+      writeFileSync(
+        join(cwd, '.veilio', 'map.json'),
+        JSON.stringify({ version: 1, map: { __CLS__1: 'ZorblaxQuintLedger' } })
+      )
+    }
+    const install = () =>
+      runGuardInstall({ agent: 'copilot', acceptUnverified: false }, io(), deps())
+
+    it.each(['AGENTS.md', '.github/copilot-instructions.md'])(
+      '%s naming one: a warning',
+      async (file) => {
+        map()
+        mkdirSync(join(cwd, '.github'), { recursive: true })
+        writeFileSync(join(cwd, file), 'Start with ZorblaxQuintLedger.settle().\n')
+        expect(await install()).toBe(0)
+        expect(all()).toContain(INSTRUCTIONS_NAME_MASKED(file))
+      }
+    )
+
+    it('a file naming none of them, a name only inside a longer word: no warning', async () => {
+      map()
+      writeFileSync(
+        join(cwd, 'AGENTS.md'),
+        'Run the tests. ZorblaxQuintLedgerFactory is generated.\n'
+      )
+      expect(await install()).toBe(0)
+      expect(all()).not.toContain(INSTRUCTIONS_NAME_MASKED('AGENTS.md'))
+    })
+
+    it('no such file, or no map: no warning, and installed', async () => {
+      map()
+      expect(await install()).toBe(0)
+      rmSync(join(cwd, '.veilio'), { recursive: true })
+      writeFileSync(join(cwd, 'AGENTS.md'), 'Start with ZorblaxQuintLedger.\n')
+      expect(await install()).toBe(0)
+      expect(all()).not.toContain(INSTRUCTIONS_NAME_MASKED('AGENTS.md'))
+    })
+  })
 
   it('an agent the guard has no adapter for is refused', async () => {
     expect(await runGuardInstall({ agent: 'notepad', acceptUnverified: false }, io(), deps())).toBe(
