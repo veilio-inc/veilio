@@ -56,6 +56,10 @@ export type SessionState = {
   stopped?: string
   /** what the guard had to say this session, each once (T022t) */
   notices?: string[]
+  /** sha256(salt, NUL, name) -> its `__QUARANTINED__<n>`: the names masked
+   *  for holding a removed credential, the names themselves only in the
+   *  `removed` file (T022u); absent in a file from before it */
+  quarantined?: Record<string, string>
 }
 
 export type Loaded = { ok: true; state: SessionState } | { ok: false; reason: string }
@@ -66,6 +70,7 @@ const LOCK_WAIT_MS = 3_000
 // 25 s, hook/failclosed.ts DEADLINE_MS), so only a dead holder's lock is taken over.
 const STALE_LOCK_MS = 60_000
 const ID = /^[A-Za-z0-9._-]{1,200}$/
+const QUARANTINED = /^__QUARANTINED__[1-9][0-9]{0,8}$/
 
 export function sessionPath(root: string, agent: Agent, session: string): string {
   return join(root, STORE_DIR, 'sessions', `${agent}-${session}.json`)
@@ -148,7 +153,12 @@ function parse(text: string, agent: Agent, session: string): Loaded {
         Array.isArray(s.shown) ||
         !Object.values(s.shown).every((v) => typeof v === 'string'))) ||
     (s.stopped !== undefined && typeof s.stopped !== 'string') ||
-    (s.notices !== undefined && !isStringArray(s.notices))
+    (s.notices !== undefined && !isStringArray(s.notices)) ||
+    (s.quarantined !== undefined &&
+      (s.quarantined === null ||
+        typeof s.quarantined !== 'object' ||
+        Array.isArray(s.quarantined) ||
+        !Object.values(s.quarantined).every((v) => typeof v === 'string' && QUARANTINED.test(v))))
   )
     return { ok: false, reason: 'the session file is malformed' }
   return { ok: true, state: s as SessionState }
@@ -181,13 +191,16 @@ export function loadSession(root: string, agent: Agent, session: string): Loaded
   }
 }
 
-/** The values in `path` that `state` destroyed. One of its hashes without a
+/** The values in `path` that `state` destroyed, and its quarantined names
+ *  with their placeholders, in placeholder order. One of its hashes without a
  *  value, or any doubt about the file, is an error: the caller fails closed. */
 export function loadRemoved(
   path: string,
   state: SessionState
-): { ok: true; values: string[] } | { ok: false; reason: string } {
-  if (state.destroyed.length === 0) return { ok: true, values: [] }
+): { ok: true; values: string[]; quarantined: [string, string][] } | { ok: false; reason: string } {
+  const quarantine = state.quarantined ?? {}
+  if (state.destroyed.length === 0 && Object.keys(quarantine).length === 0)
+    return { ok: true, values: [], quarantined: [] }
   try {
     const st = lstatSync(path)
     if (!st.isFile() || (st.mode & 0o077) !== 0)
@@ -197,9 +210,18 @@ export function loadRemoved(
       return { ok: false, reason: 'the file of removed credentials is malformed' }
     // A value with no hash is left from an update that did not finish: not this session's.
     const values = [...new Set(all)].filter((v) => hasDestroyed(state, v))
-    if (values.length < state.destroyed.length)
+    const quarantined = [...new Set(all)].flatMap((v): [string, string][] => {
+      const own = quarantine[hashOf(state.salt, v)]
+      return own === undefined ? [] : [[own, v]]
+    })
+    if (
+      values.length < state.destroyed.length ||
+      quarantined.length < Object.keys(quarantine).length
+    )
       return { ok: false, reason: 'a credential this session removed is no longer on record' }
-    return { ok: true, values }
+    const n = (own: string) => Number(own.replace(/\D/g, ''))
+    quarantined.sort(([a], [b]) => n(a) - n(b))
+    return { ok: true, values, quarantined }
   } catch (e) {
     return {
       ok: false,
@@ -316,15 +338,19 @@ export async function withLock<T>(path: string, fn: () => Promise<T>): Promise<T
   }
 }
 
+/** Records a quarantined name under its placeholder, as `mark` does a value. */
+type Quarantine = (name: string, placeholder: string) => void
+
 /** Read, change and write the session's state under a lock, so two hook
  *  processes of one session keep both their changes. `mark` records a
  *  destroyed credential by its salted hash, and its value in `removed` when
- *  the caller names that file (see loadRemoved). */
+ *  the caller names that file (see loadRemoved); `quarantine` a quarantined
+ *  name the same way, with its placeholder (T022u). */
 export function updateSession(
   root: string,
   agent: Agent,
   session: string,
-  change: (state: SessionState, mark: (value: string) => void) => void,
+  change: (state: SessionState, mark: (value: string) => void, quarantine: Quarantine) => void,
   now: number,
   removed?: string
 ): Loaded {
@@ -364,7 +390,7 @@ function write(
   root: string,
   agent: Agent,
   session: string,
-  change: (state: SessionState, mark: (value: string) => void) => void,
+  change: (state: SessionState, mark: (value: string) => void, quarantine: Quarantine) => void,
   now: number,
   mode: 'start' | 'resume' | 'update',
   removed?: string
@@ -387,11 +413,19 @@ function write(
       if (!loaded.ok) return loaded
       const state = loaded.state
       const marked: string[] = []
-      change(state, (value) => {
-        const h = hashOf(state.salt, value)
-        if (!state.destroyed.includes(h)) state.destroyed.push(h)
-        marked.push(value)
-      })
+      change(
+        state,
+        (value) => {
+          const h = hashOf(state.salt, value)
+          if (!state.destroyed.includes(h)) state.destroyed.push(h)
+          marked.push(value)
+        },
+        (name, placeholder) => {
+          if (!QUARANTINED.test(placeholder)) throw new Error('not a quarantine placeholder')
+          ;(state.quarantined ??= {})[hashOf(state.salt, name)] = placeholder
+          marked.push(name)
+        }
+      )
       const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
       const fd = openSync(tmp, 'wx', 0o600)
       try {

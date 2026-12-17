@@ -521,6 +521,30 @@ export class Guard {
     if (hold) this.destroyed.hold(name, own)
   }
 
+  /** Each quarantined name with its placeholder, for the next event's process (T022u). */
+  get quarantined(): [string, string][] {
+    return Object.entries(this.quarantine)
+  }
+
+  /** T022u: an earlier event's quarantine, after its removed values are
+   *  learned: each name under the placeholder already shown for it, held as
+   *  it was (a held name is among the removed values); new names are numbered
+   *  after them. Two parallel events may have given one number to two names:
+   *  the later name takes a new one rather than lose its quarantine. */
+  restoreQuarantine(entries: readonly [string, string][]): void {
+    const held = new Set(this.destroyed.values)
+    for (const [own] of entries)
+      this.quarantineNext = Math.max(
+        this.quarantineNext,
+        Number(own.slice('__QUARANTINED__'.length))
+      )
+    for (const [own, name] of entries) {
+      if (!(own in this.quarantine) && !this.quarantinedNames.has(name))
+        this.quarantinedNames.set(name, own)
+      this.quarantineName(name, held.has(name))
+    }
+  }
+
   /** What masking reads: the saved map and this session's quarantine. */
   get map(): SymbolMap {
     this.settle()

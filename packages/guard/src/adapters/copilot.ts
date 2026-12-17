@@ -567,6 +567,8 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       `Veilio could not read this session's state (${removed.reason}). Start a new Copilot session.`
     )
   g.destroyed.learn(removed.values)
+  // ...and a name quarantined for holding one keeps its placeholder (T022u).
+  g.restoreQuarantine(removed.quarantined)
   const held = loaded.state
   g.rememberShown(held.shown ?? {})
   const budget = g.invocation()
@@ -578,8 +580,9 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       g.root,
       'copilot',
       session,
-      (state, mark) => {
+      (state, mark, quarantine) => {
         for (const value of g.destroyed.values) mark(value)
+        for (const [own, name] of g.quarantined) quarantine(name, own)
         // ...and what it showed, for the events after this one (T022d).
         state.shown = { ...state.shown, ...g.shownNames() }
         note(state)

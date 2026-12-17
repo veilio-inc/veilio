@@ -23,7 +23,7 @@ import { Guard, MCP_IGNORED } from '../../src/guard.ts'
 import { DEADLINE_MS } from '../../src/hook/failclosed.ts'
 import { nodeIO } from '../../src/hook/node-io.ts'
 import { STAMP, hash } from '../../src/hook/stamp.ts'
-import { loadSession } from '../../src/session-state.ts'
+import { loadSession, updateSession } from '../../src/session-state.ts'
 import { useHome } from '../fixtures/temp-home.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
@@ -467,6 +467,71 @@ describe('Copilot: the credentials a session removed, kept for its next events (
     })
     expect(existsSync(folder)).toBe(true)
     expect(existsSync(old)).toBe(false)
+  })
+})
+
+// T022u: each event is a new process. A name sharing 12 characters with a
+// credential removed in an earlier event is quarantined in a later one (the
+// values are learned first, T022y7), and the quarantine itself is kept for
+// the session: a name keeps its placeholder, and a new one gets a number of
+// its own instead of one already shown for another name.
+describe('Copilot: a name holding a removed credential, across events (T022u)', () => {
+  const secret = 'Qm7vX2kLp9RtW4zN8sJd'
+  const view = (file: string, text: string) => {
+    writeFileSync(join(root, 'src', file), text)
+    return recorded('postToolUse-view', (p) => {
+      ;(p.toolArgs as Record<string, unknown>).path = join(root, 'src', file)
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  }
+  const shown = async (payload: Record<string, unknown>) =>
+    JSON.parse((await answer(payload)).out).modifiedResult.textResultForLlm as string
+  beforeEach(async () => {
+    const removed = recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = `password = "${secret}"\n`
+    })
+    expect((await answer(removed)).out).not.toContain(secret)
+  })
+
+  it('a name sharing 12 characters with it is quarantined in a later event, never saved', async () => {
+    expect(await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))).toBe(
+      'export class __QUARANTINED__1 {}\n'
+    )
+    expect(readFileSync(join(root, '.veilio', 'map.json'), 'utf8')).not.toContain('Qm7vX2kLp9Rt')
+  })
+
+  it('each quarantined name keeps its placeholder, and a new one gets the next number', async () => {
+    const worker = view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n')
+    expect(await shown(worker)).toBe('export class __QUARANTINED__1 {}\n')
+    expect(await shown(view('panel.ts', 'export class Lp9RtW4zN8sJdView {}\n'))).toBe(
+      'export class __QUARANTINED__2 {}\n'
+    )
+    expect(await shown(worker)).toBe('export class __QUARANTINED__1 {}\n')
+  })
+
+  it('two names one number apart from parallel events: the second takes a number of its own', async () => {
+    const both = updateSession(
+      root,
+      'copilot',
+      's1',
+      (_, __, quarantine) => {
+        quarantine('Qm7vX2kLp9RtWorker', '__QUARANTINED__1')
+        quarantine('Lp9RtW4zN8sJdView', '__QUARANTINED__1')
+      },
+      Date.now(),
+      removedFileFor(root, 's1')
+    )
+    expect(both.ok).toBe(true)
+    const worker = await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))
+    const panel = await shown(view('panel.ts', 'export class Lp9RtW4zN8sJdView {}\n'))
+    expect(new Set([worker, panel]).size).toBe(2)
+  })
+
+  it('the names are kept outside the project; its session file holds none', async () => {
+    await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))
+    const inProject = readFileSync(join(root, '.veilio', 'sessions', 'copilot-s1.json'), 'utf8')
+    expect(inProject).not.toContain('Qm7vX2kLp9Rt')
+    expect(inProject).toContain('__QUARANTINED__1')
   })
 })
 
