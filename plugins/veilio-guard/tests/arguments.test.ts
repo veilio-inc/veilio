@@ -376,7 +376,7 @@ test('a shell command naming a placeholder the map does not have is refused befo
   })
   expect(seen.length).toBe(0)
   expect(out.deny).toContain('__FN__9')
-  expect(out.deny).toContain('Edit')
+  expect(out.deny).toContain('your file-editing tool')
 })
 
 test('a shell command with a re-cased placeholder is refused too', async ($, on) => {

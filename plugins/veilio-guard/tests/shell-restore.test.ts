@@ -26,7 +26,7 @@ const READS =
 const REFUSED: [string, string][] = [
   [
     'echo __CLS__1 | fold -w1',
-    `Veilio refused this call: ${READS}, and \`echo\` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path.`,
+    `Veilio refused this call: ${READS}, and \`echo\` is not one of those. Use your file-reading, editing or search tool instead, or name the file by its full path.`,
   ],
   ['echo __CLS__1 | base64', '`echo` is not one of those'],
   ['echo __CLS__1 | xxd -p', '`echo` is not one of those'],
@@ -158,7 +158,7 @@ test('a command with no placeholder runs as before', async ($, on) => {
 // placeholders (069 T022R3).
 test('a git command that names a placeholder is refused: git is not a reader', async ($, on) => {
   const seen = shell(on)
-  const notReader = `${READS}, and \`git\` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path.`
+  const notReader = `${READS}, and \`git\` is not one of those. Use your file-reading, editing or search tool instead, or name the file by its full path.`
   const noPath =
     'git diff and git status take no placeholder path. Run `git diff` or `git status` with no path instead: their output is masked, so you see the same placeholders there.'
   for (const [command, why] of [

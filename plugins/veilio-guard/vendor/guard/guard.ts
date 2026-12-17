@@ -2663,7 +2663,7 @@ export class Guard {
 
     // An edit, or a shell command, which can write a file too (sed -i, echo >).
     const writes = policy.mode === 'strict' || policy.command !== undefined
-    const viaEdit = policy.command ? '. Make the change with the Edit tool' : ''
+    const viaEdit = policy.command ? '. Make the change with your file-editing tool' : ''
 
     // A redaction token written to a file would replace the real credential
     // for good: refused, so the line is edited by a person.

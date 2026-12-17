@@ -386,13 +386,13 @@ describe('restoreRefusal (spec 078)', () => {
     expect(restoreRefusal(command, 'Bash')).toBe(
       /^git (diff|status)\b/.test(command)
         ? GIT_WITH_NO_PATH
-        : 'a shell command gets real names back only when it reads files or runs tests (cat, head, tail, grep, rg, ls, find, wc, a test runner), and `git` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path'
+        : 'a shell command gets real names back only when it reads files or runs tests (cat, head, tail, grep, rg, ls, find, wc, a test runner), and `git` is not one of those. Use your file-reading, editing or search tool instead, or name the file by its full path'
     )
   })
 
   it('refuses every PowerShell command', () => {
     expect(restoreRefusal('Get-Content src/__X__1.ts', 'PowerShell')).toBe(
-      'PowerShell commands get no real names back yet. Use the Read, Edit, Write or Grep tool'
+      'PowerShell commands get no real names back yet. Use your file-reading, editing or search tool instead'
     )
   })
 
