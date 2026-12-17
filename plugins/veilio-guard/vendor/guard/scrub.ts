@@ -35,6 +35,18 @@ import type { Block } from './mapfile.ts'
 
 export type SymbolMap = Record<string, string>
 
+/** A name masked for holding a removed credential, under its own
+ *  placeholder `__QUARANTINED__<n>` (n from 1), as the pair [placeholder,
+ *  name] (review of 7b930ad, T022u). The one place that spells it. */
+const QUARANTINED_BASE = '__QUARANTINED__'
+export type Quarantined = [own: string, name: string]
+export const quarantinePlaceholder = (n: number): string => `${QUARANTINED_BASE}${n}`
+/** The number of a quarantine placeholder, or null when `own` is not one. */
+export function quarantineNumber(own: string): number | null {
+  const m = /^__QUARANTINED__([1-9][0-9]{0,8})$/.exec(own)
+  return m ? Number(m[1]) : null
+}
+
 /** The placeholder kinds whose values are masked on purpose and must never be
  *  newly restored into a tool's arguments, nor read back by the last scan: a
  *  regulated number, a value marked by hand, a quarantined name. One list for
@@ -42,7 +54,7 @@ export type SymbolMap = Record<string, string>
 export const NEVER_RESTORED: readonly string[] = [
   ...Object.values(REGULATED_BASES).filter((b): b is string => typeof b === 'string'),
   MANUAL_BASE,
-  '__QUARANTINED__',
+  QUARANTINED_BASE,
 ]
 
 /** What masking knows about the text in hand (spec 050): its language, the
@@ -821,7 +833,7 @@ export function restoresNeverRestored(
     if (!base || !Object.hasOwn(map, p) || wholeTokenIn(before, map[p]!)) continue
     return base === MANUAL_BASE
       ? { kind: 'manual' }
-      : base === '__QUARANTINED__'
+      : base === QUARANTINED_BASE
         ? { kind: 'credential' }
         : { kind: 'regulated', label: REGULATED_LABELS.get(base) }
   }

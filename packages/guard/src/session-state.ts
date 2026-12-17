@@ -31,6 +31,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { STORE_DIR } from './engine.ts'
+import { quarantineNumber, type Quarantined } from './scrub.ts'
 
 export type Agent = 'copilot' | 'codex' | 'cursor' | 'antigravity'
 
@@ -70,7 +71,6 @@ const LOCK_WAIT_MS = 3_000
 // 25 s, hook/failclosed.ts DEADLINE_MS), so only a dead holder's lock is taken over.
 const STALE_LOCK_MS = 60_000
 const ID = /^[A-Za-z0-9._-]{1,200}$/
-const QUARANTINED = /^__QUARANTINED__[1-9][0-9]{0,8}$/
 
 export function sessionPath(root: string, agent: Agent, session: string): string {
   return join(root, STORE_DIR, 'sessions', `${agent}-${session}.json`)
@@ -164,7 +164,9 @@ function parse(text: string, agent: Agent, session: string): Loaded {
       (s.quarantined === null ||
         typeof s.quarantined !== 'object' ||
         Array.isArray(s.quarantined) ||
-        !Object.values(s.quarantined).every((v) => typeof v === 'string' && QUARANTINED.test(v))))
+        !Object.values(s.quarantined).every(
+          (v) => typeof v === 'string' && quarantineNumber(v) !== null
+        )))
   )
     return { ok: false, reason: 'the session file is malformed' }
   return { ok: true, state: s as SessionState }
@@ -203,7 +205,7 @@ export function loadSession(root: string, agent: Agent, session: string): Loaded
 export function loadRemoved(
   path: string,
   state: SessionState
-): { ok: true; values: string[]; quarantined: [string, string][] } | { ok: false; reason: string } {
+): { ok: true; values: string[]; quarantined: Quarantined[] } | { ok: false; reason: string } {
   const quarantine = state.quarantined ?? {}
   if (state.destroyed.length === 0 && Object.keys(quarantine).length === 0)
     return { ok: true, values: [], quarantined: [] }
@@ -216,7 +218,7 @@ export function loadRemoved(
       return { ok: false, reason: 'the file of removed credentials is malformed' }
     // A value with no hash is left from an update that did not finish: not this session's.
     const values = [...new Set(all)].filter((v) => hasDestroyed(state, v))
-    const quarantined = [...new Set(all)].flatMap((v): [string, string][] => {
+    const quarantined = [...new Set(all)].flatMap((v): Quarantined[] => {
       const own = quarantine[hashOf(state.salt, v)]
       return own === undefined ? [] : [[own, v]]
     })
@@ -225,8 +227,7 @@ export function loadRemoved(
       quarantined.length < Object.keys(quarantine).length
     )
       return { ok: false, reason: 'a credential this session removed is no longer on record' }
-    const n = (own: string) => Number(own.replace(/\D/g, ''))
-    quarantined.sort(([a], [b]) => n(a) - n(b))
+    quarantined.sort(([a], [b]) => quarantineNumber(a)! - quarantineNumber(b)!)
     return { ok: true, values, quarantined }
   } catch (e) {
     return {
@@ -346,6 +347,13 @@ export async function withLock<T>(path: string, fn: () => Promise<T>): Promise<T
 
 /** Records a quarantined name under its placeholder, as `mark` does a value. */
 type Quarantine = (name: string, placeholder: string) => void
+/** What an update does to the state: `mark` records a destroyed value,
+ *  `quarantine` a quarantined name (see updateSession). */
+export type Change = (
+  state: SessionState,
+  mark: (value: string) => void,
+  quarantine: Quarantine
+) => void
 
 /** Read, change and write the session's state under a lock, so two hook
  *  processes of one session keep both their changes. `mark` records a
@@ -356,7 +364,7 @@ export function updateSession(
   root: string,
   agent: Agent,
   session: string,
-  change: (state: SessionState, mark: (value: string) => void, quarantine: Quarantine) => void,
+  change: Change,
   now: number,
   removed?: string
 ): Loaded {
@@ -396,7 +404,7 @@ function write(
   root: string,
   agent: Agent,
   session: string,
-  change: (state: SessionState, mark: (value: string) => void, quarantine: Quarantine) => void,
+  change: Change,
   now: number,
   mode: 'start' | 'resume' | 'update',
   removed?: string
@@ -427,7 +435,8 @@ function write(
           marked.push(value)
         },
         (name, placeholder) => {
-          if (!QUARANTINED.test(placeholder)) throw new Error('not a quarantine placeholder')
+          if (quarantineNumber(placeholder) === null)
+            throw new Error('not a quarantine placeholder')
           ;(state.quarantined ??= {})[hashOf(state.salt, name)] = placeholder
           marked.push(name)
         }
