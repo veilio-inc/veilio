@@ -216,6 +216,8 @@ export async function makeLinks(
   const todo: Plan[] = []
   for (const p of new Map(plans.map((p) => [p.link, p])).values()) {
     const name = basename(p.link)
+    // A line break would end its line in .git/info/exclude (code review).
+    if (/[\r\n]/.test(p.link)) return { deny: `${name} could not be linked` }
     if (!(await insideProject(realRoot, join(dirname(p.link), p.target))))
       return { deny: `${name} leads outside the project` }
     const there = await lstat(p.link).catch(() => null)
@@ -283,7 +285,16 @@ function syncExclude(root: string, dir: string, links: readonly Link[]): void {
     text = text.slice(0, start) + text.slice(stop + end.length + 1)
   }
   if (links.length) {
-    const lines = links.map((l) => `/${relative(top, l.link).split('\\').join('/')}`)
+    // Each a gitignore pattern: its glob characters, a backslash and a
+    // trailing space are escaped, so it names only this path.
+    const lines = links.map(
+      (l) =>
+        `/${relative(top, l.link)
+          .split('\\')
+          .join('/')
+          .replace(/[*?[\\]/g, '\\$&')
+          .replace(/ $/, '\\ ')}`
+    )
     text += `${text === '' || text.endsWith('\n') ? '' : '\n'}${begin}\n${lines.join('\n')}\n${end}\n`
   }
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`

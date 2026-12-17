@@ -518,6 +518,35 @@ describe('placeholder-named links (R13)', () => {
     expect(readFileSync(join(root, '.git', 'info', 'exclude'), 'utf8')).toBe('# mine\n*.log\n')
   })
 
+  // Code review of T022u: the exclude line is a gitignore pattern, so a
+  // folder name with glob characters must be written escaped, and a path with
+  // a line break would write a second pattern of its own.
+  it('a link in a folder whose name holds glob characters is hidden from git too', async () => {
+    write('a[b]*/real.ts', 'export const r = 1\n')
+    const link = join(root, 'a[b]*', '__PKG__55.ts')
+    const r = await makeLinks([{ link, target: 'real.ts' }], {
+      root,
+      dir: join(home, 'links-glob'),
+    })
+    expect(r).toEqual({ made: [{ link, target: 'real.ts' }] })
+    const status = execFileSync('git', ['status', '--porcelain', '-uall'], {
+      cwd: root,
+      encoding: 'utf8',
+    })
+    expect(status).not.toContain('__PKG__55')
+  })
+
+  it('a link whose path holds a line break is refused, and nothing is linked', async () => {
+    write('x\ny/real.ts', 'export const r = 1\n')
+    const link = join(root, 'x\ny', '__PKG__56.ts')
+    const r = await makeLinks([{ link, target: 'real.ts' }], {
+      root,
+      dir: join(home, 'links-newline'),
+    })
+    expect(r).toEqual({ deny: '__PKG__56.ts could not be linked' })
+    expect(existsSync(link)).toBe(false)
+  })
+
   it('a new file under a placeholder name is still refused', async () => {
     const a = await pre('create', { path: 'src/__PKG__77.ts', file_text: 'x' })
     expect(a.kind).toBe('refuse')
