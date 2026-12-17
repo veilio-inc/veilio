@@ -14,7 +14,14 @@ import { mkdir, readFile, rm, rmdir } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { VERIFIED, buildProjectIndex, hookProgram } from '@veilio-inc/guard'
+import {
+  VERIFIED,
+  buildProjectIndex,
+  hookProgram,
+  newerThanVerified,
+  olderThanVerified,
+  parseVersion,
+} from '@veilio-inc/guard'
 import type { Io } from './commands.js'
 import { writeSecretJson } from './secret-file.js'
 
@@ -120,24 +127,6 @@ function ours(file: string): boolean {
   }
 }
 const NOT_OURS = (path: string) => `${path} was not written by veilio guard install; left as it is.`
-
-function parseVersion(text: string): [number, number, number] | null {
-  const m = /(\d+)\.(\d+)\.(\d+)/.exec(text)
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
-}
-
-/** Newer major or minor than verified: not verified (R7). */
-function newerThanVerified(seen: [number, number, number], verified: string): boolean {
-  const v = parseVersion(verified)!
-  return seen[0] > v[0] || (seen[0] === v[0] && seen[1] > v[1])
-}
-
-/** Any older version than verified, patch included: below the floor. */
-function olderThanVerified(seen: [number, number, number], verified: string): boolean {
-  const v = parseVersion(verified)!
-  const i = seen.findIndex((n, k) => n !== v[k])
-  return i !== -1 && seen[i] < v[i]
-}
 
 export async function runGuardInstall(
   opts: { agent: string | null; acceptUnverified: boolean },

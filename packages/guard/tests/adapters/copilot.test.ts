@@ -25,6 +25,8 @@ import { nodeIO } from '../../src/hook/node-io.ts'
 import { STAMP, hash } from '../../src/hook/stamp.ts'
 import { loadSession, updateSession } from '../../src/session-state.ts'
 import { useHome } from '../fixtures/temp-home.ts'
+import { useCopilot } from '../fixtures/fake-copilot.ts'
+import { VERIFIED } from '../../src/package.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
 // (T002, Copilot 1.0.105). Each test runs a recorded payload through the
@@ -468,6 +470,69 @@ describe('Copilot: the credentials a session removed, kept for its next events (
     expect(existsSync(folder)).toBe(true)
     expect(existsSync(old)).toBe(false)
   })
+})
+
+// FR-019 (founder decision of 2026-12-07, T022w): Copilot updates itself
+// after the install, so each session start reads `copilot --version`. A newer
+// minor than the verified one stops the guard for the session, its reason kept
+// where a stopped guard's is (T022t); so does a version that cannot be read.
+describe('Copilot: the version, checked at session start (FR-019)', () => {
+  const [major, minor, patch] = VERIFIED.copilot.split('.').map(Number) as [number, number, number]
+  let restore: () => void = () => {}
+  afterEach(() => restore())
+  const startWith = async (body: string) => {
+    restore = useCopilot(body)
+    return copilot.run(
+      recorded('sessionStart', (p) => (p.sessionId = 's3')),
+      'sessionStart'
+    )
+  }
+  const later = () => answer(recorded('postToolUse-view', (p) => (p.sessionId = 's3')))
+  const stopped = () => {
+    const loaded = loadSession(root, 'copilot', 's3')
+    if (!loaded.ok) throw new Error(loaded.reason)
+    return loaded.state.stopped
+  }
+
+  it('a newer minor stops the guard: the reason is kept, and every later event fails closed', async () => {
+    expect(await startWith(`echo "GitHub Copilot CLI ${major}.${minor + 1}.0."`)).toEqual({
+      kind: 'allow',
+    })
+    expect(stopped()).toContain(`${major}.${minor + 1}.0`)
+    const { answer: a, out } = await later()
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+    const prompt = await copilot.run(recorded('userPromptTransformed', (p) => (p.sessionId = 's3')))
+    expect(prompt.kind).toBe('block-prompt')
+  })
+
+  it.each([
+    ['the same version', `${major}.${minor}.${patch}`],
+    ['a newer patch', `${major}.${minor}.${patch + 1}`],
+    ['an older minor', `${major}.${Math.max(minor - 1, 0)}.9`],
+  ])('%s runs', async (_, version) => {
+    await startWith(`echo "GitHub Copilot CLI ${version}."`)
+    expect(stopped()).toBeUndefined()
+    expect((await later()).answer.kind).toBe('replace-result')
+  })
+
+  it.each([
+    ['exits with an error', 'echo broken >&2; exit 1'],
+    ['prints no version', 'echo "GitHub Copilot CLI"'],
+    ['is not found', 'exec /nonexistent/copilot'],
+  ])('a copilot that %s fails closed, with a reason', async (_, body) => {
+    await startWith(body)
+    expect(stopped()).toBeTruthy()
+    expect((await later()).answer.kind).toBe('withhold')
+  })
+
+  it('a copilot that hangs is given up on in bounded time, and fails closed', async () => {
+    const began = Date.now()
+    await startWith('sleep 30')
+    expect(Date.now() - began).toBeLessThan(DEADLINE_MS.copilot)
+    expect(stopped()).toBeTruthy()
+    expect((await later()).answer.kind).toBe('withhold')
+  }, 15_000)
 })
 
 // T022u: each event is a new process. A name sharing 12 characters with a
