@@ -524,7 +524,47 @@ describe('Copilot: a name holding a removed credential, across events (T022u)', 
     expect(both.ok).toBe(true)
     const worker = await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))
     const panel = await shown(view('panel.ts', 'export class Lp9RtW4zN8sJdView {}\n'))
-    expect(new Set([worker, panel]).size).toBe(2)
+    // The first keeps the number already shown for it; the second takes the next.
+    expect(worker).toBe('export class __QUARANTINED__1 {}\n')
+    expect(panel).toBe('export class __QUARANTINED__2 {}\n')
+    // ...and so they stay in the events after.
+    expect(await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))).toBe(worker)
+    expect(await shown(view('panel.ts', 'export class Lp9RtW4zN8sJdView {}\n'))).toBe(panel)
+  })
+
+  // A file holding the credential in pieces under 12 characters: its names are
+  // quarantined but not held (not swept out of longer words), in every event.
+  it('a name from a file holding the credential in pieces keeps its placeholder, not held, across events', async () => {
+    await answer(
+      view(
+        'pieces.ts',
+        `export class PlainWorker {}\nconst k = '${secret.slice(0, 9)}' + '${secret.slice(9)}'\n`
+      )
+    )
+    const other = view('other.ts', 'const w = new PlainWorker()\nconst x = xPlainWorkerY\n')
+    const second = await shown(other)
+    expect(second).toContain('new __QUARANTINED__1()')
+    expect(second).not.toContain('x__QUARANTINED__1Y')
+    expect(second).not.toContain('PlainWorker')
+    expect(await shown(other)).toBe(second)
+  })
+
+  it('an earlier quarantine restored out of order, or empty, keeps each number', async () => {
+    const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
+    await g.load(root, home)
+    g.restoreQuarantine([])
+    expect(g.quarantined).toEqual([])
+    g.restoreQuarantine([
+      ['__QUARANTINED__3', 'BrambleView'],
+      ['__QUARANTINED__1', 'ThistleView'],
+    ])
+    expect(Object.fromEntries(g.quarantined)).toEqual({
+      __QUARANTINED__3: 'BrambleView',
+      __QUARANTINED__1: 'ThistleView',
+    })
+    // A third name given a number already taken: the next after the highest.
+    g.restoreQuarantine([['__QUARANTINED__1', 'HeatherView']])
+    expect(Object.fromEntries(g.quarantined).__QUARANTINED__4).toBe('HeatherView')
   })
 
   // Code review of T022u: a held name (one that holds the credential) was
@@ -561,6 +601,39 @@ describe('Copilot: a name holding a removed credential, across events (T022u)', 
     const inProject = readFileSync(join(root, '.veilio', 'sessions', 'copilot-s1.json'), 'utf8')
     expect(inProject).not.toContain('Qm7vX2kLp9Rt')
     expect(inProject).toContain('__QUARANTINED__1')
+  })
+})
+
+// Security review of T022u item 5: a held name that holds a whole credential
+// (a saved name, from before the credential was removed) stays held in every
+// later event, and its credential stays removed, though the held name itself
+// is no longer kept as a removed value.
+describe('Copilot: a saved name holding a credential removed later (T022u)', () => {
+  const secret = 'Hx4tR8wQz2Lm6Vb9Kp3s'
+  const bash = (text: string) =>
+    recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  const out = async (text: string) =>
+    JSON.parse((await answer(bash(text))).out).modifiedResult.textResultForLlm as string
+
+  it('is masked the same in each event after, and its credential with it', async () => {
+    writeFileSync(join(root, 'src', 'pool.ts'), `export class ${secret}Pool {}\n`)
+    const viewed = recorded('postToolUse-view', (p) => {
+      ;(p.toolArgs as Record<string, unknown>).path = join(root, 'src', 'pool.ts')
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `export class ${secret}Pool {}\n`
+    })
+    expect((await answer(viewed)).out).not.toContain(secret)
+    expect((await answer(bash(`password = "${secret}"\n`))).out).not.toContain(secret)
+    const text = `new ${secret}Pool()\nkey ${secret}\n`
+    const first = await out(text)
+    expect(first).toMatch(/^new __QUARANTINED__1\(\)\nkey __REDACTED_CREDENTIAL_\d+__\n$/)
+    expect(await out(text)).toBe(first)
+    expect(await out(text)).toBe(first)
+    const removed = JSON.parse(readFileSync(removedFileFor(root, 's1'), 'utf8')) as string[]
+    expect(removed).toContain(secret)
+    expect(removed).toContain(`${secret}Pool`)
   })
 })
 
