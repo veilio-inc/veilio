@@ -582,7 +582,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       'copilot',
       session,
       (state, mark, quarantine) => {
-        for (const value of g.destroyed.values) mark(value)
+        for (const value of g.destroyed.learned) mark(value)
         for (const [own, name] of g.quarantined) quarantine(name, own)
         // ...and what it showed, for the events after this one (T022d). Merged,
         // so a parallel event's entries stay; a name quarantined since it was

@@ -1263,6 +1263,8 @@ export class Destroyed {
   private windows12 = new Set<string>()
   /** Grows whenever a value with windows is learned. */
   version = 0
+  /** The values learned as credentials, without the names only held. */
+  private learnedValues = new Set<string>()
   learn(values: readonly string[]): void {
     // Every value is kept, one too long to search for by its bounded prefix;
     // then a too-long one fails the text that holds it (the caller withholds
@@ -1272,6 +1274,7 @@ export class Destroyed {
       const v = value.length > MAX_VALUE ? value.slice(0, MAX_VALUE) : value
       if (v.length < value.length) tooLong = true
       if (v === '' || this.sweep.has(v)) continue
+      this.learnedValues.add(v)
       this.tokenFor(v)
       this.sweep.set(v, periodOf(v))
       this.list = null
@@ -1318,6 +1321,11 @@ export class Destroyed {
     this.tokens.set(name, placeholder)
     this.sweep.set(name, periodOf(name))
     this.list = null
+  }
+  /** What the next process of the session learns (T022u): a held name is
+   *  not, or its windows would quarantine names this one did not. */
+  get learned(): string[] {
+    return [...this.learnedValues]
   }
   /** The values swept from later texts, with each one's period. */
   get values(): string[] {

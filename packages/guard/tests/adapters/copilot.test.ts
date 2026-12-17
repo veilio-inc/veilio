@@ -527,6 +527,35 @@ describe('Copilot: a name holding a removed credential, across events (T022u)', 
     expect(new Set([worker, panel]).size).toBe(2)
   })
 
+  // Code review of T022u: a held name (one that holds the credential) was
+  // learned in the next process as a credential, so its windows quarantined
+  // a saved name that shares 12 characters with it only from event 2 on.
+  // The held name has 12 characters of the credential, not 16: its file does
+  // not read as holding the credential reshaped.
+  it('a name beside a held one reads the same in every event', async () => {
+    const both = view(
+      'pool.ts',
+      `export class ConnectionPoolManager {}\nexport const ${secret.slice(0, 12)}_ConnectionPoolManager = 1\n`
+    )
+    const first = await shown(both)
+    expect(first).toMatch(/^export class __CLS__\d+ \{\}\nexport const __QUARANTINED__1 = 1\n$/)
+    expect(await shown(both)).toBe(first)
+    expect(await shown(both)).toBe(first)
+  })
+
+  it('a held name stays held in a later event: glued into other text, it is still replaced whole', async () => {
+    const held = `${secret.slice(0, 12)}_ConnectionPoolManager`
+    await shown(view('pool.ts', `export const ${held} = 1\n`))
+    const glued = recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = `built x${held}Factory\n`
+    })
+    expect(await shown(glued)).not.toContain(secret.slice(0, 12))
+    // Held: swept out of the word by its placeholder before the word is masked.
+    expect(readFileSync(join(root, '.veilio', 'map.json'), 'utf8')).toContain(
+      '"x__QUARANTINED__1Factory"'
+    )
+  })
+
   it('the names are kept outside the project; its session file holds none', async () => {
     await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))
     const inProject = readFileSync(join(root, '.veilio', 'sessions', 'copilot-s1.json'), 'utf8')
