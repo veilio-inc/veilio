@@ -99,7 +99,15 @@ describe('Copilot: a source file printed in the shell', () => {
   // Security review of 61faf28d: reading a source file's keys with the code
   // grammar alone let a `KEY=value` line in a comment or a string through.
   // The configuration grammars stay on, so a credential there still goes.
+  // Pilot bench, 2026-11-30: they also read `key=lambda c: ...` as a
+  // credential and the session gave up; code like it is kept as written.
   const PY = [
+    'def plan(calls, slips):',
+    '    ordered = sorted(calls, key=lambda c: (-c.priority, c.eta_min))',
+    '    for slip in slips:',
+    '        key = (slip.length_m, slip.slip_id)',
+    '        if best is None or key < best[0]:',
+    '            best = (key, slip)',
     '# DB_PASSWORD=hunter2wq9',
     'DOC = """',
     'API_TOKEN=s3cr3tvalue77',
@@ -111,7 +119,7 @@ describe('Copilot: a source file printed in the shell', () => {
     'cat planner/plan.py',
     'cd planner && cat plan.py',
     'cat planner/plan.py planner/other.py',
-  ])('%s: a credential in code, a comment or a string goes', async (command) => {
+  ])('%s: code is kept; a credential in code, a comment or a string goes', async (command) => {
     mkdirSync(join(root, 'planner'))
     writeFileSync(join(root, 'planner', 'plan.py'), PY)
     writeFileSync(join(root, 'planner', 'other.py'), 'x = 1\n')
@@ -125,10 +133,11 @@ describe('Copilot: a source file printed in the shell', () => {
     expect(text).not.toContain(KEY)
     expect(text).not.toContain('hunter2wq9')
     expect(text).not.toContain('s3cr3tvalue77')
+    expect(text).toContain('key=lambda c: (-c.priority')
+    expect(text).toContain('key = (slip.')
+    expect(text).toContain('if best is None or key < best[0]:')
+    expect(text).toContain('best = (key, slip)')
   })
-  // Pilot bench, 2026-11-30: `key=lambda c: ...` is redacted as a credential
-  // and the session gave up. Open: a fix must not let the lines above through.
-  it.todo('`key=lambda c: ...` in a printed Python file is kept as written')
 })
 
 describe('Copilot: after a tool', () => {
