@@ -114,6 +114,9 @@ describe('Copilot: a source file printed in the shell', () => {
     '# SECRET=!bangpass771',
     'TOKEN = "/9j4AbCdEfGh12345"',
     '# PASSWORD=default',
+    // Code review of 2d4fb4f6: a password shaped like a call is still one.
+    '# DB_PASSWORD=Winter2024(prod)',
+    'password = connect(hunter9zz)',
     'DOC = """',
     'API_TOKEN=s3cr3tvalue77',
     '"""',
@@ -141,6 +144,8 @@ describe('Copilot: a source file printed in the shell', () => {
     expect(text).not.toContain('bangpass771')
     expect(text).not.toContain('9j4AbCdEfGh12345')
     expect(text).not.toContain('PASSWORD=default')
+    expect(text).not.toContain('Winter2024')
+    expect(text).not.toContain('hunter9zz')
     expect(text).toContain('key=lambda c: (-c.priority')
     expect(text).toContain('key = (slip.')
     expect(text).toContain('if best is None or key < best[0]:')

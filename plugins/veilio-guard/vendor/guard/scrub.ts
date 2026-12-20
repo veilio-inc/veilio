@@ -942,19 +942,26 @@ function keyedSpans(redacted: string, held: ReadonlySet<string>, code = false): 
 /** A keyed value in `text` that is code, not a credential, judged by its
  *  shape and what follows it, never by one character (security review of
  *  89b42ed6: `!hunter2` and base64 open with a symbol too): a keyword with
- *  more code after it on its line (`lambda c:`, not `PASSWORD=default`), a
- *  bracket opening a member access (`(-c.priority`), a comparison
- *  (`< best[0]:`), a call (`getKey(user.id)`), an assignment (`best = (k, s)`).
+ *  more code after it on its line (`lambda c:`, not `PASSWORD=default`). The
+ *  shapes below never apply to a `KEY=value` line (the env and shell
+ *  grammars), where a password may look like anything (`Winter2024(prod)`):
+ *  a bracket opening a member access (`(-c.priority`), a comparison
+ *  (`< best[0]:`), a call of a lowercase or camelCase name (`getKey(user.id)`),
+ *  an assignment (`best = (k, s)`).
  *  shortcut: a member access (`self.token`) is still read as a credential,
  *  as a JWT has the same shape; upgrade if a bench shows it. */
 function readsAsCode(span: ValueSpan, text: string): boolean {
   const v = span.value
+  if (
+    LANGUAGES.some((language) => isKeyword(v, language)) &&
+    /^[ \t]+[\w(:]/.test(text.slice(span.end, span.end + 8))
+  )
+    return true
+  if (span.grammar === 'env' || span.grammar === 'shell') return false
   return (
-    (LANGUAGES.some((language) => isKeyword(v, language)) &&
-      /^[ \t]+[\w(:]/.test(text.slice(span.end, span.end + 8))) ||
     /^[([{]-?[A-Za-z_$][\w$]*\.[A-Za-z_$]/.test(v) ||
     /^(?:[<>]=?|[!=]=)\s+[A-Za-z_$]/.test(v) ||
-    /^[A-Za-z_$][\w$.]*\(.*\)/.test(v) ||
+    /^[a-z_$][A-Za-z_$]*(?:\.[A-Za-z_$]+)*\(.*\)/.test(v) ||
     /^[A-Za-z_$][\w$]*\s+=\s+\S/.test(v)
   )
 }
@@ -1213,7 +1220,7 @@ export function keyedRun(
   // Every cut first, then merged (security review of 72e1e4c: one that only
   // partly overlaps the cut before it was dropped).
   const replace: [number, number, string][] = []
-  for (const span of keyedSpans(redacted, namesOf(map))) {
+  for (const span of keyedSpans(redacted, namesOf(map), code)) {
     learned.push(...keyedParts(span, code).learned)
     const from = original(span.start, false)
     const to = original(span.end, true)
