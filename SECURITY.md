@@ -55,6 +55,15 @@ Saved maps are not tied to a version: anyone who can write your map files can pu
 ### Known limitation — names with letters outside A–Z
 Names that contain letters outside A–Z are not yet masked whole. A name written only in Greek or Cyrillic letters (for example `παραγγελία`) is not masked at all. A name that mixes A–Z with other letters (for example `wyślijPaczkę` or `größeBerechnen`) is masked only in its A–Z parts, so the other letters reach the model. Names written only in A–Z are not affected. Until this is fixed, rename such names, or leave files that use them out of what you send. Full support is planned for the next release (#224).
 
+### Known limitation: the Copilot CLI guard stops when its hook cannot run
+
+Copilot starts the guard's hook for every event. When the hook cannot start at
+all (Node removed from PATH, the CLI uninstalled) or is killed, Copilot runs the
+call or passes the raw result to the model. The hooks file sits in your own
+Copilot folder (`~/.copilot/hooks/veilio-guard.json`), so a program the agent
+runs can change or remove it. `docs/guard/copilot/COVERAGE.md` lists what the
+guard covers on Copilot and what it does not.
+
 ### Known limitation: programs the agent runs act as you
 A program the agent starts runs as your user, so it can read and change any file you can, including `~/.veilio`, the project's `.veilio/guard.json` and Claude Code's own settings. The raw-only list (refused when a command names a file or one of these folders, by any spelling bash or zsh turns back into the name; this stops ordinary and accidental reads, not a command written to get past it) raises the cost of reading them and does not stop a determined agent. The off switch is held in memory for one session and is not a file, so there is no off record for a program to write; a program that edits Claude Code's settings can still disable the plugin. The strong controls are the output filter, which removes credentials from everything the model sees, and managed installs, which force the guard on.
 
@@ -123,6 +132,13 @@ Known limits of the comment and credential rules:
 - A key of a provider not listed, with no credential word near it, is masked
   like a string and held in the map. So is a secret wrapped in a call or read
   from standard input.
+- In a file whose language is known, the value after a credential-named key
+  is kept as written when it reads as code: a keyword with more code after it
+  on its line (`key=lambda c: ...`), a call of a lowercase or camelCase name, an
+  assignment, a comparison, or a bracket that opens a member access. This
+  never applies on a `KEY=value` line, in code, a comment or a string. A secret
+  written in one of those shapes elsewhere (an object's `secret: build(x)`)
+  goes out as written.
 - A list under a credential-named key (`secrets:` followed by `- item` lines)
   is read as a list of names: its items are masked and held in the map.
 - A private key is redacted from its BEGIN line on, also when the END line is
