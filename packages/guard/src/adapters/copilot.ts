@@ -35,6 +35,7 @@ import {
   isQuarantined,
   loadRemoved,
   loadSession,
+  sessionPath,
   startSession,
   updateSession,
 } from '../session-state.ts'
@@ -523,19 +524,24 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     // What the plugin shows on screen at its start (T022t). No recorded run
     // shows a sessionStart answer reaching the person: kept for `veilio guard
     // status` instead.
-    if (started.ok)
-      updateSession(
-        g.root,
-        'copilot',
-        session,
-        (state) => {
-          if (versionStop !== undefined) state.stopped = versionStop
-          else if (g.state === 'stopped') state.stopped = g.stoppedReason
-          else delete state.stopped
-          note(state)
-        },
-        Date.now()
-      )
+    const kept = started.ok
+      ? updateSession(
+          g.root,
+          'copilot',
+          session,
+          (state) => {
+            if (versionStop !== undefined) state.stopped = versionStop
+            else if (g.state === 'stopped') state.stopped = g.stoppedReason
+            else delete state.stopped
+            note(state)
+          },
+          Date.now()
+        )
+      : undefined
+    // A stop that could not be written (the lock held past the wait) must not
+    // leave a session that runs: without its file every later event fails closed.
+    if (versionStop !== undefined && kept?.ok === false)
+      await rm(sessionPath(g.root, 'copilot', session), { force: true }).catch(() => undefined)
     // A Copilot killed mid-turn left its stashes: restored here once the
     // process that made them has exited, this session's or another's.
     const stashes = dirname(stashDir)

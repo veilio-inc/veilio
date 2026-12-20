@@ -23,7 +23,7 @@ import { Guard, MCP_IGNORED } from '../../src/guard.ts'
 import { DEADLINE_MS } from '../../src/hook/failclosed.ts'
 import { nodeIO } from '../../src/hook/node-io.ts'
 import { STAMP, hash } from '../../src/hook/stamp.ts'
-import { loadSession, updateSession } from '../../src/session-state.ts'
+import { loadSession, sessionPath, updateSession } from '../../src/session-state.ts'
 import { useHome } from '../fixtures/temp-home.ts'
 import { useCopilot } from '../fixtures/fake-copilot.ts'
 import { VERIFIED } from '../../src/package.ts'
@@ -527,6 +527,18 @@ describe('Copilot: the version, checked at session start (FR-019)', () => {
     const prompt = await copilot.run(recorded('userPromptTransformed', (p) => (p.sessionId = 's3')))
     expect(prompt.kind).toBe('block-prompt')
   })
+
+  // Code review of 2026-12-20: a stop that cannot be written (a parallel
+  // hook holds the session's lock past the wait) must not leave a session
+  // that runs on an unverified Copilot.
+  it('a newer minor whose stop cannot be recorded still fails every later event closed', async () => {
+    const lock = `${sessionPath(root, 'copilot', 's3')}.lock`
+    await startWith(`echo held > '${lock}'; echo "GitHub Copilot CLI ${major}.${minor + 1}.0."`)
+    expect(loadSession(root, 'copilot', 's3').ok).toBe(false)
+    const { answer: a, out } = await later()
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  }, 15_000)
 
   it.each([
     ['the same version', `${major}.${minor}.${patch}`],
