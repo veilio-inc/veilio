@@ -149,7 +149,12 @@ export async function stashBefore(
   const stash: Stash = new Map()
   const texts = new Map<string, string>()
   for (const path of paths) {
-    const bytes = await readFile(path).catch(() => null)
+    // Only a missing file is one to create: any other read error refuses the
+    // call, as a refused restore removes a file recorded as missing.
+    const bytes = await readFile(path).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT') return null
+      throw new Error(`${path} cannot be read (${e.code ?? e.message}), so it is not edited`)
+    })
     if (bytes === null) {
       stash.set(path, { original: null, baseline: null })
       continue

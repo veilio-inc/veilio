@@ -949,6 +949,25 @@ describe('Copilot: writes', () => {
     }
   })
 
+  // Code review of 2026-12-20: a file the guard cannot read is not one that
+  // did not exist, which a refused restore would then delete.
+  it.skipIf(AS_ROOT)('a file that cannot be read is not edited: the call is refused', async () => {
+    const path = join(root, 'src', 'ledger.ts')
+    const original = readFileSync(path, 'utf8')
+    chmodSync(path, 0o200)
+    try {
+      const r = await copilot.run({
+        ...recorded('preToolUse-apply_patch'),
+        toolName: 'create',
+        toolArgs: { path, file_text: 'export class __CLS__1 {}\n' },
+      })
+      expect(r.kind).toBe('refuse')
+    } finally {
+      chmodSync(path, 0o644)
+    }
+    expect(readFileSync(path, 'utf8')).toBe(original)
+  })
+
   it('after a partial sweep, only the files left stay in the stash', async () => {
     const a = join(root, 'src', 'a.ts')
     const b = join(root, 'src', 'b.ts')
