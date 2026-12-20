@@ -512,8 +512,10 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     })
     // Copilot updates itself after the install (FR-019, T022w): a newer minor
     // than the verified one, or one that cannot be read, stops the guard for
-    // the session. Bounded, so the hook answers in time.
-    const version = started.ok ? await copilotVersion(1_500) : null
+    // the session. Bounded, so the hook answers in time: 3 s is twice a cold
+    // start (1.36 s idle, past 1.5 s under load, bench of 2026-12-20) and well
+    // inside the hook's 5 s deadline.
+    const version = started.ok ? await copilotVersion(3_000) : null
     const versionStop =
       version === null
         ? undefined

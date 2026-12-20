@@ -560,6 +560,14 @@ describe('Copilot: the version, checked at session start (FR-019)', () => {
     expect((await later()).answer.kind).toBe('withhold')
   })
 
+  // Release bench of 2026-12-20: a cold `copilot --version` took 1.36 s idle and
+  // past 1.5 s under load, so a session lost its guard to a slow start.
+  it('a copilot that answers after 2 s, as a cold start under load does, runs', async () => {
+    await startWith(`sleep 2; echo "GitHub Copilot CLI ${major}.${minor}.${patch}."`)
+    expect(stopped()).toBeUndefined()
+    expect((await later()).answer.kind).toBe('replace-result')
+  }, 15_000)
+
   it('a copilot that hangs is given up on in bounded time, and fails closed', async () => {
     const began = Date.now()
     await startWith('sleep 30')
