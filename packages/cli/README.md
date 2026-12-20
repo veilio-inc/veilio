@@ -35,12 +35,12 @@ signed-in `scrub` offline, `veilio logout` first.
 
 ## Commands
 
-| Command              | Purpose                                                                                                                                                                                                 |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scrub [files...]`   | Mask identifiers, redact credentials. Reads stdin when given no file.                                                                                                                                   |
+| Command              | Purpose                                                                                                                                                                                                                                           |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scrub [files...]`   | Mask identifiers, redact credentials. Reads stdin when given no file.                                                                                                                                                                             |
 | `restore [files...]` | Swap placeholders back, strip AI-generated noise. Signed in, also a teammate's placeholders — see below. Names anything it could not restore, a redacted value included; `--strict` writes nothing if a placeholder or a redaction would be left. |
-| `scan [files...]`    | Detect credentials only. Never rewrites. Exits 1 on a credential; with `--strict`, on any finding.                                                                                                      |
-| `map`                | Show the symbol map (`--clear` to wipe it).                                                                                                                                                             |
+| `scan [files...]`    | Detect credentials only. Never rewrites. Exits 1 on a credential; with `--strict`, on any finding.                                                                                                                                                |
+| `map`                | Show the symbol map (`--clear` to wipe it).                                                                                                                                                                                                       |
 
 ## Cloud sync (Individual plan and above)
 
@@ -94,7 +94,7 @@ version of the team key that Cloud holds for you, and only once it is confirmed:
   longer offers that version (one it still offers is refused again), and only
   if the newest key it then stores is writable;
 - a key from a teammate you have not confirmed is kept read-only, and `team
-  unlock` prints who granted it and their key's fingerprint. Ask them for the
+unlock` prints who granted it and their key's fingerprint. Ask them for the
   fingerprint they see - on their dashboard in the web app under "Your key
   fingerprint", or from `veilio keys fingerprint` - and if it matches, run
   `veilio team trust <team> <fingerprint>` (case, spaces and dashes are
@@ -394,6 +394,11 @@ a plan feature the web app couldn't.
                         shared allocation, for a map you intend to publish.
                         maps push: publish as the team's shared map
                         For: scrub, maps push
+    --agent <name>      The coding agent to guard
+                        For: guard install, guard uninstall
+    --accept-unverified Install even when the agent is newer than the version
+                        the guard was verified on
+                        For: guard install
     --days <n>          Keep the key for n days (1 to 30; 7 by default)
                         For: team unlock, vault unlock
     --forget-refused    Forget a newer team key version refused before. Helps
@@ -475,11 +480,11 @@ Standard output and the exit code are never changed, so pipes keep working. The 
 
 ## Exit codes
 
-| Code | Meaning                                                                                                            |
-| ---- | ------------------------------------------------------------------------------------------------------------------ |
-| 0    | Clean                                                                                                              |
+| Code | Meaning                                                                                                                                                                                               |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | Clean                                                                                                                                                                                                 |
 | 1    | Findings that should stop the pipeline: a credential (`scan`), a placeholder or redaction `restore --strict` would have left, or a map the CLI refuses to use (see [The symbol map](#the-symbol-map)) |
-| 2    | Usage or IO error                                                                                                  |
+| 2    | Usage or IO error                                                                                                                                                                                     |
 
 As a pre-commit hook, use the one this package ships ([Pre-commit](#pre-commit)).
 It scans each staged file under its own name; a diff piped into `veilio scan`

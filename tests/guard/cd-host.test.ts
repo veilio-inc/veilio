@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { fixtureGuard, ROOT } from './fixtures/cd-project.ts'
-import type { Guard } from '../../plugins/veilio-guard/lib/guard.ts'
+import type { Guard } from '../../packages/guard/src/guard.ts'
 
 // Spec 086 FR-011 (review #3, the coordinator's conditions): where the shell
 // is as a call starts. The host's report is the truth; with none, every

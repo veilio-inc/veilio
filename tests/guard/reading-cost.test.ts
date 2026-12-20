@@ -1,12 +1,7 @@
 import { expect, test } from 'vitest'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
-import { globMayBeRawOnly } from '../../plugins/veilio-guard/lib/paths.ts'
-import {
-  MAX_COMMAND,
-  MAX_STEPS,
-  parseShell,
-  Unreadable,
-} from '../../plugins/veilio-guard/lib/shell.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
+import { globMayBeRawOnly } from '../../packages/guard/src/paths.ts'
+import { MAX_COMMAND, MAX_STEPS, parseShell, Unreadable } from '../../packages/guard/src/shell.ts'
 import { CORPUS } from './fixtures/cd-corpus.ts'
 import {
   COST,

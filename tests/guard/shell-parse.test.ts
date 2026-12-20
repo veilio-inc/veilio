@@ -10,7 +10,7 @@ import {
   type List,
   type Node,
   type Word,
-} from '../../plugins/veilio-guard/lib/shell.ts'
+} from '../../packages/guard/src/shell.ts'
 
 // Spec 086 contracts/tokenizer.md: each numbered case. The tree is printed
 // compactly so a case reads as the contract does: W(text) a word with that

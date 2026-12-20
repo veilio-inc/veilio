@@ -9,7 +9,7 @@ import {
   rawOnlyDirectories,
   shortNameAlias,
   windowsAlias,
-} from '../../plugins/veilio-guard/lib/paths.ts'
+} from '../../packages/guard/src/paths.ts'
 
 // FR-004: files that must never reach the model are refused before the tool
 // runs. A project can add patterns; it cannot remove the built-in ones.

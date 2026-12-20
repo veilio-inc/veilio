@@ -1,7 +1,7 @@
 // Spec 085 review round 1 (correctness) #2: the git check a save makes asks
 // git for .veilio only, and waits no longer than the result's own deadline.
 import { expect, it, vi } from 'vitest'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 
 const ROOT = '/work/project'
 const MAP = `${ROOT}/.veilio/map.json`

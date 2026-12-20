@@ -1,0 +1,44 @@
+{
+  "name": "@veilio-inc/guard",
+  "version": "0.0.0",
+  "description": "The veilio-guard core: masks what a coding agent's tools return and restores what it writes, shared by the Claude Code plugin and the hooks for other agents.",
+  "type": "module",
+  "main": "./dist/package.js",
+  "exports": {
+    ".": {
+      "types": "./dist/package.d.ts",
+      "import": "./dist/package.js",
+      "default": "./dist/package.js"
+    }
+  },
+  "bin": {
+    "veilio-guard": "./dist/hook/main.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "prepublishOnly": "npm run clean && npm run typecheck && npm run build && npm run test"
+  },
+  "dependencies": {
+    "@veilio-inc/engine": "^1.19.4"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "Veilio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/veilio-inc/veilio.git",
+    "directory": "packages/guard"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

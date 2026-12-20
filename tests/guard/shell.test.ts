@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
+  GIT_WITH_NO_PATH,
   restoreRefusal,
   shellExpands,
   shellRefusal,
   shellWords,
   splitChain,
-} from '../../plugins/veilio-guard/lib/shell.ts'
+} from '../../packages/guard/src/shell.ts'
 
 // Ported from spec 069 (CE feat/069-guard-core 346d167,
 // packages/guard/tests/placeholder-links.test.ts): there the adapter refused or
@@ -23,8 +24,11 @@ describe('shellRefusal (spec 069, ported by spec 078)', () => {
     'find src -name __PKG__16.ts -delete',
     'find src/__PKG__16.ts -exec rm {} ;',
     'cat $(echo src/__PKG__16.ts)',
-    'cd src && cat __PKG__16.ts',
     'rm src/__PKG__16.ts',
+    'cd $(echo src) && cat __PKG__16.ts',
+    'cd src || cat __PKG__16.ts',
+    'cd src && cd x && cat __PKG__16.ts',
+    'cd src && rm __PKG__16.ts',
     'find src -name __PKG__16.ts -fprint out.txt',
     'find src -fls out.txt -name __PKG__16.ts',
     'rg --pre ./run x src/__PKG__16.ts',
@@ -87,6 +91,8 @@ describe('shellRefusal (spec 069, ported by spec 078)', () => {
     'npx vitest run src/__PKG__16.ts 2>&1',
     'grep "a|b" src/__PKG__16.ts',
     "grep 'a && b; c' src/__PKG__16.ts",
+    // 069 T022R2: a leading cd; whether it stays in the project is the caller's.
+    'cd src && cat __PKG__16.ts',
   ])('allows %j', (command) => {
     expect(shellRefusal(command)).toBeNull()
   })
@@ -163,6 +169,16 @@ describe('restoreRefusal (spec 078)', () => {
   ])('refuses %j', (command, says) => {
     expect(restoreRefusal(command, 'Bash')).toContain(says)
   })
+
+  // 069 T022R3: git diff and git status on a placeholder path, one wording
+  // here and in the link rule.
+  it.each(['git diff -- src/__X__1.ts', 'ls && git status src/__X__1.ts'])(
+    'says to run %j with no path',
+    (command) => {
+      expect(restoreRefusal(command, 'Bash')).toBe(GIT_WITH_NO_PATH)
+      expect(shellRefusal(command)).toBe(GIT_WITH_NO_PATH)
+    }
+  )
 
   // Security review of 232d48f (HIGH): the program is a whole word, never a
   // prefix of one, and an assignment or a wrapper in front is not a reader.
@@ -366,8 +382,11 @@ describe('restoreRefusal (spec 078)', () => {
     'git status __X__1',
     'git show HEAD:src/__X__1.ts',
   ])('refuses %j: git is not a reader', (command) => {
+    // 069 T022R3: git diff and git status say what works instead.
     expect(restoreRefusal(command, 'Bash')).toBe(
-      'a shell command gets real names back only when it reads files or runs tests (cat, head, tail, grep, rg, ls, find, wc, a test runner), and `git` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path'
+      /^git (diff|status)\b/.test(command)
+        ? GIT_WITH_NO_PATH
+        : 'a shell command gets real names back only when it reads files or runs tests (cat, head, tail, grep, rg, ls, find, wc, a test runner), and `git` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path'
     )
   })
 

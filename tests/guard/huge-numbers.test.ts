@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { parseReservedFile } from '../../plugins/veilio-guard/lib/mapfile.ts'
-import { restoreArgs, scrubSource } from '../../plugins/veilio-guard/lib/scrub.ts'
+import { parseReservedFile } from '../../packages/guard/src/mapfile.ts'
+import { restoreArgs, scrubSource } from '../../packages/guard/src/scrub.ts'
 
 // Security audit: a planted reserved.json near 2^53 made two names share one
 // placeholder, and restore wrote the wrong name into the file.

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { bandText } from '../../plugins/veilio-guard/lib/ui.ts'
-import type { Guard } from '../../plugins/veilio-guard/lib/guard.ts'
-import { NO_RULES, readGuardRules } from '../../plugins/veilio-guard/lib/rules.ts'
+import { bandText } from '../../packages/guard/src/ui.ts'
+import type { Guard } from '../../packages/guard/src/guard.ts'
+import { NO_RULES, readGuardRules } from '../../packages/guard/src/rules.ts'
 
 // Spec 050 contracts/masking.md: the band says while the project is being
 // indexed, and when the index is off, so a withheld result has a visible cause.

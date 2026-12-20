@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { languageOfCommand, languageOfGrepLine } from '../../plugins/veilio-guard/lib/policy.ts'
+import { languageOfCommand, languageOfGrepLine } from '../../packages/guard/src/policy.ts'
 
 // Spec 050 R2: the language of a text decides which map names are keywords in
 // it. A Grep line and a command's output are in the language of the file they

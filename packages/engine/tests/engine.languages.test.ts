@@ -514,3 +514,40 @@ describe('regression — TypeScript behaviour is unchanged', () => {
     expect(Object.values(result.map)).not.toContain('go')
   })
 })
+
+// A map name that is a keyword in the language of the text being masked stays
+// as written (069 T022R5). A Ruby file declared `var:`, so the map holds `var`;
+// a Java file's `var` is Java's keyword, not that name.
+describe('a map name that is a keyword in the text’s own language', () => {
+  it('a map holding var masks a Ruby var: but not Java’s var x = 1', () => {
+    const ruby = anonymize('def greet(name)\n  phrase(var: name)\nend\n', { language: 'ruby' })
+    const ph = Object.keys(ruby.map).find((k) => ruby.map[k] === 'var')!
+    expect(ph).toBeDefined()
+    expect(ruby.anonymized).toContain(`${ph}: name`)
+
+    const java = anonymize('class Ledger {\n  void run() {\n    var x = 1;\n  }\n}\n', {
+      existingMap: ruby.map,
+      language: 'java',
+    })
+    expect(java.anonymized).toContain('var x = 1;')
+    expect(java.anonymized).not.toContain(ph)
+    expect(java.map).toEqual(ruby.map)
+  })
+
+  it('a map holding const masks a Python const but not a TypeScript file’s const', () => {
+    const python = anonymize('def run():\n    const = 1\n    return const\n', {
+      language: 'python',
+    })
+    const ph = Object.keys(python.map).find((k) => python.map[k] === 'const')!
+    expect(ph).toBeDefined()
+    expect(python.anonymized).toContain(`return ${ph}`)
+
+    const ts = anonymize('function run() {\n  const x = 1\n  return x\n}\n', {
+      existingMap: python.map,
+      language: 'typescript',
+    })
+    expect(ts.anonymized).toContain('const x = 1')
+    expect(ts.anonymized).not.toContain(ph)
+    expect(ts.map).toEqual(python.map)
+  })
+})

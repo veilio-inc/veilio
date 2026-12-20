@@ -1,0 +1,13 @@
+{
+  "sessionId": "39ec966d-c3f1-4af1-bd30-69e24123e960",
+  "timestamp": 1793626348804,
+  "cwd": "<project>",
+  "toolName": "view",
+  "toolArgs": {
+    "path": "<project>/src/ledger.ts"
+  },
+  "toolResult": {
+    "resultType": "success",
+    "textResultForLlm": "export class ZorblaxQuintLedger {\n  settle() { return \"ok\" }\n}\n"
+  }
+}

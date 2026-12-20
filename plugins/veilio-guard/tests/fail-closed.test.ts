@@ -3,7 +3,7 @@
 // path as a throw (next.error.kind is 'timeout'); the kit cannot force one
 // without a ten-second busy loop, so COVERAGE.md states it without a test.
 import { expect, test } from 'claude-code/testing'
-import { PROMPT_FAILED } from '../lib/guard.ts'
+import { PROMPT_FAILED } from '../vendor/guard/guard.ts'
 import { CANARY, eventOf, mapFile, project, recorded, ROOT, STRIPE, res } from './helpers.ts'
 import { COLD_FILES, DECLARED, GREP, TEST_RUN } from './fixtures/cold.ts'
 

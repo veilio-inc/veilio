@@ -93,7 +93,7 @@ function isRule(value: unknown): value is CustomRule {
 /**
  * Which keys this machine still holds - THE definition of "held" for applying
  * cached rules (spec 065 FR-006). The guard mirrors it in
- * plugins/veilio-guard/lib/rules.ts; both suites run the same table
+ * packages/guard/src/rules.ts; both suites run the same table
  * (rules-lock-purge.test.ts, custom-rules.test.ts).
  *
  * Personal: `personal-maps-key.json` is v1, this instance and account,

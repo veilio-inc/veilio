@@ -17,7 +17,7 @@ import {
 import { COLD_FILES } from './fixtures/cold.ts'
 import type { Fields } from './fixtures/recorded.ts'
 import type { TestOn } from './kit.ts'
-import { readGuardRules } from '../lib/rules.ts'
+import { readGuardRules } from '../vendor/guard/rules.ts'
 
 const HOME = '/home/dev'
 const CREDENTIAL = `${HOME}/.veilio/credential.json`
@@ -157,7 +157,7 @@ test('an unsupported pattern or an engine placeholder in a hand-edited cache is 
 
 // ── only while the key is held (spec 065 FR-006) ───────────────────────────
 // The same table as the CLI's rules-lock-purge.test.ts: one definition of
-// "held" (keysHeld in packages/cli/src/rules.ts), mirrored in lib/rules.ts.
+// "held" (keysHeld in packages/cli/src/rules.ts), mirrored in packages/guard/src/rules.ts.
 
 const PERSONAL_TABLE: [string, boolean, string | null][] = [
   ['absent', false, null],

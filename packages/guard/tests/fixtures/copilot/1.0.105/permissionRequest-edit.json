@@ -1,0 +1,12 @@
+{
+  "hookName": "permissionRequest",
+  "sessionId": "39ec966d-c3f1-4af1-bd30-69e24123e960",
+  "timestamp": 1793626355749,
+  "cwd": "<project>",
+  "toolName": "edit",
+  "toolInput": {
+    "file_path": "<project>/src/ledger.ts",
+    "diff": "\ndiff --git a<project>/src/ledger.ts b<project>/src/ledger.ts\nindex 0000000..0000000 100644\n--- a<project>/src/ledger.ts\n+++ b<project>/src/ledger.ts\n@@ -1,4 +1,4 @@\n export class ZorblaxQuintLedger {\n-  settle() { return \"ok\" }\n+  close() { return \"ok\" }\n }\n \n"
+  },
+  "permissionSuggestions": []
+}
