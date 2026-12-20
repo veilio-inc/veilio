@@ -578,6 +578,17 @@ test('the footer is read through colour codes, minutes, millions and an uncached
   assert.equal(f.final, 'done')
 })
 
+// T022 release bench, 2026-12-20: Copilot 1.0.117 sometimes names the session's
+// flags after the resume id; the run stopped on a session that had fixed the bug.
+test('a Resume line that names flags after the id is still the footer', () => {
+  const f = parseCopilotFooter(
+    'fixed\n\nChanges    +1 -1\nAI Credits 0.33 (13s)\nTokens     ↑ 87.0k (68.7k cached, 18.3k written) • ↓ 649 (132 reasoning)\nResume     copilot --resume=b820ae63 "--deny-url=*"\n'
+  )
+  assert.equal(f.credits, 0.33)
+  assert.equal(f.outputTokens, 649)
+  assert.equal(f.final, 'fixed')
+})
+
 test('no footer: no figures, so the session is not taken as run', () => {
   const f = parseCopilotFooter('Error: not signed in\n')
   assert.equal(f.credits, null)

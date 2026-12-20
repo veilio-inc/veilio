@@ -98,7 +98,8 @@ const ACTIVITY = /^(?:[●✗/]|\s*[│└])/
  * footer (stdout, as the reply is in no request to the model).
  */
 // The footer's other lines, as copilot -p prints them (pilot, 2026-11-05).
-const FOOTER_OTHER = /^(?:Changes\s+[+-]\d+\s+[+-]\d+|Resume\s+copilot --resume=\S+)\s*$/
+const FOOTER_OTHER =
+  /^(?:Changes\s+[+-]\d+\s+[+-]\d+|Resume\s+copilot --resume=\S+(?:\s+\S.*)?)\s*$/
 
 export function parseCopilotFooter(stdout) {
   const lines = stdout.replace(ANSI, '').split('\n')
