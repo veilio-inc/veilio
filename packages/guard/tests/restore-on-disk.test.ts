@@ -181,6 +181,55 @@ describe('restoreOnDisk', () => {
     expect(r.restored).toEqual([])
   })
 
+  // Code review of T022u: one file that cannot be put back stopped the rest,
+  // and the caller then dropped the stash with files still holding placeholders.
+  it.skipIf(AS_ROOT)(
+    'a file that cannot be put back does not stop the rest, and the restore fails so the stash stays',
+    async () => {
+      const locked = join(dir, 'locked')
+      mkdirSync(locked)
+      const a = join(locked, 'a.ts')
+      const b = join(dir, 'b.ts')
+      writeFileSync(a, 'export class Old {}\n')
+      writeFileSync(b, 'export class Other {}\n')
+      const before = await stashBefore([a, b])
+      writeFileSync(a, 'export class __CLS__99 {}\n')
+      writeFileSync(b, 'export class __CLS__99 {}\n')
+      chmodSync(locked, 0o500)
+      try {
+        await expect(restoreOnDisk(before, check)).rejects.toThrow()
+      } finally {
+        chmodSync(locked, 0o700)
+      }
+      expect(readFileSync(b, 'utf8')).toBe('export class Other {}\n')
+    }
+  )
+
+  it('a file the tool deleted is written back with its own mode when the restore refuses', async () => {
+    const gone = join(dir, 'gone.ts')
+    const bad = join(dir, 'bad.ts')
+    writeFileSync(gone, 'private\n', { mode: 0o600 })
+    chmodSync(gone, 0o600)
+    writeFileSync(bad, 'export class Old {}\n')
+    const before = await stashBefore([gone, bad])
+    rmSync(gone)
+    writeFileSync(bad, 'export class __CLS__99 {}\n')
+    await restoreOnDisk(before, check)
+    expect(readFileSync(gone, 'utf8')).toBe('private\n')
+    expect(statSync(gone).mode & 0o777).toBe(0o600)
+  })
+
+  it('two identical calls at once: only one keeps a stash, the other is refused', async () => {
+    const a = join(dir, 'a.ts')
+    writeFileSync(a, 'before\n')
+    const where = { dir: join(dir, 'stashes'), key: 'k1' }
+    const both = await Promise.allSettled([stashBefore([a], where), stashBefore([a], where)])
+    expect(both.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected'])
+    expect(
+      String((both.find((r) => r.status === 'rejected') as PromiseRejectedResult).reason)
+    ).toMatch(/still pending/)
+  })
+
   it('the stash outlives the event: written 0600, read until dropped, then gone', async () => {
     const a = join(dir, 'a.ts')
     writeFileSync(a, 'before\n')

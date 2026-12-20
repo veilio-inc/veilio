@@ -19,6 +19,7 @@ import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   hasDestroyed,
+  loadRemoved,
   loadSession,
   sessionPath,
   startSession,
@@ -143,6 +144,20 @@ describe('session state file', () => {
         destroyed: [],
         minted: [],
         indexed: {},
+      }),
+    ],
+    [
+      'a quarantine under a placeholder of another kind (T022u)',
+      JSON.stringify({
+        version: 1,
+        agent: 'copilot',
+        session: 's1',
+        started: NOW,
+        salt: 'ab'.repeat(16),
+        destroyed: [],
+        minted: [],
+        indexed: {},
+        quarantined: { ['ab'.repeat(32)]: '__CLS__1' },
       }),
     ],
     [
@@ -314,5 +329,61 @@ describe('session state file', () => {
     )
     const r = load('shared')
     expect(r.ok && r.state.minted.length).toBe(80)
+  })
+})
+
+// T022u: a name that holds a removed credential is masked under a quarantine
+// placeholder of its own. Each Copilot event is a new process, so which name
+// went under which number is kept for the session: the name only in the file
+// of removed values outside the project, the project's file a salted hash.
+describe('the quarantine, kept for the next event (T022u)', () => {
+  const NAME = 'Qm7vX2kLp9RtWorker'
+  let removed: string
+  beforeEach(() => {
+    removed = join(root, 'home', 'copilot-s1.removed')
+  })
+  const keep = (fn: Parameters<typeof updateSession>[3]) =>
+    updateSession(root, 'copilot', 's1', fn, NOW, removed)
+  const loaded = () => {
+    const r = load('s1')
+    if (!r.ok) throw new Error(r.reason)
+    return loadRemoved(removed, r.state)
+  }
+
+  it('each name comes back under its own placeholder; the project file holds no name', () => {
+    start('s1')
+    keep((s, mark, quarantine) => {
+      mark(KEY)
+      quarantine(NAME, '__QUARANTINED__2')
+      quarantine('BrambleView', '__QUARANTINED__1')
+    })
+    const text = readFileSync(sessionPath(root, 'copilot', 's1'), 'utf8')
+    expect(text).not.toContain(NAME)
+    expect(text).not.toContain(NAME.slice(0, 12))
+    expect(text).not.toContain('BrambleView')
+    const r = loaded()
+    expect(r.ok && r.values).toEqual([KEY])
+    expect(r.ok && r.quarantined).toEqual([
+      ['__QUARANTINED__1', 'BrambleView'],
+      ['__QUARANTINED__2', NAME],
+    ])
+    expect(statSync(removed).mode & 0o777).toBe(0o600)
+  })
+
+  it('a quarantined name missing from the file of removed values fails closed', () => {
+    start('s1')
+    keep((s, mark, quarantine) => {
+      mark(KEY)
+      quarantine(NAME, '__QUARANTINED__1')
+    })
+    writeFileSync(removed, JSON.stringify([KEY]), { mode: 0o600 })
+    expect(loaded().ok).toBe(false)
+  })
+
+  it('a quarantine with nothing destroyed is still read from that file', () => {
+    start('s1')
+    keep((s, mark, quarantine) => quarantine(NAME, '__QUARANTINED__1'))
+    rmSync(removed)
+    expect(loaded().ok).toBe(false)
   })
 })

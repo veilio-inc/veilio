@@ -29,6 +29,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
 import { PLACEHOLDER } from './scrub.ts'
+import { withLock } from './session-state.ts'
 import { NOT_A_PATH, leadingCd, shellRefusal, shellWords, splitChain } from './shell.ts'
 export { PLACEHOLDER }
 
@@ -216,6 +217,8 @@ export async function makeLinks(
   const todo: Plan[] = []
   for (const p of new Map(plans.map((p) => [p.link, p])).values()) {
     const name = basename(p.link)
+    // A line break would end its line in .git/info/exclude (code review).
+    if (/[\r\n]/.test(p.link)) return { deny: `${name} could not be linked` }
     if (!(await insideProject(realRoot, join(dirname(p.link), p.target))))
       return { deny: `${name} leads outside the project` }
     const there = await lstat(p.link).catch(() => null)
@@ -238,7 +241,7 @@ export async function makeLinks(
       return { deny: `${basename(p.link)} could not be linked` }
     }
   }
-  if (made.length) syncExclude(o.root, o.dir, await readLinks(o.dir))
+  if (made.length) await syncExclude(o.root, o.dir, await readLinks(o.dir))
   return { made }
 }
 
@@ -251,7 +254,7 @@ export async function unmakeLinks(
     if (await isOurLink(p.link, p.target)) await rm(p.link)
     await rm(entryFile(o.dir, p.link), { force: true })
   }
-  if (made.length) syncExclude(o.root, o.dir, await readLinks(o.dir))
+  if (made.length) await syncExclude(o.root, o.dir, await readLinks(o.dir))
 }
 
 /**
@@ -259,7 +262,7 @@ export async function unmakeLinks(
  * own, so `git status` lists none and `git add` refuses them; only that block
  * is ever touched, and it goes when the session has no link left.
  */
-function syncExclude(root: string, dir: string, links: readonly Link[]): void {
+async function syncExclude(root: string, dir: string, links: readonly Link[]): Promise<void> {
   const git = spawnSync('git', ['rev-parse', '--show-toplevel', '--git-path', 'info/exclude'], {
     cwd: root,
     encoding: 'utf8',
@@ -268,6 +271,11 @@ function syncExclude(root: string, dir: string, links: readonly Link[]): void {
   const [top, path] = git.stdout.trim().split('\n')
   if (!top || !path) return
   const file = isAbsolute(path) ? path : join(root, path)
+  // Read, changed and written by the hooks of every session: under a lock.
+  await withLock(file, async () => writeExclude(file, dir, links, top))
+}
+
+function writeExclude(file: string, dir: string, links: readonly Link[], top: string): void {
   const begin = `# veilio-guard links (session ${basename(dir)})`
   const end = `# end veilio-guard links (session ${basename(dir)})`
   let text = ''
@@ -283,7 +291,16 @@ function syncExclude(root: string, dir: string, links: readonly Link[]): void {
     text = text.slice(0, start) + text.slice(stop + end.length + 1)
   }
   if (links.length) {
-    const lines = links.map((l) => `/${relative(top, l.link).split('\\').join('/')}`)
+    // Each a gitignore pattern: its glob characters, a backslash and a
+    // trailing space are escaped, so it names only this path.
+    const lines = links.map(
+      (l) =>
+        `/${relative(top, l.link)
+          .split('\\')
+          .join('/')
+          .replace(/[*?[\\]/g, '\\$&')
+          .replace(/ $/, '\\ ')}`
+    )
     text += `${text === '' || text.endsWith('\n') ? '' : '\n'}${begin}\n${lines.join('\n')}\n${end}\n`
   }
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`
@@ -327,7 +344,7 @@ export async function removeLinks(
     if (await isOurLink(e.link, e.target)) await rm(e.link)
     await rm(entryFile(dir, e.link), { force: true })
   }
-  syncExclude(root, dir, await readLinks(dir))
+  await syncExclude(root, dir, await readLinks(dir))
   await rmdir(dir).catch(() => undefined) // only when empty
 }
 

@@ -19,8 +19,10 @@ import {
   readdir,
   realpath,
   rename,
+  link,
   rm,
   rmdir,
+  stat,
   writeFile,
 } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -60,8 +62,9 @@ export function writtenPaths(tool: string, args: unknown, cwd: string): string[]
 }
 
 /** Per file: its bytes before the tool (base64; null when it did not exist),
- *  and the text on disk when the tool ran - the masked text, when it was masked. */
-export type Stash = Map<string, { original: string | null; baseline: string | null }>
+ *  the text on disk when the tool ran - the masked text, when it was masked -
+ *  and its mode, for a file the tool deleted (absent in an older stash). */
+export type Stash = Map<string, { original: string | null; baseline: string | null; mode?: number }>
 /** Where a stash is kept, and the process that owns it: the agent's own
  *  process, the parent of each hook program (process.ppid by default). */
 type Where = { dir: string; key: string; owner?: number; session?: string }
@@ -72,14 +75,19 @@ const stashFile = (where: Where) => join(where.dir, `${where.key}.json`)
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 
 /** Writes whole or not at all: a hook killed mid-write leaves the old file,
- *  never a truncated one (code review). The file keeps its mode. */
-async function writeWhole(path: string, data: string | Buffer): Promise<void> {
+ *  never a truncated one (code review). The file keeps its mode; a missing
+ *  one gets `missingMode` when it is known. */
+async function writeWhole(
+  path: string,
+  data: string | Buffer,
+  missingMode?: number
+): Promise<void> {
   // A symlink stays a symlink: its target is what is written.
   const target = await realpath(path).catch(() => path)
   const st = await lstat(target).catch(() => null)
   // A file with other hard links is written in place, or they would part.
   if (st && st.nlink > 1) return writeFile(target, data)
-  const mode = st ? st.mode & 0o7777 : null
+  const mode = st ? st.mode & 0o7777 : (missingMode ?? null)
   const temp = join(dirname(target), `.veilio-tmp-${randomBytes(6).toString('hex')}`)
   try {
     await writeFile(temp, data, { flag: 'wx', mode: mode ?? 0o644 })
@@ -91,11 +99,13 @@ async function writeWhole(path: string, data: string | Buffer): Promise<void> {
   }
 }
 
-/** A stash file, written whole. */
+/** A stash file, written whole. `fresh`: only when none is there, so of two
+ *  identical calls at once only one keeps a stash (code review of T022u). */
 async function writeStashFile(
   where: Where,
   meta: { owner: number; session: string | null },
-  stash: Stash
+  stash: Stash,
+  fresh = false
 ): Promise<void> {
   await mkdir(where.dir, { recursive: true, mode: 0o700 })
   const temp = join(where.dir, `.${where.key}.${randomBytes(6).toString('hex')}.tmp`)
@@ -103,8 +113,19 @@ async function writeStashFile(
     mode: 0o600,
     flag: 'wx',
   })
-  await rename(temp, stashFile(where))
+  if (!fresh) return rename(temp, stashFile(where))
+  // A link, not 'wx' on the stash itself: the stash appears whole or not at all.
+  try {
+    await link(temp, stashFile(where))
+  } catch (err) {
+    if ((err as { code?: string }).code === 'EEXIST') throw new Error(PENDING, { cause: err })
+    throw err
+  } finally {
+    await rm(temp, { force: true })
+  }
 }
+
+const PENDING = 'the same edit is still pending; try again once it is done'
 
 /** Keeps what each file holds before the tool. A file that is not valid UTF-8
  *  is refused (its bytes would not survive a restore). With `mask`, each
@@ -124,7 +145,7 @@ export async function stashBefore(
       () => false
     ))
   )
-    throw new Error('the same edit is still pending; try again once it is done')
+    throw new Error(PENDING)
   const stash: Stash = new Map()
   const texts = new Map<string, string>()
   for (const path of paths) {
@@ -148,7 +169,8 @@ export async function stashBefore(
       throw new Error(`${path} is not UTF-8 text, so an edit to it cannot be restored safely`)
     }
     texts.set(path, text)
-    stash.set(path, { original: bytes.toString('base64'), baseline: text })
+    const mode = (await stat(path)).mode & 0o777
+    stash.set(path, { original: bytes.toString('base64'), baseline: text, mode })
   }
   if (mask)
     for (const [path, text] of texts) {
@@ -160,7 +182,8 @@ export async function stashBefore(
     await writeStashFile(
       where,
       { owner: where.owner ?? process.ppid, session: where.session ?? null },
-      stash
+      stash,
+      true
     )
   // Only once the originals are kept: the files the tool will edit, masked.
   // Cut short, this call undoes exactly what it did, and nothing else.
@@ -192,6 +215,9 @@ export async function readStash(where: Where): Promise<Stash | null> {
   try {
     const entries = (JSON.parse(text) as { entries?: unknown } | null)?.entries
     const ok = (v: unknown) => typeof v === 'string' || v === null
+    // Permission bits only: a stash never makes a file setuid.
+    const modeOk = (v: unknown) =>
+      v === undefined || (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 0o777)
     if (
       !Array.isArray(entries) ||
       !entries.every(
@@ -201,7 +227,8 @@ export async function readStash(where: Where): Promise<Stash | null> {
           e[1] !== null &&
           typeof e[1] === 'object' &&
           ok((e[1] as Record<string, unknown>).original) &&
-          ok((e[1] as Record<string, unknown>).baseline)
+          ok((e[1] as Record<string, unknown>).baseline) &&
+          modeOk((e[1] as Record<string, unknown>).mode)
       )
     )
       return null
@@ -350,14 +377,22 @@ export async function restoreOnDisk(
     else if (r.text !== now) writes.push([path, r.text])
   }
   if (refused.length && revert) {
-    for (const [path, { original }] of before) {
-      if (original === null) await rm(path, { force: true })
-      else {
-        const bytes = Buffer.from(original, 'base64')
-        const now = await readFile(path).catch(() => null)
-        if (now === null || !now.equals(bytes)) await writeWhole(path, bytes)
+    // Each file on its own: one that cannot be put back does not stop the
+    // rest, and the call then fails, so the caller keeps the stash.
+    let failed = false
+    for (const [path, { original, mode }] of before) {
+      try {
+        if (original === null) await rm(path, { force: true })
+        else {
+          const bytes = Buffer.from(original, 'base64')
+          const now = await readFile(path).catch(() => null)
+          if (now === null || !now.equals(bytes)) await writeWhole(path, bytes, mode)
+        }
+      } catch {
+        failed = true
       }
     }
+    if (failed) throw new Error('a file could not be put back as it was')
     return { restored: [], putBack: refused }
   }
   for (const [path, text] of writes) await writeWhole(path, text)

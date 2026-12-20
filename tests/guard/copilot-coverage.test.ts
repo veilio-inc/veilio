@@ -77,6 +77,18 @@ describe('docs/guard/copilot/COVERAGE.md', () => {
     expect(listed).not.toMatch(/git/)
   })
 
+  it('states that a quarantined name keeps its number and stays out of the project (T022u)', () => {
+    const line = coverage
+      .split('\n')
+      .find((l) => l.startsWith('- A name that shares 12 characters with a removed credential'))
+    expect(line).toBeDefined()
+    expect(line).toMatch(/keeps that number in every later event of the session/)
+    expect(line).toMatch(/the project's file holds a salted hash of it/)
+    expect(coverage).toMatch(
+      /the names quarantined for holding one, are kept in a file under `~\/\.veilio\/stash`/
+    )
+  })
+
   it("a cd or a runner's --root into the project is not claimed to be refused (T022R2)", () => {
     expect(coverage).not.toMatch(
       /a command that moves its own working folder \(`cd`, a test runner's `--root`\) is refused/

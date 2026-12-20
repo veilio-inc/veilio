@@ -430,7 +430,7 @@ export function restoreRefusal(
   cdInside = false
 ): string | null {
   if (tool === 'PowerShell')
-    return 'PowerShell commands get no real names back yet. Use the Read, Edit, Write or Grep tool'
+    return 'PowerShell commands get no real names back yet. Use your file-reading, editing or search tool instead'
   // 069 T022R2/R4: a leading cd that the caller found lands in the project;
   // what follows it is judged as any command, and a cd in it is refused.
   const lead = cdInside ? leadingCd(command) : null
@@ -468,7 +468,7 @@ export function restoreRefusal(
   for (const w of words) {
     if (w[0] === 'git' && (w[1] === 'diff' || w[1] === 'status')) return GIT_WITH_NO_PATH
     if (w.length > 0 && !readsOrTests(w))
-      return `${READS}, and \`${w[0]}\` is not one of those. Use the Edit, Write or Grep tool instead, or name the file by its full path`
+      return `${READS}, and \`${w[0]}\` is not one of those. Use your file-reading, editing or search tool instead, or name the file by its full path`
   }
   for (const w of words) {
     const program = w[0] ?? ''

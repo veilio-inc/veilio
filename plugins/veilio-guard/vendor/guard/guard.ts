@@ -107,6 +107,9 @@ import {
   restoreAdds,
   grow,
   ownedMap,
+  quarantineNumber,
+  quarantinePlaceholder,
+  type Quarantined,
   type Withheld,
   redactKnown,
   restoresNeverRestored,
@@ -515,10 +518,39 @@ export class Guard {
   /** `name` under a placeholder of its own namespace, which no saved entry
    *  can share (review of 58d3dae): masked this session, never saved. */
   private quarantineName(name: string, hold = true): void {
-    const own = this.quarantinedNames.get(name) ?? `__QUARANTINED__${++this.quarantineNext}`
+    const own = this.quarantinedNames.get(name) ?? quarantinePlaceholder(++this.quarantineNext)
     this.quarantinedNames.set(name, own)
     this.quarantine[own] = name
     if (hold) this.destroyed.hold(name, own)
+  }
+
+  /** Each quarantined name with its placeholder, for the next event's process (T022u). */
+  get quarantined(): Quarantined[] {
+    return Object.entries(this.quarantine)
+  }
+
+  /** T022u: an earlier event's quarantine, after its removed values are
+   *  learned: each name under the placeholder already shown for it, held as
+   *  settle and save hold one (it holds or shares 12 characters with a
+   *  removed value; a held name itself is not learned, see Destroyed.learned);
+   *  new names are numbered after them. Two parallel events may have given
+   *  one number to two names: the later name takes a new one rather than
+   *  lose its quarantine. */
+  restoreQuarantine(entries: readonly Quarantined[]): void {
+    const learned = this.destroyed.values
+    const holds = (name: string) =>
+      learned.some((v) => name.includes(v)) || this.destroyed.sharesWindow(name)
+    for (const [own] of entries)
+      this.quarantineNext = Math.max(this.quarantineNext, quarantineNumber(own) ?? 0)
+    for (const [own, name] of entries) {
+      if (
+        quarantineNumber(own) !== null &&
+        !(own in this.quarantine) &&
+        !this.quarantinedNames.has(name)
+      )
+        this.quarantinedNames.set(name, own)
+      this.quarantineName(name, holds(name))
+    }
   }
 
   /** What masking reads: the saved map and this session's quarantine. */
@@ -2639,7 +2671,7 @@ export class Guard {
 
     // An edit, or a shell command, which can write a file too (sed -i, echo >).
     const writes = policy.mode === 'strict' || policy.command !== undefined
-    const viaEdit = policy.command ? '. Make the change with the Edit tool' : ''
+    const viaEdit = policy.command ? '. Make the change with your file-editing tool' : ''
 
     // A redaction token written to a file would replace the real credential
     // for good: refused, so the line is edited by a person.

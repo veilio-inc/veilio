@@ -68,7 +68,7 @@ test('PowerShell: a known placeholder is refused, nothing restored', async ($, o
   })
   expect(seen.length).toBe(0)
   expect(out.deny).toBe(
-    'Veilio refused this call: PowerShell commands get no real names back yet. Use the Read, Edit, Write or Grep tool.'
+    'Veilio refused this call: PowerShell commands get no real names back yet. Use your file-reading, editing or search tool instead.'
   )
   expect(JSON.stringify(out)).not.toContain(CANARY)
 })
@@ -93,7 +93,7 @@ test('PowerShell: a placeholder the map does not have is refused, so no file rec
   })
   expect(seen.length).toBe(0)
   expect(out.deny).toContain('__FN__9')
-  expect(out.deny).toContain('Edit')
+  expect(out.deny).toContain('your file-editing tool')
 })
 
 test('PowerShell: a redaction token is refused, so the real credential is not overwritten', async ($, on) => {

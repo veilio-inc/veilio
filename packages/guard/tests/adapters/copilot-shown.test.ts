@@ -99,4 +99,22 @@ describe('Copilot: what the session showed outlives the event that showed it', (
     writeRecordedMap(root, home, { __CLS__1: 'PlantedName' })
     expect((await edit()).kind).toBe('refuse')
   })
+
+  // Code review of T022u: the session file merged what each event showed and
+  // never let go of it, so a name shown in one event and quarantined in the
+  // next stayed in the project's file as written.
+  it("shown, then quarantined by a later event: the project's session file no longer holds it", async () => {
+    const session = () => readFileSync(join(root, '.veilio', 'sessions', 'copilot-s1.json'), 'utf8')
+    await view()
+    expect(session()).toContain(CANARY)
+    await copilot.run(
+      recorded('postToolUse-bash', {
+        toolResult: {
+          resultType: 'success',
+          textResultForLlm: 'password = "ZorblaxQuintQ7vX2kLp9"\n',
+        },
+      })
+    )
+    expect(session()).not.toContain(CANARY)
+  })
 })

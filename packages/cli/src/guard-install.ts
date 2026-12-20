@@ -14,9 +14,17 @@ import { mkdir, readFile, rm, rmdir } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { VERIFIED, buildProjectIndex, hookProgram } from '@veilio-inc/guard'
+import {
+  VERIFIED,
+  buildProjectIndex,
+  hookProgram,
+  newerThanVerified,
+  olderThanVerified,
+  parseVersion,
+} from '@veilio-inc/guard'
 import type { Io } from './commands.js'
 import { writeSecretJson } from './secret-file.js'
+import { STORE_DIR, STORE_FILE, loadMap } from './store.js'
 
 export interface GuardDeps {
   /** Runs a command, no shell. Throws when it cannot be started. */
@@ -119,25 +127,35 @@ function ours(file: string): boolean {
     return false
   }
 }
+/** Pending the founder's approval (T022w): a placeholder wording until then. */
+export const INSTRUCTIONS_NAME_MASKED = (file: string) =>
+  `Warning: ${file} names something the map masks; Copilot puts that file into its prompt as written.`
+/** The files Copilot puts into its own prompt, unmasked (034 edge case). */
+const INSTRUCTIONS = ['AGENTS.md', '.github/copilot-instructions.md']
+
+/** Those of them that name a name the project's map masks, as a whole word.
+ *  A missing file, or a map that is missing or cannot be read, names none. */
+function instructionsNamingMasked(root: string): string[] {
+  let names: Set<string>
+  try {
+    names = new Set(Object.values(loadMap(join(root, STORE_DIR, STORE_FILE))))
+  } catch {
+    return []
+  }
+  if (names.size === 0) return []
+  return INSTRUCTIONS.filter((file) => {
+    let text: string
+    try {
+      text = readFileSync(join(root, file), 'utf8')
+    } catch {
+      return false
+    }
+    // Linear: each word of the file looked up once.
+    for (const m of text.matchAll(/[\p{L}\p{N}_$]+/gu)) if (names.has(m[0])) return true
+    return false
+  })
+}
 const NOT_OURS = (path: string) => `${path} was not written by veilio guard install; left as it is.`
-
-function parseVersion(text: string): [number, number, number] | null {
-  const m = /(\d+)\.(\d+)\.(\d+)/.exec(text)
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
-}
-
-/** Newer major or minor than verified: not verified (R7). */
-function newerThanVerified(seen: [number, number, number], verified: string): boolean {
-  const v = parseVersion(verified)!
-  return seen[0] > v[0] || (seen[0] === v[0] && seen[1] > v[1])
-}
-
-/** Any older version than verified, patch included: below the floor. */
-function olderThanVerified(seen: [number, number, number], verified: string): boolean {
-  const v = parseVersion(verified)!
-  const i = seen.findIndex((n, k) => n !== v[k])
-  return i !== -1 && seen[i] < v[i]
-}
 
 export async function runGuardInstall(
   opts: { agent: string | null; acceptUnverified: boolean },
@@ -265,6 +283,9 @@ export async function runGuardInstall(
       (unverified
         ? `Copilot ${seen.join('.')} is not verified (verified: ${VERIFIED.copilot}): what follows may not hold until it is.\n`
         : '') +
+      instructionsNamingMasked(index.root)
+        .map((file) => `${INSTRUCTIONS_NAME_MASKED(file)}\n`)
+        .join('') +
       `${COVERAGE}\n`
   )
   return 0

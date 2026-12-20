@@ -23,8 +23,10 @@ import { Guard, MCP_IGNORED } from '../../src/guard.ts'
 import { DEADLINE_MS } from '../../src/hook/failclosed.ts'
 import { nodeIO } from '../../src/hook/node-io.ts'
 import { STAMP, hash } from '../../src/hook/stamp.ts'
-import { loadSession } from '../../src/session-state.ts'
+import { loadSession, updateSession } from '../../src/session-state.ts'
 import { useHome } from '../fixtures/temp-home.ts'
+import { useCopilot } from '../fixtures/fake-copilot.ts'
+import { VERIFIED } from '../../src/package.ts'
 
 // Spec 069 T016: the Copilot CLI adapter, from the payloads recorded live
 // (T002, Copilot 1.0.105). Each test runs a recorded payload through the
@@ -467,6 +469,236 @@ describe('Copilot: the credentials a session removed, kept for its next events (
     })
     expect(existsSync(folder)).toBe(true)
     expect(existsSync(old)).toBe(false)
+  })
+})
+
+// FR-019 (founder decision of 2026-12-07, T022w): Copilot updates itself
+// after the install, so each session start reads `copilot --version`. A newer
+// minor than the verified one stops the guard for the session, its reason kept
+// where a stopped guard's is (T022t); so does a version that cannot be read.
+describe('Copilot: the version, checked at session start (FR-019)', () => {
+  const [major, minor, patch] = VERIFIED.copilot.split('.').map(Number) as [number, number, number]
+  let restore: () => void = () => {}
+  afterEach(() => restore())
+  const startWith = async (body: string) => {
+    restore = useCopilot(body)
+    return copilot.run(
+      recorded('sessionStart', (p) => (p.sessionId = 's3')),
+      'sessionStart'
+    )
+  }
+  const later = () => answer(recorded('postToolUse-view', (p) => (p.sessionId = 's3')))
+  const stopped = () => {
+    const loaded = loadSession(root, 'copilot', 's3')
+    if (!loaded.ok) throw new Error(loaded.reason)
+    return loaded.state.stopped
+  }
+
+  it('a newer minor stops the guard: the reason is kept, and every later event fails closed', async () => {
+    expect(await startWith(`echo "GitHub Copilot CLI ${major}.${minor + 1}.0."`)).toEqual({
+      kind: 'allow',
+    })
+    expect(stopped()).toContain(`${major}.${minor + 1}.0`)
+    const { answer: a, out } = await later()
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+    const prompt = await copilot.run(recorded('userPromptTransformed', (p) => (p.sessionId = 's3')))
+    expect(prompt.kind).toBe('block-prompt')
+  })
+
+  it.each([
+    ['the same version', `${major}.${minor}.${patch}`],
+    ['a newer patch', `${major}.${minor}.${patch + 1}`],
+    ['an older minor', `${major}.${Math.max(minor - 1, 0)}.9`],
+  ])('%s runs', async (_, version) => {
+    await startWith(`echo "GitHub Copilot CLI ${version}."`)
+    expect(stopped()).toBeUndefined()
+    expect((await later()).answer.kind).toBe('replace-result')
+  })
+
+  it.each([
+    ['exits with an error', 'echo broken >&2; exit 1'],
+    ['prints no version', 'echo "GitHub Copilot CLI"'],
+    ['is not found', 'exec /nonexistent/copilot'],
+  ])('a copilot that %s fails closed, with a reason', async (_, body) => {
+    await startWith(body)
+    expect(stopped()).toBeTruthy()
+    expect((await later()).answer.kind).toBe('withhold')
+  })
+
+  it('a copilot that hangs is given up on in bounded time, and fails closed', async () => {
+    const began = Date.now()
+    await startWith('sleep 30')
+    expect(Date.now() - began).toBeLessThan(DEADLINE_MS.copilot)
+    expect(stopped()).toBeTruthy()
+    expect((await later()).answer.kind).toBe('withhold')
+  }, 15_000)
+})
+
+// T022u: each event is a new process. A name sharing 12 characters with a
+// credential removed in an earlier event is quarantined in a later one (the
+// values are learned first, T022y7), and the quarantine itself is kept for
+// the session: a name keeps its placeholder, and a new one gets a number of
+// its own instead of one already shown for another name.
+describe('Copilot: a name holding a removed credential, across events (T022u)', () => {
+  const secret = 'Qm7vX2kLp9RtW4zN8sJd'
+  const view = (file: string, text: string) => {
+    writeFileSync(join(root, 'src', file), text)
+    return recorded('postToolUse-view', (p) => {
+      ;(p.toolArgs as Record<string, unknown>).path = join(root, 'src', file)
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  }
+  const shown = async (payload: Record<string, unknown>) =>
+    JSON.parse((await answer(payload)).out).modifiedResult.textResultForLlm as string
+  beforeEach(async () => {
+    const removed = recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = `password = "${secret}"\n`
+    })
+    expect((await answer(removed)).out).not.toContain(secret)
+  })
+
+  it('a name sharing 12 characters with it is quarantined in a later event, never saved', async () => {
+    expect(await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))).toBe(
+      'export class __QUARANTINED__1 {}\n'
+    )
+    expect(readFileSync(join(root, '.veilio', 'map.json'), 'utf8')).not.toContain('Qm7vX2kLp9Rt')
+  })
+
+  it('each quarantined name keeps its placeholder, and a new one gets the next number', async () => {
+    const worker = view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n')
+    expect(await shown(worker)).toBe('export class __QUARANTINED__1 {}\n')
+    expect(await shown(view('panel.ts', 'export class Lp9RtW4zN8sJdView {}\n'))).toBe(
+      'export class __QUARANTINED__2 {}\n'
+    )
+    expect(await shown(worker)).toBe('export class __QUARANTINED__1 {}\n')
+  })
+
+  it('two names one number apart from parallel events: the second takes a number of its own', async () => {
+    const both = updateSession(
+      root,
+      'copilot',
+      's1',
+      (_, __, quarantine) => {
+        quarantine('Qm7vX2kLp9RtWorker', '__QUARANTINED__1')
+        quarantine('Lp9RtW4zN8sJdView', '__QUARANTINED__1')
+      },
+      Date.now(),
+      removedFileFor(root, 's1')
+    )
+    expect(both.ok).toBe(true)
+    const worker = await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))
+    const panel = await shown(view('panel.ts', 'export class Lp9RtW4zN8sJdView {}\n'))
+    // The first keeps the number already shown for it; the second takes the next.
+    expect(worker).toBe('export class __QUARANTINED__1 {}\n')
+    expect(panel).toBe('export class __QUARANTINED__2 {}\n')
+    // ...and so they stay in the events after.
+    expect(await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))).toBe(worker)
+    expect(await shown(view('panel.ts', 'export class Lp9RtW4zN8sJdView {}\n'))).toBe(panel)
+  })
+
+  // A file holding the credential in pieces under 12 characters: its names are
+  // quarantined but not held (not swept out of longer words), in every event.
+  it('a name from a file holding the credential in pieces keeps its placeholder, not held, across events', async () => {
+    await answer(
+      view(
+        'pieces.ts',
+        `export class PlainWorker {}\nconst k = '${secret.slice(0, 9)}' + '${secret.slice(9)}'\n`
+      )
+    )
+    const other = view('other.ts', 'const w = new PlainWorker()\nconst x = xPlainWorkerY\n')
+    const second = await shown(other)
+    expect(second).toContain('new __QUARANTINED__1()')
+    expect(second).not.toContain('x__QUARANTINED__1Y')
+    expect(second).not.toContain('PlainWorker')
+    expect(await shown(other)).toBe(second)
+  })
+
+  it('an earlier quarantine restored out of order, or empty, keeps each number', async () => {
+    const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
+    await g.load(root, home)
+    g.restoreQuarantine([])
+    expect(g.quarantined).toEqual([])
+    g.restoreQuarantine([
+      ['__QUARANTINED__3', 'BrambleView'],
+      ['__QUARANTINED__1', 'ThistleView'],
+    ])
+    expect(Object.fromEntries(g.quarantined)).toEqual({
+      __QUARANTINED__3: 'BrambleView',
+      __QUARANTINED__1: 'ThistleView',
+    })
+    // A third name given a number already taken: the next after the highest.
+    g.restoreQuarantine([['__QUARANTINED__1', 'HeatherView']])
+    expect(Object.fromEntries(g.quarantined).__QUARANTINED__4).toBe('HeatherView')
+  })
+
+  // Code review of T022u: a held name (one that holds the credential) was
+  // learned in the next process as a credential, so its windows quarantined
+  // a saved name that shares 12 characters with it only from event 2 on.
+  // The held name has 12 characters of the credential, not 16: its file does
+  // not read as holding the credential reshaped.
+  it('a name beside a held one reads the same in every event', async () => {
+    const both = view(
+      'pool.ts',
+      `export class ConnectionPoolManager {}\nexport const ${secret.slice(0, 12)}_ConnectionPoolManager = 1\n`
+    )
+    const first = await shown(both)
+    expect(first).toMatch(/^export class __CLS__\d+ \{\}\nexport const __QUARANTINED__1 = 1\n$/)
+    expect(await shown(both)).toBe(first)
+    expect(await shown(both)).toBe(first)
+  })
+
+  it('a held name stays held in a later event: glued into other text, it is still replaced whole', async () => {
+    const held = `${secret.slice(0, 12)}_ConnectionPoolManager`
+    await shown(view('pool.ts', `export const ${held} = 1\n`))
+    const glued = recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = `built x${held}Factory\n`
+    })
+    expect(await shown(glued)).not.toContain(secret.slice(0, 12))
+    // Held: swept out of the word by its placeholder before the word is masked.
+    expect(readFileSync(join(root, '.veilio', 'map.json'), 'utf8')).toContain(
+      '"x__QUARANTINED__1Factory"'
+    )
+  })
+
+  it('the names are kept outside the project; its session file holds none', async () => {
+    await shown(view('worker.ts', 'export class Qm7vX2kLp9RtWorker {}\n'))
+    const inProject = readFileSync(join(root, '.veilio', 'sessions', 'copilot-s1.json'), 'utf8')
+    expect(inProject).not.toContain('Qm7vX2kLp9Rt')
+    expect(inProject).toContain('__QUARANTINED__1')
+  })
+})
+
+// Security review of T022u item 5: a held name that holds a whole credential
+// (a saved name, from before the credential was removed) stays held in every
+// later event, and its credential stays removed, though the held name itself
+// is no longer kept as a removed value.
+describe('Copilot: a saved name holding a credential removed later (T022u)', () => {
+  const secret = 'Hx4tR8wQz2Lm6Vb9Kp3s'
+  const bash = (text: string) =>
+    recorded('postToolUse-bash', (p) => {
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm = text
+    })
+  const out = async (text: string) =>
+    JSON.parse((await answer(bash(text))).out).modifiedResult.textResultForLlm as string
+
+  it('is masked the same in each event after, and its credential with it', async () => {
+    writeFileSync(join(root, 'src', 'pool.ts'), `export class ${secret}Pool {}\n`)
+    const viewed = recorded('postToolUse-view', (p) => {
+      ;(p.toolArgs as Record<string, unknown>).path = join(root, 'src', 'pool.ts')
+      ;(p.toolResult as Record<string, unknown>).textResultForLlm =
+        `export class ${secret}Pool {}\n`
+    })
+    expect((await answer(viewed)).out).not.toContain(secret)
+    expect((await answer(bash(`password = "${secret}"\n`))).out).not.toContain(secret)
+    const text = `new ${secret}Pool()\nkey ${secret}\n`
+    const first = await out(text)
+    expect(first).toMatch(/^new __QUARANTINED__1\(\)\nkey __REDACTED_CREDENTIAL_\d+__\n$/)
+    expect(await out(text)).toBe(first)
+    expect(await out(text)).toBe(first)
+    const removed = JSON.parse(readFileSync(removedFileFor(root, 's1'), 'utf8')) as string[]
+    expect(removed).toContain(secret)
+    expect(removed).toContain(`${secret}Pool`)
   })
 })
 

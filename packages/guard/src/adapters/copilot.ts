@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { VERIFIED, copilotVersion, newerThanVerified } from '../agent-version.ts'
 import { Guard, type ToolEvent } from '../guard.ts'
 import { FAILED, type Answer, type Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
@@ -31,6 +32,7 @@ import {
 } from '../restore-on-disk.ts'
 import {
   hasDestroyed,
+  isQuarantined,
   loadRemoved,
   loadSession,
   startSession,
@@ -360,6 +362,10 @@ export function fileOfLine(line: string): string | null {
 }
 
 const SAVE_FAILED = 'Veilio could not save what this session must keep redacted.'
+// Pending the founder's approval (T022w, FR-019): placeholders until then.
+const VERSION_UNREAD = 'could not read the Copilot version'
+const versionNewer = (seen: string) =>
+  `Copilot ${seen} is newer than ${VERIFIED.copilot}, the version this guard was verified on`
 const NO = new Set<Answer['kind']>(['refuse', 'withhold', 'block-prompt'])
 
 /** The fail-closed answer, with a reason. */
@@ -502,6 +508,18 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     const started = startSession(g.root, 'copilot', session, Date.now(), {
       resumed: p.source !== 'new' && p.source !== 'startup',
     })
+    // Copilot updates itself after the install (FR-019, T022w): a newer minor
+    // than the verified one, or one that cannot be read, stops the guard for
+    // the session. Bounded, so the hook answers in time.
+    const version = started.ok ? await copilotVersion(1_500) : null
+    const versionStop =
+      version === null
+        ? undefined
+        : 'error' in version
+          ? `${VERSION_UNREAD} (${version.error})`
+          : newerThanVerified(version.seen, VERIFIED.copilot)
+            ? versionNewer(version.seen.join('.'))
+            : undefined
     // What the plugin shows on screen at its start (T022t). No recorded run
     // shows a sessionStart answer reaching the person: kept for `veilio guard
     // status` instead.
@@ -511,7 +529,8 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
         'copilot',
         session,
         (state) => {
-          if (g.state === 'stopped') state.stopped = g.stoppedReason
+          if (versionStop !== undefined) state.stopped = versionStop
+          else if (g.state === 'stopped') state.stopped = g.stoppedReason
           else delete state.stopped
           note(state)
         },
@@ -539,7 +558,8 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       }
     // As the plugin does: the files changed since the index was saved are
     // indexed now, within the hook's time; the rest when a result needs them.
-    if (started.ok && g.state === 'on') await g.indexProject(deadline).catch(() => undefined)
+    if (started.ok && g.state === 'on' && versionStop === undefined)
+      await g.indexProject(deadline).catch(() => undefined)
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -556,6 +576,9 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       at,
       `Veilio could not read this session's state (${loaded.reason}). Start a new Copilot session.`
     )
+  // A guard stopped at the session's start stays stopped for the session.
+  if (loaded.state.stopped !== undefined)
+    return no(at, `Veilio guard stopped: ${loaded.state.stopped}.`)
   // A credential destroyed earlier in this session stays destroyed, in any
   // form the core recognises: this process learns each one before it reads
   // anything (T022y7).
@@ -567,6 +590,8 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       `Veilio could not read this session's state (${removed.reason}). Start a new Copilot session.`
     )
   g.destroyed.learn(removed.values)
+  // ...and a name quarantined for holding one keeps its placeholder (T022u).
+  g.restoreQuarantine(removed.quarantined)
   const held = loaded.state
   g.rememberShown(held.shown ?? {})
   const budget = g.invocation()
@@ -578,10 +603,19 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       g.root,
       'copilot',
       session,
-      (state, mark) => {
-        for (const value of g.destroyed.values) mark(value)
-        // ...and what it showed, for the events after this one (T022d).
-        state.shown = { ...state.shown, ...g.shownNames() }
+      (state, mark, quarantine) => {
+        for (const value of g.destroyed.learned) mark(value)
+        for (const [own, name] of g.quarantined) quarantine(name, own)
+        // ...and what it showed, for the events after this one (T022d). Merged,
+        // so a parallel event's entries stay; a name quarantined since it was
+        // shown is dropped, or it would stay in the project as written: here,
+        // or by a parallel event whose quarantine is only in the file.
+        const held = new Set(g.quarantined.map(([, name]) => name))
+        state.shown = Object.fromEntries(
+          Object.entries({ ...state.shown, ...g.shownNames() }).filter(
+            ([, name]) => !held.has(name) && !isQuarantined(state, name)
+          )
+        )
         note(state)
       },
       Date.now(),
