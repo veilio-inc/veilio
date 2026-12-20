@@ -31,5 +31,5 @@ does not cover, and the test behind each row.
 Node 24 or newer, and a Copilot CLI no older than the version the guard was
 verified on. `guard install` refuses a newer minor or major version unless
 `--accept-unverified` is given. Copilot updates itself, so the guard checks
-the version again at every session start: a newer minor version, or one it
-cannot read, stops the guard for that session.
+the version again at every session start: a newer minor or major version, or
+one it cannot read, stops the guard for that session.

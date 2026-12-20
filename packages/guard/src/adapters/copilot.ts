@@ -363,10 +363,11 @@ export function fileOfLine(line: string): string | null {
 }
 
 const SAVE_FAILED = 'Veilio could not save what this session must keep redacted.'
-// Pending the founder's approval (T022w, FR-019): placeholders until then.
+// Approved 2026-12-20 (strings.md rows 57, 58; T022w, FR-019).
 const VERSION_UNREAD = 'could not read the Copilot version'
+const VERSION_UNREAD_NEXT = 'check that copilot --version runs, then start a new session'
 const versionNewer = (seen: string) =>
-  `Copilot ${seen} is newer than ${VERIFIED.copilot}, the version this guard was verified on`
+  `Copilot ${seen} is newer than ${VERIFIED.copilot}, the version this guard was verified on; update Veilio when a release verifies it, or go back to Copilot ${VERIFIED.copilot}`
 const NO = new Set<Answer['kind']>(['refuse', 'withhold', 'block-prompt'])
 
 /** The fail-closed answer, with a reason. */
@@ -517,7 +518,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       version === null
         ? undefined
         : 'error' in version
-          ? `${VERSION_UNREAD} (${version.error})`
+          ? `${VERSION_UNREAD} (${version.error}); ${VERSION_UNREAD_NEXT}`
           : newerThanVerified(version.seen, VERIFIED.copilot)
             ? versionNewer(version.seen.join('.'))
             : undefined
