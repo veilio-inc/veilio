@@ -18,7 +18,7 @@ the guard covers and what it does not. Each hook runs `veilio-guard copilot`,
 the program this package provides.
 
 The [Claude Code guard](../../plugins/veilio-guard/README.md) runs the same
-core, so the same file gives the same placeholders in either agent.
+core, from a copy inside the plugin.
 
 ## What it covers
 
@@ -29,5 +29,7 @@ does not cover, and the test behind each row.
 ## Requirements
 
 Node 24 or newer, and a Copilot CLI no older than the version the guard was
-verified on. `guard install` refuses a newer one unless `--accept-unverified`
-is given, and the guard checks the version again at every session start.
+verified on. `guard install` refuses a newer minor or major version unless
+`--accept-unverified` is given. Copilot updates itself, so the guard checks
+the version again at every session start: a newer minor version, or one it
+cannot read, stops the guard for that session.

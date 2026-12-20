@@ -188,6 +188,11 @@ npm run test:packages  # builds the packages and runs their suites, the engine, 
 about. A `pre-push` hook runs `lint` and `format:check` for you, so a push that
 would fail CI on formatting fails locally instead.
 
+The Claude Code guard plugin runs committed copies of the engine and the guard
+core. After changing `packages/engine`, run `node scripts/sync-guard-engine.mjs`;
+after changing `packages/guard/src`, run `node scripts/sync-guard-core.mjs`.
+CI runs both with `--check` and fails when a copy differs.
+
 ## Reporting bugs and vulnerabilities
 
 - **Bugs / features:** open a GitHub issue.
