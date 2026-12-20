@@ -109,6 +109,11 @@ describe('Copilot: a source file printed in the shell', () => {
     '        if best is None or key < best[0]:',
     '            best = (key, slip)',
     '# DB_PASSWORD=hunter2wq9',
+    // Security review of 89b42ed6: a value that opens with a symbol, or is
+    // a keyword with nothing after it, is still a credential.
+    '# SECRET=!bangpass771',
+    'TOKEN = "/9j4AbCdEfGh12345"',
+    '# PASSWORD=default',
     'DOC = """',
     'API_TOKEN=s3cr3tvalue77',
     '"""',
@@ -133,6 +138,9 @@ describe('Copilot: a source file printed in the shell', () => {
     expect(text).not.toContain(KEY)
     expect(text).not.toContain('hunter2wq9')
     expect(text).not.toContain('s3cr3tvalue77')
+    expect(text).not.toContain('bangpass771')
+    expect(text).not.toContain('9j4AbCdEfGh12345')
+    expect(text).not.toContain('PASSWORD=default')
     expect(text).toContain('key=lambda c: (-c.priority')
     expect(text).toContain('key = (slip.')
     expect(text).toContain('if best is None or key < best[0]:')

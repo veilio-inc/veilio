@@ -935,21 +935,27 @@ type ValueSpan = ReturnType<typeof valueSpans>[number]
  *  code (`key=lambda c: ...`, `key = (a, b)`): such a value is no credential. */
 function keyedSpans(redacted: string, held: ReadonlySet<string>, code = false): ValueSpan[] {
   return credentialsAmong(valueSpans(redacted)).filter(
-    (s) => !held.has(s.value) && !(code && readsAsCode(s.value))
+    (s) => !held.has(s.value) && !(code && readsAsCode(s, redacted))
   )
 }
 
-/** A keyed value that is code, not a credential: a keyword (`lambda`), an
- *  expression that opens with a bracket or an operator (`(-c.priority`,
- *  `< best[0]:`), a call (`getKey(user.id)`) or an assignment (`best = (k, s)`).
+/** A keyed value in `text` that is code, not a credential, judged by its
+ *  shape and what follows it, never by one character (security review of
+ *  89b42ed6: `!hunter2` and base64 open with a symbol too): a keyword with
+ *  more code after it on its line (`lambda c:`, not `PASSWORD=default`), a
+ *  bracket opening a member access (`(-c.priority`), a comparison
+ *  (`< best[0]:`), a call (`getKey(user.id)`), an assignment (`best = (k, s)`).
  *  shortcut: a member access (`self.token`) is still read as a credential,
  *  as a JWT has the same shape; upgrade if a bench shows it. */
-function readsAsCode(value: string): boolean {
+function readsAsCode(span: ValueSpan, text: string): boolean {
+  const v = span.value
   return (
-    LANGUAGES.some((language) => isKeyword(value, language)) ||
-    /^[([{<>=!+\-*/%&|^~?:]/.test(value) ||
-    /^[A-Za-z_$][\w$.]*\s*\(/.test(value) ||
-    /^[A-Za-z_$][\w$]*\s+=\s/.test(value)
+    (LANGUAGES.some((language) => isKeyword(v, language)) &&
+      /^[ \t]+[\w(:]/.test(text.slice(span.end, span.end + 8))) ||
+    /^[([{]-?[A-Za-z_$][\w$]*\.[A-Za-z_$]/.test(v) ||
+    /^(?:[<>]=?|[!=]=)\s+[A-Za-z_$]/.test(v) ||
+    /^[A-Za-z_$][\w$.]*\(.*\)/.test(v) ||
+    /^[A-Za-z_$][\w$]*\s+=\s+\S/.test(v)
   )
 }
 
