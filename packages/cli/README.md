@@ -35,12 +35,14 @@ signed-in `scrub` offline, `veilio logout` first.
 
 ## Commands
 
-| Command              | Purpose                                                                                                                                                                                                                                           |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scrub [files...]`   | Mask identifiers, redact credentials. Reads stdin when given no file.                                                                                                                                                                             |
-| `restore [files...]` | Swap placeholders back, strip AI-generated noise. Signed in, also a teammate's placeholders — see below. Names anything it could not restore, a redacted value included; `--strict` writes nothing if a placeholder or a redaction would be left. |
-| `scan [files...]`    | Detect credentials only. Never rewrites. Exits 1 on a credential; with `--strict`, on any finding.                                                                                                                                                |
-| `map`                | Show the symbol map (`--clear` to wipe it).                                                                                                                                                                                                       |
+| Command                           | Purpose                                                                                                                                                                                                                                           |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scrub [files...]`                | Mask identifiers, redact credentials. Reads stdin when given no file.                                                                                                                                                                             |
+| `restore [files...]`              | Swap placeholders back, strip AI-generated noise. Signed in, also a teammate's placeholders — see below. Names anything it could not restore, a redacted value included; `--strict` writes nothing if a placeholder or a redaction would be left. |
+| `scan [files...]`                 | Detect credentials only. Never rewrites. Exits 1 on a credential; with `--strict`, on any finding.                                                                                                                                                |
+| `map`                             | Show the symbol map (`--clear` to wipe it).                                                                                                                                                                                                       |
+| `guard install --agent copilot`   | Install the Veilio guard for the GitHub Copilot CLI: index the project, write the guard's hooks file into Copilot's hooks folder, and print what the guard covers and what it does not. See [@veilio-inc/guard](../guard/README.md).              |
+| `guard uninstall --agent copilot` | Remove exactly what `guard install` added.                                                                                                                                                                                                        |
 
 ## Cloud sync (Individual plan and above)
 
