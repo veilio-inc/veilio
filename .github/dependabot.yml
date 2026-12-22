@@ -73,6 +73,10 @@ updates:
       release-tools:
         patterns: ['*']
     ignore:
+      # Nothing here installs TypeScript; the hold is on every npm entry so a
+      # new one cannot miss it (tests/dependabot-ignores.test.ts).
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
       # conventional-changelog-conventionalcommits 10 moved to
       # @conventional-changelog/template and requires
       # conventional-changelog-writer 9+. That writer is not ours to choose:
