@@ -4,7 +4,7 @@ A Claude Code plugin that keeps your project's real identifiers and secrets away
 
 > **Veilio is a set: install the guard, the CLI and the MCP server together.** Each does one job, and all three share one map (`.veilio/map.json`).
 >
-> - **veilio-guard (this plugin)** keeps your names from the model while a coding agent works: it masks everything the agent reads - files, command output, search results and your prompts. Claude Code today; other agents are in progress.
+> - **veilio-guard (this plugin)** keeps your names from the model while a coding agent works: it masks everything the agent reads - files, command output, search results and your prompts. This plugin is the guard for Claude Code; for the GitHub Copilot CLI, `veilio guard install --agent copilot` installs it ([@veilio-inc/guard](../../packages/guard/README.md)). Other agents are in progress.
 > - **[The CLI](../../packages/cli/README.md) (`@veilio-inc/cli`)** does what the guard cannot, because the guard makes no network call: `veilio scrub` builds the map before the first session, `veilio maps pull` brings in your team's map and its numbers, `veilio rules pull` your custom rules, `veilio restore` brings back the names in an answer, and `veilio scan` stops a live key in a commit or in CI.
 > - **[The MCP server](../../packages/mcp/README.md) (`@veilio-inc/mcp`)** gives the agent tools of its own: read a file masked, restore an answer (opt-in), scan for secrets. In an agent the guard does not cover yet, it is the way in - with the agent's own file and shell tools turned off.
 >
@@ -29,6 +29,8 @@ In what Read, Edit and Write return for a dotenv file, a YAML file or a shell sc
 ## Install
 
 You need Claude Code 2.1.287 or later (`claude --version`). Tested on macOS and in Linux CI, and in one Windows 11 session on 2026-10-07 (the terminal CLI), described under Covered. That session predates the PowerShell rule of guard `0.6.0`, which has not been run on Windows.
+
+From Claude Code 2.1.339, plugins run the guard's masking about five times slower than 2.1.337 did. The guard indexes the project at the start of each session, and in a large project the first prompt and the first tool result now wait for that index: about 40 s and 20 s on a project of 480 source files. In our benchmark, a session's median went from 31 s on Claude Code 2.1.328 to 75 s on 2.1.354. Later prompts and results are not slowed. A map built beforehand with `veilio scrub` does not shorten the wait. The change is in Claude Code: the same guard on 2.1.337 starts at full speed.
 
 ```text
 /plugin marketplace add veilio-inc/veilio
@@ -102,6 +104,8 @@ npx vitest run tests/guard                    # the guard core, and COVERAGE.md 
 bash plugins/veilio-guard/tests/live/run-live.sh   # one real session (spends a little model usage)
 bash plugins/veilio-guard/tests/live/run-scale.sh  # three sessions on this whole repository
 ```
+
+Two checks keep the guard from getting slower unnoticed. `node plugins/veilio-guard/tests/bench/time-index.mjs --repo <path> --before <older plugin>` times the guard's load and full index with no model and fails when it is more than 25% slower than the older plugin. `score-bench.mjs <results> --baseline-results <earlier results>` fails when a guarded arm's time over its own plain arm, or its slowest guard step, grew more than 25% since the earlier benchmark.
 
 `VEILIO_GUARD_TIMING=<file>` (benchmarks only): the guard writes its time per tool call to that file. Leave it unset in normal use.
 
