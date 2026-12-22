@@ -127,7 +127,7 @@ function ours(file: string): boolean {
     return false
   }
 }
-/** Pending the founder's approval (T022w): a placeholder wording until then. */
+/** Approved 2026-12-20 (strings.md row 56). */
 export const INSTRUCTIONS_NAME_MASKED = (file: string) =>
   `Warning: ${file} names something the map masks; Copilot puts that file into its prompt as written.`
 /** The files Copilot puts into its own prompt, unmasked (034 edge case). */

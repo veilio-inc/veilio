@@ -9,6 +9,7 @@ import {
   ARM_ORDER,
   TOOLS,
   armArgs,
+  timingDrift,
   byLanguage,
   COPILOT_TOOLS,
   baselineOf,
@@ -576,6 +577,17 @@ test('the footer is read through colour codes, minutes, millions and an uncached
   assert.equal(f.outputTokens, 900)
   assert.equal(f.reasoningTokens, 0)
   assert.equal(f.final, 'done')
+})
+
+// T022 release bench, 2026-12-20: Copilot 1.0.117 sometimes names the session's
+// flags after the resume id; the run stopped on a session that had fixed the bug.
+test('a Resume line that names flags after the id is still the footer', () => {
+  const f = parseCopilotFooter(
+    'fixed\n\nChanges    +1 -1\nAI Credits 0.33 (13s)\nTokens     ↑ 87.0k (68.7k cached, 18.3k written) • ↓ 649 (132 reasoning)\nResume     copilot --resume=b820ae63 "--deny-url=*"\n'
+  )
+  assert.equal(f.credits, 0.33)
+  assert.equal(f.outputTokens, 649)
+  assert.equal(f.final, 'fixed')
 })
 
 test('no footer: no figures, so the session is not taken as run', () => {
@@ -1220,4 +1232,63 @@ test('a copilot-guard row carries guardHookMs, and the results withheld for time
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// Release bench of 2026-12-20: guard-warm's sessions went from 31 s to 75 s
+// and no check said so. The gate reads a run against an earlier one.
+const timedRun = (rows) =>
+  rows.map(([arm, task, wallMs, max]) => ({
+    arm,
+    task,
+    wallMs,
+    guardHookMs: max == null ? null : { n: 1, p50: max, p95: max, max },
+  }))
+const BEFORE = timedRun([
+  ['plain', 'a', 10_000],
+  ['plain', 'b', 12_000],
+  ['guard-warm', 'a', 30_000, 100],
+  ['guard-warm', 'b', 32_000, 120],
+])
+
+test('timing that grew past the limit against its own plain arm is flagged', () => {
+  const now = timedRun([
+    ['plain', 'a', 10_000],
+    ['plain', 'b', 12_000],
+    ['guard-warm', 'a', 75_000, 11_000],
+    ['guard-warm', 'b', 77_000, 21_000],
+  ])
+  const [row] = timingDrift(now, BEFORE)
+  assert.equal(row.arm, 'guard-warm')
+  assert.equal(row.grew, true)
+  assert.ok(row.overheadNow > row.overheadBefore * 1.25)
+  assert.equal(row.slowestNow, 16_000)
+  assert.equal(row.slowestBefore, 110)
+})
+
+test('a slower machine slows plain too: the overhead holds, nothing is flagged', () => {
+  const now = timedRun([
+    ['plain', 'a', 20_000],
+    ['plain', 'b', 24_000],
+    ['guard-warm', 'a', 60_000, 110],
+    ['guard-warm', 'b', 64_000, 125],
+  ])
+  assert.equal(timingDrift(now, BEFORE)[0].grew, false)
+})
+
+test('a slowest guard step within 50 ms of before is noise, not growth', () => {
+  const now = timedRun([
+    ['plain', 'a', 10_000],
+    ['plain', 'b', 12_000],
+    ['guard-warm', 'a', 30_000, 140],
+    ['guard-warm', 'b', 32_000, 160],
+  ])
+  assert.equal(timingDrift(now, BEFORE)[0].grew, false)
+})
+
+test('an arm only one run has is not compared', () => {
+  const now = timedRun([
+    ['copilot-plain', 'a', 20_000],
+    ['copilot-guard', 'a', 30_000, 400],
+  ])
+  assert.deepEqual(timingDrift(now, BEFORE), [])
 })

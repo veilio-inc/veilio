@@ -23,7 +23,7 @@ import { Guard, MCP_IGNORED } from '../../src/guard.ts'
 import { DEADLINE_MS } from '../../src/hook/failclosed.ts'
 import { nodeIO } from '../../src/hook/node-io.ts'
 import { STAMP, hash } from '../../src/hook/stamp.ts'
-import { loadSession, updateSession } from '../../src/session-state.ts'
+import { loadSession, sessionPath, updateSession } from '../../src/session-state.ts'
 import { useHome } from '../fixtures/temp-home.ts'
 import { useCopilot } from '../fixtures/fake-copilot.ts'
 import { VERIFIED } from '../../src/package.ts'
@@ -99,8 +99,24 @@ describe('Copilot: a source file printed in the shell', () => {
   // Security review of 61faf28d: reading a source file's keys with the code
   // grammar alone let a `KEY=value` line in a comment or a string through.
   // The configuration grammars stay on, so a credential there still goes.
+  // Pilot bench, 2026-11-30: they also read `key=lambda c: ...` as a
+  // credential and the session gave up; code like it is kept as written.
   const PY = [
+    'def plan(calls, slips):',
+    '    ordered = sorted(calls, key=lambda c: (-c.priority, c.eta_min))',
+    '    for slip in slips:',
+    '        key = (slip.length_m, slip.slip_id)',
+    '        if best is None or key < best[0]:',
+    '            best = (key, slip)',
     '# DB_PASSWORD=hunter2wq9',
+    // Security review of 89b42ed6: a value that opens with a symbol, or is
+    // a keyword with nothing after it, is still a credential.
+    '# SECRET=!bangpass771',
+    'TOKEN = "/9j4AbCdEfGh12345"',
+    '# PASSWORD=default',
+    // Code review of 2d4fb4f6: a password shaped like a call is still one.
+    '# DB_PASSWORD=Winter2024(prod)',
+    'password = connect(hunter9zz)',
     'DOC = """',
     'API_TOKEN=s3cr3tvalue77',
     '"""',
@@ -111,7 +127,7 @@ describe('Copilot: a source file printed in the shell', () => {
     'cat planner/plan.py',
     'cd planner && cat plan.py',
     'cat planner/plan.py planner/other.py',
-  ])('%s: a credential in code, a comment or a string goes', async (command) => {
+  ])('%s: code is kept; a credential in code, a comment or a string goes', async (command) => {
     mkdirSync(join(root, 'planner'))
     writeFileSync(join(root, 'planner', 'plan.py'), PY)
     writeFileSync(join(root, 'planner', 'other.py'), 'x = 1\n')
@@ -125,10 +141,16 @@ describe('Copilot: a source file printed in the shell', () => {
     expect(text).not.toContain(KEY)
     expect(text).not.toContain('hunter2wq9')
     expect(text).not.toContain('s3cr3tvalue77')
+    expect(text).not.toContain('bangpass771')
+    expect(text).not.toContain('9j4AbCdEfGh12345')
+    expect(text).not.toContain('PASSWORD=default')
+    expect(text).not.toContain('Winter2024')
+    expect(text).not.toContain('hunter9zz')
+    expect(text).toContain('key=lambda c: (-c.priority')
+    expect(text).toContain('key = (slip.')
+    expect(text).toContain('if best is None or key < best[0]:')
+    expect(text).toContain('best = (key, slip)')
   })
-  // Pilot bench, 2026-11-30: `key=lambda c: ...` is redacted as a credential
-  // and the session gave up. Open: a fix must not let the lines above through.
-  it.todo('`key=lambda c: ...` in a printed Python file is kept as written')
 })
 
 describe('Copilot: after a tool', () => {
@@ -506,6 +528,18 @@ describe('Copilot: the version, checked at session start (FR-019)', () => {
     expect(prompt.kind).toBe('block-prompt')
   })
 
+  // Code review of 2026-12-20: a stop that cannot be written (a parallel
+  // hook holds the session's lock past the wait) must not leave a session
+  // that runs on an unverified Copilot.
+  it('a newer minor whose stop cannot be recorded still fails every later event closed', async () => {
+    const lock = `${sessionPath(root, 'copilot', 's3')}.lock`
+    await startWith(`echo held > '${lock}'; echo "GitHub Copilot CLI ${major}.${minor + 1}.0."`)
+    expect(loadSession(root, 'copilot', 's3').ok).toBe(false)
+    const { answer: a, out } = await later()
+    expect(a.kind).toBe('withhold')
+    expect(out).not.toContain(CANARY)
+  }, 15_000)
+
   it.each([
     ['the same version', `${major}.${minor}.${patch}`],
     ['a newer patch', `${major}.${minor}.${patch + 1}`],
@@ -525,6 +559,14 @@ describe('Copilot: the version, checked at session start (FR-019)', () => {
     expect(stopped()).toBeTruthy()
     expect((await later()).answer.kind).toBe('withhold')
   })
+
+  // Release bench of 2026-12-20: a cold `copilot --version` took 1.36 s idle and
+  // past 1.5 s under load, so a session lost its guard to a slow start.
+  it('a copilot that answers after 2 s, as a cold start under load does, runs', async () => {
+    await startWith(`sleep 2; echo "GitHub Copilot CLI ${major}.${minor}.${patch}."`)
+    expect(stopped()).toBeUndefined()
+    expect((await later()).answer.kind).toBe('replace-result')
+  }, 15_000)
 
   it('a copilot that hangs is given up on in bounded time, and fails closed', async () => {
     const began = Date.now()

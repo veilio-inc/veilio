@@ -98,7 +98,8 @@ const ACTIVITY = /^(?:[●✗/]|\s*[│└])/
  * footer (stdout, as the reply is in no request to the model).
  */
 // The footer's other lines, as copilot -p prints them (pilot, 2026-11-05).
-const FOOTER_OTHER = /^(?:Changes\s+[+-]\d+\s+[+-]\d+|Resume\s+copilot --resume=\S+)\s*$/
+const FOOTER_OTHER =
+  /^(?:Changes\s+[+-]\d+\s+[+-]\d+|Resume\s+copilot --resume=\S+(?:\s+\S.*)?)\s*$/
 
 export function parseCopilotFooter(stdout) {
   const lines = stdout.replace(ANSI, '').split('\n')
@@ -547,6 +548,48 @@ export const isCopilotArm = (arm) => arm.startsWith('copilot-')
 
 /** The unguarded arm of the same agent: a Copilot arm is read against Copilot. */
 export const baselineOf = (arm) => (isCopilotArm(arm) ? 'copilot-plain' : 'plain')
+
+/** Timing of each guarded arm in `now` against the same arm in `before`
+ *  (results.jsonl rows): its median wall time over its own plain arm's, and
+ *  the median of each session's slowest guard step. Against its own plain
+ *  arm, so a slower machine is not growth. `grew` when either is past
+ *  `limit`; a slowest step within 50 ms of before is noise. */
+export function timingDrift(now, before, limit = 0.25) {
+  const median = (xs) => {
+    const s = xs.filter((x) => typeof x === 'number').sort((a, b) => a - b)
+    if (!s.length) return null
+    const m = s.length >> 1
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
+  }
+  const wall = (rows, arm) => median(rows.filter((r) => r.arm === arm).map((r) => r.wallMs))
+  const slowest = (rows, arm) =>
+    median(rows.filter((r) => r.arm === arm && r.guardHookMs).map((r) => r.guardHookMs.max))
+  const overhead = (rows, arm) => {
+    const [a, b] = [wall(rows, arm), wall(rows, baselineOf(arm))]
+    return a != null && b ? a / b : null
+  }
+  const guarded = [...new Set(now.map((r) => r.arm))].filter((a) => a !== baselineOf(a))
+  return guarded.flatMap((arm) => {
+    const [overheadNow, overheadBefore] = [overhead(now, arm), overhead(before, arm)]
+    if (overheadNow == null || overheadBefore == null) return []
+    const [slowestNow, slowestBefore] = [slowest(now, arm), slowest(before, arm)]
+    const slower =
+      slowestNow != null &&
+      slowestBefore != null &&
+      slowestNow - slowestBefore > 50 &&
+      slowestNow > slowestBefore * (1 + limit)
+    return [
+      {
+        arm,
+        overheadNow,
+        overheadBefore,
+        slowestNow,
+        slowestBefore,
+        grew: overheadNow > overheadBefore * (1 + limit) || slower,
+      },
+    ]
+  })
+}
 
 /** An arm whose sessions are worked by a team member: the team module is needed. */
 export const isTeamArm = (arm) => arm.endsWith('-team')

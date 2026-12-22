@@ -35,6 +35,7 @@ import {
   isQuarantined,
   loadRemoved,
   loadSession,
+  sessionPath,
   startSession,
   updateSession,
 } from '../session-state.ts'
@@ -362,10 +363,11 @@ export function fileOfLine(line: string): string | null {
 }
 
 const SAVE_FAILED = 'Veilio could not save what this session must keep redacted.'
-// Pending the founder's approval (T022w, FR-019): placeholders until then.
+// Approved 2026-12-20 (strings.md rows 57, 58; T022w, FR-019).
 const VERSION_UNREAD = 'could not read the Copilot version'
+const VERSION_UNREAD_NEXT = 'check that copilot --version runs, then start a new session'
 const versionNewer = (seen: string) =>
-  `Copilot ${seen} is newer than ${VERIFIED.copilot}, the version this guard was verified on`
+  `Copilot ${seen} is newer than ${VERIFIED.copilot}, the version this guard was verified on; update Veilio when a release verifies it, or go back to Copilot ${VERIFIED.copilot}`
 const NO = new Set<Answer['kind']>(['refuse', 'withhold', 'block-prompt'])
 
 /** The fail-closed answer, with a reason. */
@@ -510,32 +512,39 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     })
     // Copilot updates itself after the install (FR-019, T022w): a newer minor
     // than the verified one, or one that cannot be read, stops the guard for
-    // the session. Bounded, so the hook answers in time.
-    const version = started.ok ? await copilotVersion(1_500) : null
+    // the session. Bounded, so the hook answers in time: 3 s is twice a cold
+    // start (1.36 s idle, past 1.5 s under load, bench of 2026-12-20) and well
+    // inside the hook's 5 s deadline.
+    const version = started.ok ? await copilotVersion(3_000) : null
     const versionStop =
       version === null
         ? undefined
         : 'error' in version
-          ? `${VERSION_UNREAD} (${version.error})`
+          ? `${VERSION_UNREAD} (${version.error}); ${VERSION_UNREAD_NEXT}`
           : newerThanVerified(version.seen, VERIFIED.copilot)
             ? versionNewer(version.seen.join('.'))
             : undefined
     // What the plugin shows on screen at its start (T022t). No recorded run
     // shows a sessionStart answer reaching the person: kept for `veilio guard
     // status` instead.
-    if (started.ok)
-      updateSession(
-        g.root,
-        'copilot',
-        session,
-        (state) => {
-          if (versionStop !== undefined) state.stopped = versionStop
-          else if (g.state === 'stopped') state.stopped = g.stoppedReason
-          else delete state.stopped
-          note(state)
-        },
-        Date.now()
-      )
+    const kept = started.ok
+      ? updateSession(
+          g.root,
+          'copilot',
+          session,
+          (state) => {
+            if (versionStop !== undefined) state.stopped = versionStop
+            else if (g.state === 'stopped') state.stopped = g.stoppedReason
+            else delete state.stopped
+            note(state)
+          },
+          Date.now()
+        )
+      : undefined
+    // A stop that could not be written (the lock held past the wait) must not
+    // leave a session that runs: without its file every later event fails closed.
+    if (versionStop !== undefined && kept?.ok === false)
+      await rm(sessionPath(g.root, 'copilot', session), { force: true }).catch(() => undefined)
     // A Copilot killed mid-turn left its stashes: restored here once the
     // process that made them has exited, this session's or another's.
     const stashes = dirname(stashDir)
