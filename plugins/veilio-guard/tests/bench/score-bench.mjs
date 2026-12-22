@@ -4,6 +4,11 @@
 // copilot-plain for the Copilot arms, whose cost is Copilot's AI credits).
 //
 //   node plugins/veilio-guard/tests/bench/score-bench.mjs <results-dir> [--baseline <text>]
+//     [--baseline-results <earlier results-dir>]
+//
+// --baseline-results reads each guarded arm's timing against the same arm in
+// an earlier run (bench-lib timingDrift) and exits 1 when it grew past 25%:
+// the gate that would have caught the release bench of 2026-12-20.
 //
 // --baseline names an earlier run's figures to read the new ones against,
 // printed under the result as given.
@@ -20,11 +25,14 @@ import {
   contextTokens,
   isCopilotArm,
   teamTable,
+  timingDrift,
 } from './bench-lib.mjs'
 
 const dir = process.argv[2]
 const bi = process.argv.indexOf('--baseline')
 const baselineNote = bi > 0 ? process.argv[bi + 1] : null
+const bri = process.argv.indexOf('--baseline-results')
+const baselineDir = bri > 0 ? process.argv[bri + 1] : null
 const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))
 const runs = readFileSync(join(dir, 'results.jsonl'), 'utf8')
   .split('\n')
@@ -269,6 +277,33 @@ if (timed.length) {
   }
   out.push('')
 }
+let timingGrew = false
+if (baselineDir) {
+  const before = readFileSync(join(baselineDir, 'results.jsonl'), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+  const drift = timingDrift(runs, before)
+  timingGrew = drift.some((d) => d.grew)
+  const x = (v) => (v == null ? '–' : `${v.toFixed(1)}×`)
+  const ms = (v) => (v == null ? '–' : `${Math.round(v)}`)
+  out.push(
+    '## Timing against baseline',
+    '',
+    `Against ${baselineDir}. Wall time is over the arm's own plain arm; past 25% is growth.`,
+    ''
+  )
+  out.push(
+    '| arm | wall over plain, before | now | slowest guard step ms, before | now | |',
+    '|---|---|---|---|---|---|'
+  )
+  for (const d of drift)
+    out.push(
+      `| ${d.arm} | ${x(d.overheadBefore)} | ${x(d.overheadNow)} | ${ms(d.slowestBefore)} | ${ms(d.slowestNow)} | ${d.grew ? '**grew**' : 'held'} |`
+    )
+  if (!drift.length) out.push('| (no guarded arm in both runs) | | | | | |')
+  out.push('')
+}
 const stopped = runs.filter((r) => r.guardStops?.length)
 if (stopped.length) {
   out.push('## Refused and withheld, one by one', '')
@@ -370,3 +405,7 @@ out.push('')
 const md = out.join('\n')
 writeFileSync(join(dir, 'summary.md'), md)
 console.log(md)
+if (timingGrew) {
+  console.error('score-bench: timing grew against the baseline run (see "Timing against baseline")')
+  process.exit(1)
+}
