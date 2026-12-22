@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 
+// The release toolchain has its own lockfile; CI installs it before this suite.
+const RELEASE_MODULES = 'tools/release/node_modules'
+
 /**
  * Can the tools publish pipeline still run?
  *
@@ -181,8 +184,11 @@ describe('the engine release can actually write its notes', () => {
    * pull request, where somebody is looking.
    */
   it('renders release notes through the preset the release config loads', async () => {
-    const preset = (await import('conventional-changelog-conventionalcommits')).default
-    const { writeChangelogString } = await import('conventional-changelog-writer')
+    const preset = (
+      await import('../tools/release/node_modules/conventional-changelog-conventionalcommits/src/index.js')
+    ).default
+    const { writeChangelogString } =
+      await import('../tools/release/node_modules/conventional-changelog-writer/dist/index.js')
 
     const { writer } = await preset({
       types: [
@@ -232,12 +238,16 @@ describe('the engine release can actually write its notes', () => {
     // rediscover why a handlebars helper is missing.
     const presetMajor = majorOf(
       JSON.parse(
-        readFileSync('node_modules/conventional-changelog-conventionalcommits/package.json', 'utf8')
+        readFileSync(
+          `${RELEASE_MODULES}/conventional-changelog-conventionalcommits/package.json`,
+          'utf8'
+        )
       ).version
     )
     const writerMajor = majorOf(
-      JSON.parse(readFileSync('node_modules/conventional-changelog-writer/package.json', 'utf8'))
-        .version
+      JSON.parse(
+        readFileSync(`${RELEASE_MODULES}/conventional-changelog-writer/package.json`, 'utf8')
+      ).version
     )
 
     // preset 10+ needs writer 9+. Below that they must move together.
