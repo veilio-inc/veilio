@@ -20,7 +20,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix } from 'node:path'
-import { Guard, type GuardIO } from '../../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../../packages/guard/src/guard.ts'
 
 export type Shell = 'bash' | 'zsh'
 export type CanaryId = 'ENV' | 'DIR' | 'PEM' | 'KEY' | 'HOME'

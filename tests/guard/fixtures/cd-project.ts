@@ -2,8 +2,8 @@
 // memory and at fixed paths (root /p, HOME /home/dev) so the base verdicts
 // are the same on every machine, and the replay that both the base script
 // (scripts/cd-differential.mts) and the differential test run.
-import { Guard, type GuardIO } from '../../../plugins/veilio-guard/lib/guard.ts'
-import { restoreRefusal, shellWords, splitChain } from '../../../plugins/veilio-guard/lib/shell.ts'
+import { Guard, type GuardIO } from '../../../packages/guard/src/guard.ts'
+import { restoreRefusal, shellWords, splitChain } from '../../../packages/guard/src/shell.ts'
 import type { CorpusEntry } from './cd-corpus.ts'
 
 export const ROOT = '/p'

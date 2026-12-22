@@ -1,9 +1,10 @@
-name: Publish CLI + MCP server
+name: Publish CLI, MCP server and guard
 
-# Changesets owns @veilio-inc/cli and @veilio-inc/mcp. @veilio-inc/engine is
-# owned by semantic-release (.releaserc.js, publish-engine.yml) and is named in
-# .changeset/config.json `ignore`, so the two release tools cannot both claim a
-# package. See .changeset/README.md for why the split exists.
+# Changesets owns @veilio-inc/cli, @veilio-inc/mcp and @veilio-inc/guard.
+# @veilio-inc/engine is owned by semantic-release (.releaserc.js,
+# publish-engine.yml); Changesets sees it but never publishes it (the step
+# "Engine manifest matches the registry, or nothing publishes" below says why).
+# See .changeset/README.md for why the split exists.
 #
 # Two-step, and the second step is the one that publishes:
 #
@@ -13,11 +14,11 @@ name: Publish CLI + MCP server
 #   2. Merging that PR runs this workflow again, finds no changesets left, and
 #      runs `npm run release`.
 #
-# NOTHING PUBLISHES YET. Both manifests are still `private: true`, and
-# `changeset publish` skips a private package without comment. Flipping that
-# field is what arms this workflow, and it arms it for the NEXT Version Packages
-# merge rather than on the commit that flips it — so read docs/PUBLISHING.md
-# before flipping, not after.
+# Publishing is by OIDC trusted publishing only, with no npm token. OIDC cannot
+# create a package, so a new one (@veilio-inc/guard) is published once by hand
+# and its trusted publisher registered before this workflow can publish it:
+# .changeset/README.md, "The first publish of a new package". Until then, a
+# Version Packages merge that carries its first version fails here.
 #
 # `paths` matters more here than it looks. changesets/action runs the `publish`
 # command whenever NO changesets are pending — which is the state main is in
@@ -44,6 +45,7 @@ on:
       - '.changeset/**'
       - 'packages/cli/**'
       - 'packages/mcp/**'
+      - 'packages/guard/**'
       - '.github/workflows/publish-tools.yml'
   workflow_dispatch:
 
@@ -171,7 +173,7 @@ jobs:
       # before anything is versioned.
       - name: Verify tarballs contain only allowlisted files
         run: |
-          for pkg in cli mcp; do
+          for pkg in guard cli mcp; do
             ( cd "packages/$pkg" && npm pack --dry-run --json | node -e '
               const allowed = /^dist\//
               const named = /^(README\.md|LICENSE|CHANGELOG\.md|package\.json)$/

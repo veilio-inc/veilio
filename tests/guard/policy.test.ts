@@ -6,7 +6,7 @@ import {
   languageOf,
   mcpServersOf,
   resultPolicy,
-} from '../../plugins/veilio-guard/lib/policy.ts'
+} from '../../packages/guard/src/policy.ts'
 
 // Spec 033 data-model tables A and B, as data. What a tool's arguments get
 // before it runs, and which fields of its result the model reads.

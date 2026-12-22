@@ -381,12 +381,13 @@ describe('the engine range the tools declare', () => {
   const engineVersion = BY_NAME.get(ENGINE)!.manifest as unknown as { version: string }
   const dependants = PACKAGES.filter((p) => (p.manifest.dependencies ?? {})[ENGINE])
 
-  it('is declared by both tools, as a caret range', () => {
+  it('is declared by both tools and the guard core, as a caret range', () => {
     // A floor with no ceiling (`*`, `>=1.3.0`) would let a future major land on
     // a user's machine unannounced; an exact pin would refuse the patch releases
     // that exist to be taken.
     expect(dependants.map((p) => p.manifest.name).sort()).toEqual([
       '@veilio-inc/cli',
+      '@veilio-inc/guard',
       '@veilio-inc/mcp',
     ])
     for (const p of dependants) {

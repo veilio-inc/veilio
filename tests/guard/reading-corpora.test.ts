@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { ATTACK, GLUED, LIMITS, MENTIONS, ORDINARY, ZSH } from './fixtures/reading-corpora.ts'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 import { guardAt, memoryFixture, verdict } from './fixtures/reading-shell.ts'
 
 // Spec 091, rules R3 and R4 of the reading table: the ordinary corpus runs,

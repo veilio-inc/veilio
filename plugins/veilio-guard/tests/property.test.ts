@@ -9,7 +9,7 @@ import { expect, test } from 'claude-code/testing'
 import { generate } from './fixtures/generate.ts'
 import { leaks } from './fixtures/oracle.ts'
 import { eventOf, mapFile, project, recorded, recordedPrompt, ROOT } from './helpers.ts'
-import type { ToolEvent } from '../lib/guard.ts'
+import type { ToolEvent } from '../vendor/guard/guard.ts'
 import type { Fields } from './fixtures/recorded.ts'
 import type { TestHost, TestOn } from './kit.ts'
 

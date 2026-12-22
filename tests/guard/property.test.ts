@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 // A map grown any way but grow() throws here (review of 5347c7c).
 ;(globalThis as { __veilioStrictMaps?: boolean }).__veilioStrictMaps = true
+import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 // Property: whatever mix of credentials, regulated numbers, map placeholders
@@ -14,7 +15,9 @@ import { join, resolve } from 'node:path'
 
 // GUARD_ROOT runs the same property against another checkout of the plugin.
 const PLUGIN = process.env.GUARD_ROOT ?? resolve(import.meta.dirname, '../../plugins/veilio-guard')
-const { applyMap, Destroyed, survivingSecrets } = await import(join(PLUGIN, 'lib/scrub.ts'))
+const { applyMap, Destroyed, survivingSecrets } = await import(
+  join(PLUGIN, existsSync(join(PLUGIN, 'vendor/guard')) ? 'vendor/guard/scrub.ts' : 'lib/scrub.ts')
+)
 const { leaks } = await import(
   resolve(import.meta.dirname, '../../plugins/veilio-guard/tests/fixtures/oracle.ts')
 )

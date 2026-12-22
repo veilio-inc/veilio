@@ -13,7 +13,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 import { guardJsonRawOnly } from '../../packages/engine/src/index.ts'
 
 const TEXT = '{"rawOnly":["secrets/**",7,"!keep/**","notes/*.txt"],"mcpRestore":[]}\n'

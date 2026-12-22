@@ -178,6 +178,26 @@ export const COMMAND_SPECS = [
     help: [{ usage: 'vault lock', text: 'Remove the personal-maps key from this machine.' }],
   },
   {
+    key: 'guard install',
+    cloud: false,
+    help: [
+      {
+        usage: 'guard install --agent <name>',
+        text: "Install the Veilio guard for a coding agent: index this project and add the agent's hook. Prints what it covers and what it does not.",
+      },
+    ],
+  },
+  {
+    key: 'guard uninstall',
+    cloud: false,
+    help: [
+      {
+        usage: 'guard uninstall --agent <name>',
+        text: "Remove what guard install added for that agent. The project's map is kept.",
+      },
+    ],
+  },
+  {
     key: 'keys fingerprint',
     cloud: true,
     help: [
@@ -367,6 +387,19 @@ export const FLAGS: readonly FlagSpec[] = [
     help: "scrub: number new placeholders out of the team's shared allocation, for a map you intend to publish. maps push: publish as the team's shared map",
     commands: ['scrub', 'maps push'],
     field: 'team',
+  },
+  {
+    long: '--agent',
+    value: '<name>',
+    help: 'The coding agent to guard',
+    commands: ['guard install', 'guard uninstall'],
+    field: 'agent',
+  },
+  {
+    long: '--accept-unverified',
+    help: 'Install even when the agent is newer than the version the guard was verified on',
+    commands: ['guard install'],
+    field: 'acceptUnverified',
   },
   {
     long: '--days',

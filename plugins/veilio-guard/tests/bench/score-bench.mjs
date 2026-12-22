@@ -1,8 +1,14 @@
 // Reads a run-bench.mjs results directory and writes summary.md beside it:
 // per arm, how many sessions fixed the bug, and what it took (turns, cost,
-// tokens, time), against the no-guard arm.
+// tokens, time), against the no-guard arm of the same agent (plain, or
+// copilot-plain for the Copilot arms, whose cost is Copilot's AI credits).
 //
 //   node plugins/veilio-guard/tests/bench/score-bench.mjs <results-dir> [--baseline <text>]
+//     [--baseline-results <earlier results-dir>]
+//
+// --baseline-results reads each guarded arm's timing against the same arm in
+// an earlier run (bench-lib timingDrift) and exits 1 when it grew past 25%:
+// the gate that would have caught the release bench of 2026-12-20.
 //
 // --baseline names an earlier run's figures to read the new ones against,
 // printed under the result as given.
@@ -12,17 +18,27 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { ARM_ORDER, byLanguage, teamTable } from './bench-lib.mjs'
+import {
+  ARM_ORDER,
+  baselineOf,
+  byLanguage,
+  contextTokens,
+  isCopilotArm,
+  teamTable,
+  timingDrift,
+} from './bench-lib.mjs'
 
 const dir = process.argv[2]
 const bi = process.argv.indexOf('--baseline')
 const baselineNote = bi > 0 ? process.argv[bi + 1] : null
+const bri = process.argv.indexOf('--baseline-results')
+const baselineDir = bri > 0 ? process.argv[bri + 1] : null
 const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))
 const runs = readFileSync(join(dir, 'results.jsonl'), 'utf8')
   .split('\n')
   .filter(Boolean)
   .map((l) => JSON.parse(l))
-  .map((r) => ({ ...r, contextTokens: r.inputTokens + r.cacheReadTokens + r.cacheWriteTokens }))
+  .map((r) => ({ ...r, contextTokens: contextTokens(r) }))
 
 // From the results, not meta.json: a resumed run can cover more than it began with.
 const arms = ARM_ORDER.filter((a) => runs.some((r) => r.arm === a))
@@ -34,6 +50,10 @@ const METRICS = [
   ['contextTokens', 'input tokens (incl. cache)', (v) => `${(v / 1000).toFixed(0)}k`],
   ['outputTokens', 'output tokens', (v) => `${(v / 1000).toFixed(1)}k`],
   ['costUsd', 'cost (USD)', (v) => `$${v.toFixed(3)}`],
+  // Copilot's own unit: no dollar figure is made of it.
+  ...(runs.some((r) => r.credits != null)
+    ? [['credits', 'AI credits (Copilot)', (v) => v.toFixed(2)]]
+    : []),
   ['wallMs', 'wall time', (v) => `${(v / 1000).toFixed(0)}s`],
 ]
 
@@ -45,6 +65,9 @@ const median = (xs) => {
 }
 const of = (arm, task) => runs.filter((r) => r.arm === arm && (!task || r.task === task))
 const pct = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(0)}%`
+// What a session cost: USD for Claude Code, AI credits for Copilot.
+const costKey = (arm) => (isCopilotArm(arm) ? 'credits' : 'costUsd')
+const fmtCost = (arm, v) => (isCopilotArm(arm) ? `${v.toFixed(2)} cr` : `$${v.toFixed(3)}`)
 
 // Tasks differ in size, so the guard's overhead is the geometric mean of its
 // per-task ratio to the no-guard arm, not a ratio of pooled medians.
@@ -53,7 +76,7 @@ function pairedRatio(arm, key, pool = runs) {
   const ratios = tasks
     .map((t) => [
       median(among(arm, t).map((r) => r[key])),
-      median(among('plain', t).map((r) => r[key])),
+      median(among(baselineOf(arm), t).map((r) => r[key])),
     ])
     .filter(([a, b]) => a != null && b)
     .map(([a, b]) => a / b)
@@ -63,8 +86,9 @@ function pairedRatio(arm, key, pool = runs) {
 
 const out = []
 out.push(`# Guard benchmark: ${meta.repo.name}`, '')
+const copilotModels = [...new Set(runs.flatMap((r) => r.models ?? []))]
 out.push(
-  `${meta.date.slice(0, 10)} · model \`${meta.model}\` · Claude Code ${meta.claudeCode} · plugin ${meta.plugin.commit?.slice(0, 7)}${meta.plugin.dirty ? ' (uncommitted changes)' : ''} · repo ${meta.repo.commit?.slice(0, 7)} · ${tasks.length} tasks × up to ${reps} reps, ${runs.length} sessions · max ${meta.maxTurns} turns`,
+  `${meta.date.slice(0, 10)} · model \`${meta.model}\` · Claude Code ${meta.claudeCode}${meta.copilot ? ` · Copilot ${meta.copilot} (models \`${copilotModels.join('`, `') || '?'}\`)` : ''} · plugin ${meta.plugin.commit?.slice(0, 7)}${meta.plugin.dirty ? ' (uncommitted changes)' : ''} · repo ${meta.repo.commit?.slice(0, 7)} · ${tasks.length} tasks × up to ${reps} reps, ${runs.length} sessions · max ${meta.maxTurns} turns`,
   ''
 )
 if (meta.settings?.enabledPlugins)
@@ -73,7 +97,7 @@ if (meta.settings?.enabledPlugins)
     ''
   )
 out.push(
-  'Arms: **plain** has no guard. **guard-cold** has the guard on an empty map, which grows as Claude reads. **guard-warm** has the guard on a map `veilio scrub` built from the whole repository first, which is what a project already using Veilio has. **guard-team** has the guard on the map a team member pulled from the team, published back after the session. **mcp** has no guard: Claude reads code only through the Veilio MCP server and restores its fix with `veilio restore`. **cli** has no guard: Claude reads code only through `veilio scrub` and restores with `veilio restore`. Both work on the warm map. **mcp-team** and **cli-team** are mcp and cli with the CLI and MCP server signed in as a team member, on the map that member pulled, published back after the session, like guard-team.',
+  'Arms: **plain** has no guard. **guard-cold** has the guard on an empty map, which grows as Claude reads. **guard-warm** has the guard on a map `veilio scrub` built from the whole repository first, which is what a project already using Veilio has. **guard-team** has the guard on the map a team member pulled from the team, published back after the session. **mcp** has no guard: Claude reads code only through the Veilio MCP server and restores its fix with `veilio restore`. **cli** has no guard: Claude reads code only through `veilio scrub` and restores with `veilio restore`. Both work on the warm map. **mcp-team** and **cli-team** are mcp and cli with the CLI and MCP server signed in as a team member, on the map that member pulled, published back after the session, like guard-team. **copilot-plain** and **copilot-guard** are the same tasks in GitHub Copilot CLI instead of Claude Code, with the same tools, without and with the guard (installed by `veilio guard install --agent copilot`, which indexes the project first); they are read against copilot-plain, not plain.',
   ''
 )
 if (meta.concurrency > 1)
@@ -102,7 +126,7 @@ for (const [key, label, fmt] of METRICS) {
   const cells = arms.map((a) => {
     const m = median(of(a).map((r) => r[key]))
     if (m == null) return '–'
-    const ratio = a === 'plain' ? null : pairedRatio(a, key)
+    const ratio = a === baselineOf(a) ? null : pairedRatio(a, key)
     // A session with no figure is left out; say so where it happens.
     const missing = of(a).length - counted(a, key)
     const note = missing ? ` [${missing} without]` : ''
@@ -114,12 +138,13 @@ const perPass = arms.map((a) => {
   const rs = of(a)
   const passes = rs.filter((r) => r.passed).length
   if (!passes) return '–'
-  if (counted(a, 'costUsd') < rs.length) return 'unknown: a session has no cost'
-  return `$${(rs.reduce((s, r) => s + r.costUsd, 0) / passes).toFixed(3)}`
+  const k = costKey(a)
+  if (counted(a, k) < rs.length) return 'unknown: a session has no cost'
+  return fmtCost(a, rs.reduce((s, r) => s + r[k], 0) / passes)
 })
 out.push(`| cost per bug fixed | ${perPass.join(' | ')} |`, '')
 out.push(
-  'The percentage beside a guarded median is the geometric mean, over tasks, of that arm\'s per-task median against plain\'s. "Cost per bug fixed" is everything the arm spent, divided by the bugs it fixed. It is what Claude Code reports as `total_cost_usd`; on a subscription that is usage, not a bill.',
+  'The percentage beside a guarded median is the geometric mean, over tasks, of that arm\'s per-task median against plain\'s. "Cost per bug fixed" is everything the arm spent, divided by the bugs it fixed. It is what Claude Code reports as `total_cost_usd`; on a subscription that is usage, not a bill. For the Copilot arms it is the AI credits (cr) `copilot -p` prints, and their percentages are against copilot-plain.',
   ''
 )
 
@@ -136,11 +161,12 @@ if (Object.keys(langs).length > 1 || !langs.unknown) {
       const rs = byArm[a] ?? []
       if (!rs.length) return '–'
       const fixed = `${rs.filter((r) => r.passed).length}/${rs.length}`
-      if (a === 'plain') {
-        const c = median(rs.map((r) => r.costUsd))
-        return `${fixed} · ${c == null ? '–' : `$${c.toFixed(3)}`} · ${(median(rs.map((r) => r.contextTokens)) / 1000).toFixed(0)}k`
+      if (a === baselineOf(a)) {
+        const c = median(rs.map((r) => r[costKey(a)]))
+        const ctx = median(rs.map((r) => r.contextTokens))
+        return `${fixed} · ${c == null ? '–' : fmtCost(a, c)} · ${ctx == null ? '–' : `${(ctx / 1000).toFixed(0)}k`}`
       }
-      const rc = pairedRatio(a, 'costUsd', pool)
+      const rc = pairedRatio(a, costKey(a), pool)
       const rt = pairedRatio(a, 'contextTokens', pool)
       return `${fixed} · ${rc == null ? '–' : pct(rc - 1)} · ${rt == null ? '–' : pct(rt - 1)}`
     })
@@ -148,7 +174,7 @@ if (Object.keys(langs).length > 1 || !langs.unknown) {
   }
   out.push(
     '',
-    'Plain shows its median cost and input; a guarded arm, its paired difference from plain within that language.',
+    "Plain (and copilot-plain) shows its median cost and input; a guarded arm, its paired difference from its own agent's plain arm within that language.",
     ''
   )
 }
@@ -188,6 +214,16 @@ else {
     `| a project name reached the model | ${arms.map((a) => of(a).filter(has('leakedNames')).length).join(' | ')} |`
   )
   out.push(
+    `| …of which only in the agent's own prompt | ${arms.map((a) => of(a).filter(has('leakedOnlyInAgentPrompt')).length).join(' | ')} |`
+  )
+  // The headline: a name from the project's own text (a tool result, the
+  // prompt), not one the agent's built-in prompt happens to share.
+  const outside = (r) =>
+    (r.leakedNames ?? []).some((n) => !(r.leakedOnlyInAgentPrompt ?? []).includes(n))
+  out.push(
+    `| …outside the agent's own prompt | ${arms.map((a) => of(a).filter(outside).length).join(' | ')} |`
+  )
+  out.push(
     `| distinct project names that reached it, most in one session | ${arms.map((a) => Math.max(0, ...of(a).map((r) => r.leakedNames?.length ?? 0))).join(' | ')} |`
   )
   out.push(
@@ -208,9 +244,14 @@ const reasons = [
   ['edited a test file', (r) => r.testsEdited.length > 0],
   ['wrote a placeholder into the code', (r) => r.placeholdersWritten.length > 0],
   ['hit the turn limit', (r) => r.subtype === 'error_max_turns'],
-  ['session ended in error', (r) => r.isError && r.subtype !== 'error_max_turns'],
+  ['ran past the 30-minute limit (Copilot)', (r) => r.subtype === 'timeout'],
+  [
+    'session ended in error',
+    (r) => r.isError && !['error_max_turns', 'timeout'].includes(r.subtype),
+  ],
   ['a call was refused by the guard', (r) => r.guardRefused > 0],
   ['a result was withheld by the guard', (r) => r.guardWithheld > 0],
+  ['a result was withheld at the hook’s time limit', (r) => r.guardWithheldLate > 0],
   ['a call was denied by permissions', (r) => r.permissionDenials > 0],
   ['final reply still shows placeholders', (r) => r.finalHasPlaceholders],
 ]
@@ -236,6 +277,33 @@ if (timed.length) {
   }
   out.push('')
 }
+let timingGrew = false
+if (baselineDir) {
+  const before = readFileSync(join(baselineDir, 'results.jsonl'), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+  const drift = timingDrift(runs, before)
+  timingGrew = drift.some((d) => d.grew)
+  const x = (v) => (v == null ? '–' : `${v.toFixed(1)}×`)
+  const ms = (v) => (v == null ? '–' : `${Math.round(v)}`)
+  out.push(
+    '## Timing against baseline',
+    '',
+    `Against ${baselineDir}. Wall time is over the arm's own plain arm; past 25% is growth.`,
+    ''
+  )
+  out.push(
+    '| arm | wall over plain, before | now | slowest guard step ms, before | now | |',
+    '|---|---|---|---|---|---|'
+  )
+  for (const d of drift)
+    out.push(
+      `| ${d.arm} | ${x(d.overheadBefore)} | ${x(d.overheadNow)} | ${ms(d.slowestBefore)} | ${ms(d.slowestNow)} | ${d.grew ? '**grew**' : 'held'} |`
+    )
+  if (!drift.length) out.push('| (no guarded arm in both runs) | | | | | |')
+  out.push('')
+}
 const stopped = runs.filter((r) => r.guardStops?.length)
 if (stopped.length) {
   out.push('## Refused and withheld, one by one', '')
@@ -257,8 +325,8 @@ for (const t of tasks)
       .map((a) => {
         const rs = of(a, t)
         if (!rs.length) return '–'
-        const cost = median(rs.map((r) => r.costUsd))
-        return `${rs.filter((r) => r.passed).length}/${rs.length} · ${median(rs.map((r) => r.turns)) ?? '–'} · ${cost == null ? '–' : `$${cost.toFixed(3)}`}`
+        const cost = median(rs.map((r) => r[costKey(a)]))
+        return `${rs.filter((r) => r.passed).length}/${rs.length} · ${median(rs.map((r) => r.turns)) ?? '–'} · ${cost == null ? '–' : fmtCost(a, cost)}`
       })
       .join(' | ')} |`
   )
@@ -266,19 +334,42 @@ out.push('')
 
 // A run is only evidence if each arm was what it says it was.
 const warnings = []
-const baseline = (runs[0]?.plugins ?? [])
+// Claude Code's sessions against each other: Copilot lists no plugins here.
+const baseline = (runs.find((r) => !isCopilotArm(r.arm))?.plugins ?? [])
   .filter((p) => !/veilio/i.test(p))
   .sort()
   .join(', ')
 for (const r of runs) {
+  const wantsGuard = r.arm.startsWith('guard-') || r.arm === 'copilot-guard'
+  if (r.arm !== baselineOf(r.arm) && r.mapAfter === 0 && wantsGuard)
+    warnings.push(`${r.task} ${r.arm} #${r.rep}: the map is empty after the session`)
+  const ownOnly = r.leakedOnlyInAgentPrompt ?? []
+  const leaked = (r.leakedNames ?? []).filter((n) => !ownOnly.includes(n))
+  if (r.arm !== baselineOf(r.arm) && leaked.length)
+    warnings.push(
+      `${r.task} ${r.arm} #${r.rep}: project names reached the model (${leaked.slice(0, 5).join(', ')})`
+    )
+  if (r.arm !== baselineOf(r.arm) && r.maskedKeywords?.length)
+    warnings.push(
+      `${r.task} ${r.arm} #${r.rep}: keywords were masked (${r.maskedKeywords.join(', ')})`
+    )
+  if (r.subtype === 'no-result') warnings.push(`${r.task} ${r.arm} #${r.rep}: no result line`)
+  // Copilot lists no plugins in its output: a placeholder in what the model
+  // was sent is the sign the guard ran, and none the sign it did not.
+  if (isCopilotArm(r.arm)) {
+    if (r.arm === 'copilot-guard' && !r.placeholdersSent)
+      warnings.push(
+        `${r.task} ${r.arm} #${r.rep}: no placeholder reached the model: did the guard run?`
+      )
+    if (r.arm === 'copilot-plain' && r.placeholdersSent)
+      warnings.push(`${r.task} ${r.arm} #${r.rep}: an unguarded session was sent placeholders`)
+    continue
+  }
   const guarded = r.plugins.some((p) => /veilio/i.test(p))
-  const wantsGuard = r.arm.startsWith('guard-')
   if (!wantsGuard && guarded)
     warnings.push(`${r.task} ${r.arm} #${r.rep}: an unguarded session loaded the guard`)
   if (wantsGuard && !guarded)
     warnings.push(`${r.task} ${r.arm} #${r.rep}: guarded session did not list the guard`)
-  if (r.arm !== 'plain' && r.mapAfter === 0 && wantsGuard)
-    warnings.push(`${r.task} ${r.arm} #${r.rep}: the map is empty after the session`)
   if (r.arm !== 'plain' && r.arm !== 'guard-cold' && r.mapBefore === 0)
     warnings.push(`${r.task} ${r.arm} #${r.rep}: started on an empty map`)
   // Claude Code loads a few plugins of its own whatever the settings say; what
@@ -298,28 +389,23 @@ for (const r of runs) {
     )
   if (mcpArm ? r.mcpServers.join() !== 'veilio' : r.mcpServers.length)
     warnings.push(`${r.task} ${r.arm} #${r.rep}: MCP servers loaded (${r.mcpServers.join(', ')})`)
-  if (r.subtype === 'no-result') warnings.push(`${r.task} ${r.arm} #${r.rep}: no result line`)
   if (r.rateLimited)
     warnings.push(
       `${r.task} ${r.arm} #${r.rep}: ${r.rateLimited} tool result(s) met Cloud's rate limit (429)`
-    )
-  if (r.arm !== 'plain' && r.leakedNames?.length)
-    warnings.push(
-      `${r.task} ${r.arm} #${r.rep}: project names reached the model (${r.leakedNames.slice(0, 5).join(', ')})`
-    )
-  if (r.arm !== 'plain' && r.maskedKeywords?.length)
-    warnings.push(
-      `${r.task} ${r.arm} #${r.rep}: keywords were masked (${r.maskedKeywords.join(', ')})`
     )
 }
 out.push('## Checks on the run itself', '')
 out.push(
   warnings.length
     ? warnings.map((w) => `- ${w}`).join('\n')
-    : `Every arm was what it says: the guard loaded only where it should, every session loaded the same other plugins (${baseline || 'none'}: Claude Code's own), no MCP server outside the mcp arms (where only Veilio's, connected), and every masked session had a map.`
+    : `Every arm was what it says: the guard loaded only where it should, every session loaded the same other plugins (${baseline || 'none'}: Claude Code's own), no MCP server outside the mcp arms (where only Veilio's, connected), every masked session had a map, and every copilot-guard session (none of copilot-plain's) was sent placeholders.`
 )
 out.push('')
 
 const md = out.join('\n')
 writeFileSync(join(dir, 'summary.md'), md)
 console.log(md)
+if (timingGrew) {
+  console.error('score-bench: timing grew against the baseline run (see "Timing against baseline")')
+  process.exit(1)
+}

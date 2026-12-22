@@ -11,14 +11,14 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 import {
   parseSearchOutput,
   searchCommand,
   searchPath,
   SEARCH_LIMITS,
   type SearchFormat,
-} from '../../plugins/veilio-guard/lib/search.ts'
+} from '../../packages/guard/src/search.ts'
 
 // Spec 074 research R1-R3, R6: search output is cut into its files' lines only
 // where the files on disk say so - never by a pattern alone (e72's removed

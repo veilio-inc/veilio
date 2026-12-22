@@ -111,6 +111,12 @@ export interface ParsedArgs {
   projectsAction: ActionOf<'projects'> | null
   /** `rules pull`. */
   rulesAction: ActionOf<'rules'> | null
+  /** `guard install|uninstall`. */
+  guardAction: ActionOf<'guard'> | null
+  /** `guard ... --agent <name>`. */
+  agent: string | null
+  /** `guard install --accept-unverified`. */
+  acceptUnverified: boolean
 
   /**
    * Base URL of the Veilio instance to sign in to. Null means the public Cloud.
@@ -166,6 +172,7 @@ const ACTION_FIELD = {
   keys: 'keysAction',
   projects: 'projectsAction',
   rules: 'rulesAction',
+  guard: 'guardAction',
 } as const satisfies Record<string, keyof ParsedArgs>
 
 /**
@@ -220,6 +227,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     days: null,
     forgetRefused: false,
     rulesAction: null,
+    guardAction: null,
+    agent: null,
+    acceptUnverified: false,
     helpTopic: null,
   }
 
@@ -389,6 +399,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         break
       case '--allow-drop':
         parsed.allowDrop = true
+        break
+      case '--agent':
+        parsed.agent = requireValue(arg, argv[++i])
+        break
+      case '--accept-unverified':
+        parsed.acceptUnverified = true
         break
       case '--yes':
         parsed.yes = true

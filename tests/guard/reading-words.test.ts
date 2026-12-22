@@ -4,7 +4,7 @@ import {
   ANY_TEXT as ANY,
   globMayBeRawOnly,
   namesRawOnlyFolder,
-} from '../../plugins/veilio-guard/lib/paths.ts'
+} from '../../packages/guard/src/paths.ts'
 import {
   dataPositions,
   dotsMatch,
@@ -16,8 +16,8 @@ import {
   textsOf,
   withoutData,
   wordsOf,
-} from '../../plugins/veilio-guard/lib/reading.ts'
-import { parseShell, type Word } from '../../plugins/veilio-guard/lib/shell.ts'
+} from '../../packages/guard/src/reading.ts'
+import { parseShell, type Word } from '../../packages/guard/src/shell.ts'
 import { fixtureGuard } from './fixtures/cd-project.ts'
 import { F1, F2, F8, INTERPRETER_ALLOWED, INTERPRETER_REFUSED } from './fixtures/reading-corpora.ts'
 import { CLUSTERS, POSITIONS } from './fixtures/reading-grammar.ts'

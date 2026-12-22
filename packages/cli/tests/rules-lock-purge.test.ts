@@ -272,7 +272,7 @@ describe('readers apply only rules whose key is still held', () => {
   })
 
   // The one definition of "held" (rules.ts keysHeld). The guard's
-  // lib/rules.ts mirrors it; its custom-rules.test.ts runs the same table.
+  // packages/guard/src/rules.ts mirrors it; its custom-rules.test.ts runs the same table.
   const future = new Date(Date.now() + 3_600_000).toISOString()
   const past = new Date(Date.now() - 1000).toISOString()
   const pmk = (o: Record<string, unknown> = {}): string =>

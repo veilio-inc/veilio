@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  mergeAdditions,
-  parseMapFile,
-  serialiseMapFile,
-} from '../../plugins/veilio-guard/lib/mapfile.ts'
+import { mergeAdditions, parseMapFile, serialiseMapFile } from '../../packages/guard/src/mapfile.ts'
 
 // .veilio/map.json is shared with the CLI and the MCP server. The guard only
 // ever adds entries, and a placeholder must never mean two names.

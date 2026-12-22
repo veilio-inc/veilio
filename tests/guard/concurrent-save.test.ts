@@ -4,7 +4,7 @@
 // is read the file again right before it writes (COVERAGE.md, "Two programs
 // saving the map in the same instant").
 import { expect, it } from 'vitest'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 
 const ROOT = '/work/project'
 const MAP = `${ROOT}/.veilio/map.json`

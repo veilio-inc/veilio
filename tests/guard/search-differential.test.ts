@@ -11,7 +11,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 import { bigResult, CORPUS, type CorpusCase } from './fixtures/search-corpus.ts'
 
 // Spec 074 FR-009, research R7: pass 1 is main's masking, so pass 2 off is

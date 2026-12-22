@@ -1,0 +1,14 @@
+{
+  "sessionId": "9266cca4-9d68-4f7e-bd54-ef61d0dd0417",
+  "timestamp": 1795636773041,
+  "cwd": "<project>",
+  "toolName": "bash",
+  "toolArgs": {
+    "command": "cat only-here.txt",
+    "description": "Read only-here.txt"
+  },
+  "toolResult": {
+    "resultType": "success",
+    "textResultForLlm": "cat: only-here.txt: No such file or directory\n<shellId: 2 completed with exit code 1>"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  // The package as published (spec 069 T019): plain JavaScript in dist/, since
+  // Node does not strip TypeScript inside node_modules. The relative `.ts`
+  // imports are rewritten to `.js` as they are emitted.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "src",
+    "declaration": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["src"]
+}

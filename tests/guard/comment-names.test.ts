@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyMap, NO_CONTEXT, scrubSource } from '../../plugins/veilio-guard/lib/scrub.ts'
+import { applyMap, NO_CONTEXT, scrubSource } from '../../packages/guard/src/scrub.ts'
 
 // The guard's copy of the engine masks a name the map holds in a comment, and
 // the guard's own pass over that text then finds nothing left to mask.

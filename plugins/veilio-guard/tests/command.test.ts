@@ -1,7 +1,7 @@
 // Spec 033 contracts/mod.md: /veilio reports the state, and switches the guard
 // off until the session ends only by name, with a warning that stays.
 import { expect, test } from 'claude-code/testing'
-import { PROMPT_FAILED } from '../lib/guard.ts'
+import { PROMPT_FAILED } from '../vendor/guard/guard.ts'
 import { COLD_FILES } from './fixtures/cold.ts'
 import { CANARY, eventOf, mapFile, project, recorded, ROOT } from './helpers.ts'
 
@@ -456,7 +456,11 @@ test("/veilio's status reaches the model masked, and reads as written otherwise"
   const root = `/work/${CANARY}`
   project(on, { [`${root}/.veilio/map.json`]: mapFile({ __CLS__1: CANARY }) }, { cwd: root })
   const out = await $.command.run({ command: 'veilio', args: '' })
-  expect(out.text).not.toContain(CANARY)
+  // The project's own path is shown as written (069 T022R1): the agent's own
+  // prompt names the working directory already, and a masked root sent back
+  // opens nothing. The name is masked everywhere else.
+  expect(out.text).toContain(`Project: ${root}`)
+  expect(out.text.replaceAll(root, '')).not.toContain(CANARY)
   expect(out.text).toContain('secrets removed.')
 })
 

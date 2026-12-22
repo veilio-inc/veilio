@@ -22,7 +22,7 @@ import {
   keyedRun,
   replaceCuts,
   encodedName,
-} from '../../plugins/veilio-guard/lib/scrub.ts'
+} from '../../packages/guard/src/scrub.ts'
 
 const SRC = `export class QuasarLedgerReconciler {
   reconcile(batchEntries: string[]): number {
@@ -942,8 +942,8 @@ describe('a large map', () => {
 
 describe('the context fallback', () => {
   it('a hold that leaves a credential falls back to full masking before failing', async () => {
-    const { Guard } = await import('../../plugins/veilio-guard/lib/guard.ts')
-    const { MODEL_NOTE } = await import('../../plugins/veilio-guard/lib/ui.ts')
+    const { Guard } = await import('../../packages/guard/src/guard.ts')
+    const { MODEL_NOTE } = await import('../../packages/guard/src/ui.ts')
     const io = {
       read: async () => '',
       write: async () => undefined,

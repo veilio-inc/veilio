@@ -17,6 +17,9 @@ import { replay, type Verdict } from './fixtures/cd-project.ts'
 // Addendum 4: the one listed entry, `bench:701:2` (a `sed -i 's/.*/.../'`
 // whose `.*` was judged as a shell wildcard), runs again - a sed script is
 // in sed's own language (contract §9) - and is off the list, which is empty.
+// 2026-12-17 (spec 069 T022w): the base's restore texts edited for the
+// agent-neutral wording ("Use your file-reading, editing or search tool
+// instead"), a string replace and nothing else.
 const LISTED: Readonly<Record<string, string>> = {}
 const BASE: Verdict[] = JSON.parse(
   readFileSync(join(import.meta.dirname, 'fixtures/cd-differential.base.json'), 'utf8')

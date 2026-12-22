@@ -1,7 +1,7 @@
 // /veilio off is held in memory for one session (security audit 2026-11-11,
 // H1): a new Guard over the same disk starts on, and nothing is stored.
 import { expect, it } from 'vitest'
-import { Guard, type GuardIO } from '../../plugins/veilio-guard/lib/guard.ts'
+import { Guard, type GuardIO } from '../../packages/guard/src/guard.ts'
 
 const ROOT = '/work/project'
 const HOME = '/home/dev'

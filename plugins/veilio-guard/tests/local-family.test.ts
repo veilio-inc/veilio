@@ -4,7 +4,7 @@
 // `__CLS__10088` meant a JDK class to the owner and a temp-directory suffix
 // to member m1, and nothing noticed.
 import { expect, test } from 'claude-code/testing'
-import { mergeAdditions } from '../lib/mapfile.ts'
+import { mergeAdditions } from '../vendor/guard/mapfile.ts'
 import { eventOf, mapFile, project, recorded, recordedRaw, res, ROOT } from './helpers.ts'
 import type { TestHost, TestOn } from './kit.ts'
 

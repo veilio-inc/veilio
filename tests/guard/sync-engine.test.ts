@@ -93,7 +93,7 @@ describe('sync-guard-engine.mjs', () => {
 // Round 4 (D, E): the guard never makes a request, so it never sends a rule
 // base anywhere; it only reads reserved.json.
 it('the guard makes no network request', () => {
-  const lib = new URL('../../plugins/veilio-guard/lib/', import.meta.url)
+  const lib = new URL('../../packages/guard/src/', import.meta.url)
   for (const f of readdirSync(lib).filter((n) => n.endsWith('.ts'))) {
     const code = readFileSync(new URL(f, lib), 'utf8').replace(/\/\/.*$/gm, '')
     expect(code, f).not.toMatch(/\bfetch\s*\(|node:https?|XMLHttpRequest/)

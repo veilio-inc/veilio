@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyMap, NO_CONTEXT } from '../../plugins/veilio-guard/lib/scrub.ts'
+import { applyMap, NO_CONTEXT } from '../../packages/guard/src/scrub.ts'
 
 // Spec 050 US2 / Clarifications Q1 (option C): the names the project declares
 // are masked. A third-party package, the names imported from it, conventional

@@ -1,0 +1,10 @@
+{
+  "session_id": "01a19d65-de5e-7200-9761-eaa63129193d",
+  "turn_id": "01a19d65-e115-7063-9f49-9ad0f2389e91",
+  "transcript_path": "<home>/.codex/sessions/2026/11/02/rollout-2026-11-02T18-54-21-01a19d65-de5e-7200-9761-eaa63129193d.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "UserPromptSubmit",
+  "model": "gpt-6-luna",
+  "permission_mode": "bypassPermissions",
+  "prompt": "Read src/ledger.ts, grep for ZorblaxQuintLedger, read .env, rename settle to close"
+}

@@ -3,7 +3,7 @@
 // the model where it was found, and one the guard carries forward must not
 // reach it anywhere; a value it only reports (too plain to tell from a
 // dummy) may. Shared by the lib and the hook property tests.
-import { carriedForward } from '../../lib/scrub.ts'
+import { carriedForward } from '../../vendor/guard/scrub.ts'
 import { scanSecrets } from '../../vendor/engine/index.js'
 
 function count(text: string, v: string): number {
