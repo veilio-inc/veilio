@@ -61,10 +61,11 @@ describe('masking is what the published 1.19.3 gave, but for the listed rows', (
 
   // The limits on what a map may hold change nothing in masking: the rows
   // with a long value are in the record, and no row is excepted.
-  it('holds the long-value rows, and nothing is excepted', () => {
+  it('holds the long-value rows, and nothing is excepted but text beside an ordinary word', () => {
     expect(rows.filter((r) => r.name.startsWith('long: '))).toHaveLength(12)
     expect(EXCEPTIONS).toEqual([])
-    expect(REPOSITORY_EXCEPTIONS).toEqual({})
+    for (const { reason } of Object.values(REPOSITORY_EXCEPTIONS))
+      expect(reason).toBe('ordinary-word')
   })
 
   describe.each(rows)('$name', ({ name, code, options, names = [], secrets = [] }) => {
@@ -99,7 +100,7 @@ describe('masking is what the published 1.19.3 gave, but for the listed rows', (
 // by its digest) holds as many redaction tokens as that package left in it,
 // but for the files listed in baseline-exceptions.ts. A file edited since is
 // not held to its old count.
-describe('the repository itself gains no redaction but in the listed files', () => {
+describe('the repository itself gains or loses no redaction but in the listed files', () => {
   const REPO: { engine: { version: string }; files: Record<string, [string, number]> } = JSON.parse(
     readFileSync(new URL('./fixtures/baseline-1.19.3.repo.json', import.meta.url), 'utf8')
   )
@@ -123,7 +124,8 @@ describe('the repository itself gains no redaction but in the listed files', () 
     for (const [path, { more, reason }] of Object.entries(REPOSITORY_EXCEPTIONS)) {
       expect(REPO.files[path], path).toBeDefined()
       expect(REASONS).toContain(reason)
-      expect(more).toBeGreaterThan(0)
+      expect(more < 0).toBe(reason === 'ordinary-word')
+      expect(more).not.toBe(0)
     }
   })
 

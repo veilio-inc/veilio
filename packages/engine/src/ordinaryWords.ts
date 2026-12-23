@@ -198,6 +198,15 @@ export function isOrdinaryWord(name: string): boolean {
  *  anywhere in it, or a camel, snake or kebab segment that starts or ends with
  *  a short one - `dbPw`, `userPW`, `DBPW`, `--db-password`, `DB_PIN`. */
 const CREDENTIAL_WORD = /pass|pwd|secret|token|key|auth|cred|private|salt|jwt|bearer|mnemonic/i
+/** Ordinary words that only hold one of those, as a whole camel, snake or kebab
+ *  segment: `fail('unauthorized', 'vellum expired')` lost its message for good
+ *  (founder decision, 2026-12-23). The rest of the name is still read
+ *  (`KEYBOARD_TOKEN`). A closed list. Left out, because a value under them can
+ *  be a credential: `bypass` (codes), `authority` (userinfo), `credit` (cards);
+ *  or is a person's name, which command output would then show: `author`,
+ *  `passenger`, `secretary`. */
+const NOT_CREDENTIAL =
+  /^(?:unauthori[sz]ed|unauthenticated|compass|passed|monkeys?|keyboards?|hotkeys?|keywords?|tokenizers?|privateer|credits|accredited)$/i
 const CREDENTIAL_SEGMENT = /^(?:pw|otp|pin|seed|cert)|(?:pw|otp|pin|seed|cert)$/
 /** The words for a password and a secret in Polish, German, Spanish, French,
  *  Portuguese, Dutch and Greek, with and without diacritics, and the word for
@@ -236,10 +245,13 @@ const NET_KEY_LOCAL =
 
 const CREDENTIAL = {
   test(name: string): boolean {
-    if (CREDENTIAL_WORD.test(name) || localCredential(name)) return true
-    for (const segment of name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/))
-      if (CREDENTIAL_SEGMENT.test(segment.toLowerCase())) return true
-    return false
+    if (localCredential(name)) return true
+    const segments = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[^A-Za-z0-9]+/)
+    if (segments.some((s) => CREDENTIAL_SEGMENT.test(s.toLowerCase()))) return true
+    if (!CREDENTIAL_WORD.test(name)) return false
+    // Joined again: a credential word may stand across a joint (`passWord`).
+    const rest = segments.filter((s) => !NOT_CREDENTIAL.test(s))
+    return rest.length === segments.length || CREDENTIAL_WORD.test(rest.join(''))
   },
 }
 // Shapes no credential has, as the secret scanner reads them (engine
