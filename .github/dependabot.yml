@@ -97,6 +97,14 @@ updates:
       # request instead of at release time.
       - dependency-name: conventional-changelog-conventionalcommits
         update-types: ['version-update:semver-major']
+      # semantic-release 26 and @semantic-release/changelog 8 need Node 26.13+
+      # (publish-engine.yml runs 22) and bring writer 9, which the preset held
+      # above cannot render with (#282). Take all three majors and the Node bump
+      # in one change, and lift these holds with it.
+      - dependency-name: semantic-release
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@semantic-release/changelog'
+        update-types: ['version-update:semver-major']
 
   # The engine has zero runtime dependencies and that is enforced in CI, so this
   # only ever moves its devDependencies. Kept separate because its lockfile is
