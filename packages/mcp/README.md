@@ -56,7 +56,8 @@ names are masked. A codename that is an ordinary word stays masked only with a c
 replace rule. In a value - a string literal, a config value, XML text - every word is
 masked, and a value whose key contains a credential word (`password: sunshine`,
 `const DB_PASS = "Summer2024!"`) is redacted one-way, whole, under the default
-`redact`, so the map never holds it.
+`redact`, so the map never holds it. A few ordinary words that only hold one
+(`unauthorized`, `keyboard`, `keyword`) do not count.
 
 ## Tools
 

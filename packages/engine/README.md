@@ -72,7 +72,10 @@ Not masked:
   starts or ends with `pw`, `otp`, `pin`, `seed` or `cert` (`password:
   sunshine`, `const DB_PASS = "Summer2024!"`, `dbPw`, `DBPW`, `--db-password=`,
   `_authToken=`, `Password=sunshine;` inside a connection string) — is a
-  secret: it is redacted one-way, whole, in every `secrets` mode, so the map
+  secret. A short closed list of ordinary words that only hold one of those
+  (`unauthorized`, `keyboard`, `keyword`, `passed`, ...) does not
+  count as a whole segment; the rest of the name still does (`KEYBOARD_TOKEN`). A
+  secret is redacted one-way, whole, in every `secrets` mode, so the map
   never holds it. Outside code a credential net reads every line: the
   credential-named name, any separator (whitespace, `=`, `:=`, `:`, `->`,
   `=>`, quotes, a `\` continuation, `<![CDATA[`, a tag's `>`, and `(`, `[` or

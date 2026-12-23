@@ -504,8 +504,9 @@ is therefore readable as a name; a custom replace rule (`veilio rules pull`) kee
 it masked. In a value - a string literal, a config value, XML text - every word is
 masked. A value whose key contains a credential word (`password: sunshine`,
 `DB_PASSWORD_PROD="sunshine"`, `const DB_PASS = "Summer2024!"`) is redacted one-way,
-whole, under the default `--secrets redact`, so the map never holds it. Credentials
-are redacted whatever they are called.
+whole, under the default `--secrets redact`, so the map never holds it. A few
+ordinary words that only hold one (`unauthorized`, `keyboard`, `keyword`) do not count.
+Credentials in a known format are redacted whatever they are called.
 
 In a shell script, a Dockerfile, YAML, `.env`, INI and plain-text files `//` and
 `/*` open no comment, so the names after them are masked. In a Kubernetes
