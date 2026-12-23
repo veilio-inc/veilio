@@ -225,6 +225,7 @@ installed together by that one `npm install`. The app only needs the engine, so
 ```bash
 npm run build:packages   # engine, then cli, then mcp — in dependency order
 npm run test:packages    # builds first, then runs each package's own suite
+npm ci --prefix tools/release --ignore-scripts  # once: npm test needs the engine's release tools
 npm test                 # the web app, plus the workspace-graph checks
 ```
 
