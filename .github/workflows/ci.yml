@@ -33,9 +33,9 @@ jobs:
       - run: npm ci
 
       # What ships to users: the runtime dependency trees of the app and the
-      # published packages. The dev and release toolchain (semantic-release and
-      # its npm chain) is audited by hand, as its moderate findings are not
-      # ours to fix; this gate is for what a user installs.
+      # published packages. semantic-release and the npm it bundles live in
+      # tools/release with their own lockfile, out of this tree; their findings
+      # have no upstream fix yet and never reach a user.
       - name: Audit runtime dependencies
         run: npm audit --omit=dev --audit-level=high
 
@@ -53,6 +53,10 @@ jobs:
       # zsh is installed here, and both are required so neither is skipped.
       - name: Install zsh
         run: sudo apt-get update && sudo apt-get install -y zsh
+
+      # tests/release-config.test.ts renders notes through the release toolchain.
+      - name: Install the release toolchain
+        run: npm ci --prefix tools/release --ignore-scripts
 
       - name: Test
         run: npm test

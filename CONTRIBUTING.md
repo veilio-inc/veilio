@@ -180,6 +180,7 @@ Useful checks before opening a PR:
 npm run typecheck
 npm run lint
 npm run format:check
+npm ci --prefix tools/release --ignore-scripts  # once: npm test needs the engine's release tools
 npm test               # the root Vitest suite: the app, the guard's modules, the docs contract tests
 npm run test:packages  # builds the packages and runs their suites, the engine, CLI and MCP purity tests among them
 ```
