@@ -143,6 +143,10 @@ jobs:
           claude plugin validate --strict plugins/veilio-guard
           cd plugins/veilio-guard && claude plugin test
 
+      # Neither vitest nor the plugin test kit picks up this node:test file.
+      - name: Guard benchmark helper tests
+        run: node --test plugins/veilio-guard/tests/bench/bench-lib.test.mjs
+
       - name: Typecheck packages
         run: npm run typecheck --workspaces --if-present
 
