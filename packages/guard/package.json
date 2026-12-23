@@ -1,6 +1,6 @@
 {
   "name": "@veilio-inc/guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "The veilio-guard core: masks what a coding agent's tools return and restores what it writes, shared by the Claude Code plugin and the hooks for other agents.",
   "type": "module",
   "main": "./dist/package.js",

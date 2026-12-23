@@ -1,5 +1,11 @@
 # @veilio-inc/guard
 
+## 0.1.1
+
+### Patch Changes
+
+- [#287](https://github.com/veilio-inc/veilio/pull/287) [`97f045e`](https://github.com/veilio-inc/veilio/commit/97f045ecbfbbfcd1aaa12922d87c521d6129fa2d) Thanks [@DlgSHi](https://github.com/DlgSHi)! - Needs engine 1.19.5: text beside an ordinary word such as `unauthorized` or `keyword` is no longer redacted for good as if it were a credential, so a file with an error message like `fail('unauthorized', 'link expired')` can be restored.
+
 ## 0.1.0
 
 ### Minor Changes
