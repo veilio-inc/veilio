@@ -4,8 +4,8 @@
   "type": "module",
   "description": "The engine's release toolchain, installed only by publish-engine.yml and the release-config test. Kept out of the root lockfile because semantic-release bundles a copy of npm whose dependencies carry advisories no npm release has fixed yet; none of it reaches a user.",
   "dependencies": {
-    "@semantic-release/changelog": "7.0.0",
+    "@semantic-release/changelog": "8.0.0",
     "conventional-changelog-conventionalcommits": "9.3.1",
-    "semantic-release": "25.0.9"
+    "semantic-release": "26.0.3"
   }
 }
