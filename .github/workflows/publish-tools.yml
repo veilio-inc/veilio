@@ -75,7 +75,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           # No npm cache: this job runs registry code, and a cache it saved
@@ -111,7 +111,7 @@ jobs:
       # 24, not the engine workflow's 22. Both tools declare `engines: >=24` and
       # use Node APIs that floor there, so publishing from 22 would be testing a
       # runtime neither package claims to support.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
@@ -214,7 +214,7 @@ jobs:
       # makes the pinned action legal at all. release-config.test.ts now fails
       # whenever the two majors disagree in either direction.
       - name: Version PR, or publish a merged one
-        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:
           version-script: npm run version-packages
           publish-script: npm run release
