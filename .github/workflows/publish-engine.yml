@@ -26,6 +26,7 @@ on:
     paths:
       - 'packages/engine/**'
       - '.releaserc.js'
+      - 'tools/release/**'
       - '.github/workflows/publish-engine.yml'
   workflow_dispatch:
 
@@ -68,6 +69,10 @@ jobs:
       # Root install also builds the engine via the postinstall script.
       - name: Install (pinned, deterministic)
         run: npm ci
+
+      # semantic-release has its own lockfile (tools/release/package.json says why).
+      - name: Install the release toolchain
+        run: npm ci --prefix tools/release --ignore-scripts
 
       - name: Test (incl. purity/privacy gate)
         run: npm test --prefix packages/engine
@@ -141,4 +146,4 @@ jobs:
         if: steps.changed.outputs.changed == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx semantic-release
+        run: tools/release/node_modules/.bin/semantic-release

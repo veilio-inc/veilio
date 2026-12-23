@@ -59,6 +59,24 @@ updates:
       # whose typescript peer admits 7, and take both in the same change.
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
+
+  # The engine's release toolchain, with its own lockfile so the npm that
+  # semantic-release bundles stays out of the root tree (tools/release/package.json).
+  # `ci:` because a bump here changes the release job, not the published engine.
+  - package-ecosystem: npm
+    directory: /tools/release
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      release-tools:
+        patterns: ['*']
+    ignore:
+      # Nothing here installs TypeScript; the hold is on every npm entry so a
+      # new one cannot miss it (tests/dependabot-ignores.test.ts).
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
       # conventional-changelog-conventionalcommits 10 moved to
       # @conventional-changelog/template and requires
       # conventional-changelog-writer 9+. That writer is not ours to choose:
