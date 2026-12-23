@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.19.5](https://github.com/veilio-inc/veilio/compare/engine-v1.19.4...engine-v1.19.5) (2026-12-23)
+
+### Fixes
+
+* **engine:** text beside an ordinary word is not redacted as a credential ([614220f](https://github.com/veilio-inc/veilio/commit/614220f69e78609794f16d071487dfbe8c584274))
+
 ## [1.19.4](https://github.com/veilio-inc/veilio/compare/engine-v1.19.3...engine-v1.19.4) (2026-11-16)
 
 ### Fixes
