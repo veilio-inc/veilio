@@ -86,6 +86,14 @@ describe('every README presents Veilio as a set', () => {
       '93-95 of 96 sessions with the MCP server or the CLI alone, and in 0 of 96 with the guard'
     )
   })
+  // Four of these six still said "Claude Code today" after the Copilot guard
+  // was released (2026-12-23).
+  it.each(Object.entries(DOCS))('%s names every agent the guard is out for', (_, text) => {
+    expect(text).toContain(
+      'This plugin is the guard for Claude Code; for the GitHub Copilot CLI, `veilio guard install --agent copilot` installs it'
+    )
+    expect(text).not.toContain('Claude Code today')
+  })
   it.each(Object.entries(DOCS))('%s no longer treats them as alternatives', (_, text) => {
     expect(text).not.toMatch(/with a coding agent, use the guard/i)
     expect(text).not.toMatch(/93-96 of 96/)
