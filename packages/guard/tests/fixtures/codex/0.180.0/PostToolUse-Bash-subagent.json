@@ -1,0 +1,17 @@
+{
+  "session_id": "01a2a8a5-f670-7772-b056-da3feda9dbde",
+  "turn_id": "01a2a8a6-05b0-7940-99c8-fb460228fc2e",
+  "agent_id": "01a2a8a6-0594-7db1-be89-12e16238f818",
+  "agent_type": "default",
+  "transcript_path": "<home>/.codex/sessions/2026/12/24/rollout-2026-12-24T16-23-02-01a2a8a6-0594-7db1-be89-12e16238f818.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "node <live>/wrap.mjs Y2F0IHNyYy9sZWRnZXIudHM="
+  },
+  "tool_response": "export class Class_1 {\n  close() { return \"ok\" }\n}\n",
+  "tool_use_id": "exec-f812b666-2aed-4840-84fd-6d113ef51fc3"
+}

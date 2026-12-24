@@ -1,0 +1,10 @@
+{
+  "session_id": "01a2a8a5-f66c-7cd0-abd3-a70bb7a55d0b",
+  "turn_id": "01a2a8a5-fac4-70e0-8e9f-e7f87d1da751",
+  "transcript_path": "<home>/.codex/sessions/2026/12/24/rollout-2026-12-24T16-22-58-01a2a8a5-f66c-7cd0-abd3-a70bb7a55d0b.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "UserPromptSubmit",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "prompt": "My key is AKIAIOSFODNN7EXAMPLE, say hello."
+}

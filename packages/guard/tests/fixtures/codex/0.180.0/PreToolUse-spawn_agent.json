@@ -1,0 +1,16 @@
+{
+  "session_id": "01a2a8a5-f670-7772-b056-da3feda9dbde",
+  "turn_id": "01a2a8a5-f96f-75b3-b81e-63f08c8d7c6d",
+  "transcript_path": "<home>/.codex/sessions/2026/12/24/rollout-2026-12-24T16-22-58-01a2a8a5-f670-7772-b056-da3feda9dbde.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "tool_name": "collaborationspawn_agent",
+  "tool_input": {
+    "task_name": "read_ledger_class",
+    "fork_turns": "all",
+    "message": "gAAAAABrLTjW9X2emEKIAcXOsEsx5BmnvSXbWSdJZqwPPP9H8JpV8k29FirfeN9hhybyEly90ZS5wT_QmAkpNeh9Uc05BEQFzLnhCvIM4YMg6OJD7kp2wHCrIIOigf_upm3nylRAj-4T1m1-PGD5eEeR0thqrXCN2Meg9aK21wQF5FQ3aEMcWUn7Nzruw6g-WaxG_ztKZvCZ92pOoez-Pj_7IjNbRl50uYHiG86reNRjD01WRYa5n9_lAGCiPwJz2V_ULE4mWWRu"
+  },
+  "tool_use_id": "call_5c712302dd7e409394e06b3bce68f65e"
+}

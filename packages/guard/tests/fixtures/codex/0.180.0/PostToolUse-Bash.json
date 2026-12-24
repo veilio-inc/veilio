@@ -1,0 +1,15 @@
+{
+  "session_id": "01a2a8a4-fe27-7cd2-8077-8907050e43d7",
+  "turn_id": "01a2a8a5-0277-7e22-bf52-5466459d7a1f",
+  "transcript_path": "<home>/.codex/sessions/2026/12/24/rollout-2026-12-24T16-21-55-01a2a8a4-fe27-7cd2-8077-8907050e43d7.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "cat src/ledger.ts"
+  },
+  "tool_response": "export class ZorblaxQuintLedger {\n  close() { return \"ok\" }\n}\n",
+  "tool_use_id": "exec-2bb82d59-57db-4406-94b1-c438d4e77d5e"
+}

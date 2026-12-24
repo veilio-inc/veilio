@@ -1,0 +1,14 @@
+{
+  "session_id": "01a2a8a5-f670-7772-b056-da3feda9dbde",
+  "turn_id": "01a2a8a6-05b0-7940-99c8-fb460228fc2e",
+  "transcript_path": "<home>/.codex/sessions/2026/12/24/rollout-2026-12-24T16-22-58-01a2a8a5-f670-7772-b056-da3feda9dbde.jsonl",
+  "agent_transcript_path": "<home>/.codex/sessions/2026/12/24/rollout-2026-12-24T16-23-02-01a2a8a6-0594-7db1-be89-12e16238f818.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "SubagentStop",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "stop_hook_active": false,
+  "agent_id": "01a2a8a6-0594-7db1-be89-12e16238f818",
+  "agent_type": "default",
+  "last_assistant_message": "The class name is `Class_1`."
+}
