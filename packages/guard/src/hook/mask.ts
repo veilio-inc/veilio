@@ -5,25 +5,10 @@
 // A command that ends soon is masked whole, as the other agents' results are.
 // One that runs on is masked in blocks of whole lines, each held back where a
 // credential could go on in the next line.
-import { homedir } from 'node:os'
+import { realpathSync } from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
 import type { Readable, Writable } from 'node:stream'
-import {
-  codexIO,
-  loadCall,
-  removedFileFor,
-  sessionBox,
-  type Call,
-} from '../adapters/codex-session.ts'
-import { Guard } from '../guard.ts'
-import {
-  hasDestroyed,
-  isQuarantined,
-  loadRemoved,
-  loadSession,
-  updateSession,
-} from '../session-state.ts'
-import { STAMP, hash } from './stamp.ts'
+import { loadCall, openSession, type Call } from '../adapters/codex-session.ts'
 
 /** After this long the output so far is printed, then every `EVERY_MS`. */
 const WHOLE_MS = 5_000
@@ -41,14 +26,27 @@ const NOT_KEPT =
   'Veilio withheld this output: it holds something that must stay removed, and that could not be saved.'
 
 /** How much of `text` can be masked now: whole lines, and not from a line on
- *  whose value may follow (a key block still open, a line that ends open). */
-export function readyLength(text: string): number {
+ *  that says what the next ones are - a key block still open, a file's patch
+ *  or the lines under its heading (whose file may be one kept from the model;
+ *  security review, 2026-12-27), a line that ends open. `headed`: the command
+ *  asked for a heading per file. */
+export function readyLength(text: string, headed = false): number {
   let end = text.lastIndexOf('\n') + 1
   const begin = text.lastIndexOf('-----BEGIN ', end)
   if (begin !== -1 && text.indexOf('-----END ', begin) === -1)
     end = Math.min(end, text.lastIndexOf('\n', begin) + 1)
   else if (begin !== -1 && text.indexOf('-----END ', begin) >= end)
     end = text.lastIndexOf('\n', begin) + 1
+  if (text.startsWith('diff ')) return 0
+  const patch = text.lastIndexOf('\ndiff ', end)
+  if (patch !== -1) end = Math.min(end, patch + 1)
+  if (headed) end = Math.min(end, text.lastIndexOf('\n\n', end) + 2)
+  if (end < 2) return 0
+  const lineAt = (at: number) => text.lastIndexOf('\n', at - 2) + 1
+  let run = end
+  while (run > 0 && /^\d+[:=-]/.test(text.slice(lineAt(run), lineAt(run) + 20))) run = lineAt(run)
+  // A path alone on its line heads the numbered lines under it.
+  if (run > 0 && /^[^\s]*[/.\\][^\s]*\s*$/.test(text.slice(lineAt(run), run))) end = lineAt(run)
   while (end > 0) {
     const start = text.lastIndexOf('\n', end - 2) + 1
     if (!/[:=,([{\\|>"'`]\s*$/.test(text.slice(start, end))) break
@@ -58,31 +56,24 @@ export function readyLength(text: string): number {
 }
 
 /** `text`, printed by `call`'s command, masked as its result is. `before`:
- *  what it printed just before, already sent. Each call loads the session
- *  anew, so what another command removed since is removed here too. */
-export async function maskOutput(call: Call, text: string, before = ''): Promise<string> {
-  const { root, session } = call
-  const removedFile = removedFileFor(root, session)
-  const box = sessionBox(root, session, 'removed')
-  const loaded = loadSession(root, 'codex', session)
-  if (!loaded.ok) return `Veilio withheld this output: ${loaded.reason}. Start a new Codex session.`
-  const state = loaded.state
-  if (state.stopped !== undefined) return `Veilio guard stopped: ${state.stopped}.`
-  const g = new Guard(codexIO(root, session), {
-    rawOnly: [],
-    mcpRestore: [],
-    savedIndex: { hash, stamp: STAMP },
-  })
-  await g.load(call.cwd, homedir())
-  // The session's files and the map must be the same project's.
-  if (g.root !== root) return FAILED
-  if (g.state === 'stopped') return `Veilio guard stopped: ${g.stoppedReason}.`
-  const removed = loadRemoved(removedFile, state, box)
-  if (!removed.ok)
-    return `Veilio withheld this output: ${removed.reason}. Start a new Codex session.`
-  g.destroyed.learn(removed.values)
-  g.restoreQuarantine(removed.quarantined)
-  g.rememberShown(state.shown ?? {})
+ *  what it printed just before, already sent. `ranIn`: the folder it ran in,
+ *  which Codex does not tell the hook. Each call opens the session anew, so
+ *  what another command removed since is removed here too. */
+export async function maskOutput(
+  call: Call,
+  text: string,
+  before = '',
+  ranIn = call.cwd
+): Promise<string> {
+  const opened = await openSession(call.root, call.cwd, call.session, true)
+  if ('stopped' in opened) return `${opened.stopped}\n`
+  const { g, keep } = opened
+  if (ranIn !== call.cwd) {
+    // The hook judged the command's paths from the session's folder.
+    g.atHost(ranIn)
+    const checked = await g.beforeTool({ tool: 'Bash', command: call.command })
+    if ('deny' in checked) return `${checked.deny}\n`
+  }
   // A key in the last block with its value in this one.
   if (before) g.learnTogether([before + text])
   const out = await g.afterTool(
@@ -94,30 +85,7 @@ export async function maskOutput(call: Call, text: string, before = ''): Promise
   )
   const masked =
     'deny' in out ? `${out.deny}\n` : String((out.result as { stdout?: unknown }).stdout ?? '')
-  const kept = updateSession(
-    root,
-    'codex',
-    session,
-    (s, mark, quarantine) => {
-      for (const value of g.destroyed.learned) mark(value)
-      for (const [own, name] of g.quarantined) quarantine(name, own)
-      const held = new Set(g.quarantined.map(([, name]) => name))
-      s.shown = Object.fromEntries(
-        Object.entries({ ...s.shown, ...g.shownNames() }).filter(
-          ([, name]) => !held.has(name) && !isQuarantined(s, name)
-        )
-      )
-    },
-    Date.now(),
-    removedFile,
-    box
-  ).ok
-  // In a read-only sandbox nothing can be kept: that matters only when this
-  // output held something the session did not know.
-  const news =
-    g.destroyed.learned.some((v) => !hasDestroyed(state, v)) ||
-    g.quarantined.some(([, name]) => !isQuarantined(state, name))
-  return kept || !news ? masked : NOT_KEPT
+  return keep() ? masked : NOT_KEPT
 }
 
 export async function runMask(
@@ -128,7 +96,8 @@ export async function runMask(
     wholeMs: WHOLE_MS,
     everyMs: EVERY_MS,
     maxChars: MAX_CHARS,
-  }
+  },
+  ranIn = process.cwd()
 ): Promise<void> {
   const decoder = new StringDecoder('utf8')
   let pending = ''
@@ -156,10 +125,15 @@ export async function runMask(
   })
   const print = (text: string) => new Promise<void>((done) => output.write(text, () => done()))
   const flush = async (all: boolean) => {
-    const text = pending.slice(0, all ? undefined : readyLength(pending))
-    if (text === '' || stopped !== undefined) return
+    if (pending === '' || stopped !== undefined) return
+    const call = loadCall(id)
+    const headed = /--heading|--pretty/.test(call.command)
+    const text = all ? pending : pending.slice(0, readyLength(pending, headed))
+    if (text === '') return
     pending = pending.slice(text.length)
-    const masked = await maskOutput(loadCall(id), text, before)
+    const here = realpathSync(ranIn)
+    const same = here === realpathSync(call.cwd)
+    const masked = await maskOutput(call, text, before, same ? call.cwd : here)
     before = (before + text).slice(-CONTEXT_CHARS)
     await print(masked)
   }

@@ -9,11 +9,14 @@ import { execFile } from 'node:child_process'
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import {
   closeSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -24,9 +27,19 @@ import {
   parseWrittenRecord,
   writtenRecordValue,
 } from '../engine.ts'
-import type { GuardIO } from '../guard.ts'
+import { Guard, type GuardIO } from '../guard.ts'
+import { parseMapFile } from '../mapfile.ts'
 import { nodeIO } from '../hook/node-io.ts'
-import { withLock, type Box } from '../session-state.ts'
+import { STAMP, hash } from '../hook/stamp.ts'
+import {
+  hasDestroyed,
+  isQuarantined,
+  loadRemoved,
+  loadSession,
+  updateSession,
+  withLock,
+  type Box,
+} from '../session-state.ts'
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex')
 const short = (text: string) => sha(text).slice(0, 16)
@@ -56,9 +69,10 @@ function readPrivate(path: string): string {
   return readFileSync(path, 'utf8')
 }
 
-/** At the session's start, in the hook. A resumed session keeps its key: a
+/** At the session's start, in the hook. A session that has a key keeps it: a
  *  new one could not open what the session already removed. */
 export function createKey(root: string, session: string): void {
+  if (existsSync(keyFile(root, session))) return
   writePrivate(keyFile(root, session), randomBytes(32).toString('hex'))
 }
 
@@ -103,6 +117,19 @@ export function saveCall(call: Call): string {
   return id
 }
 
+/** Calls of sessions long over: a day old. */
+export function pruneCalls(): void {
+  try {
+    for (const name of readdirSync(callsDir())) {
+      const path = join(callsDir(), name)
+      const st = lstatSync(path)
+      if (st.isFile() && Date.now() - st.mtimeMs > 24 * 3600_000) unlinkSync(path)
+    }
+  } catch {
+    // None yet, or one that cannot be removed: the next start tries again.
+  }
+}
+
 export function loadCall(id: string): Call {
   if (!/^[0-9a-f]{32}$/.test(id)) throw new Error('not a call id')
   const c = JSON.parse(readPrivate(join(callsDir(), `${id}.json`))) as Partial<Call>
@@ -130,29 +157,112 @@ export function isComplete(command: string, shell: 'zsh' | 'bash'): Promise<bool
 
 // ── the guard's file access, writing nothing outside the project ────────────
 
-/** nodeIO for a Codex session: the map's lock is in the project, and the record
- *  of the map Veilio wrote (~/.veilio) is kept sealed beside the session until
- *  the hook can write it. It counts only while it matches the map on disk. */
-export function codexIO(root: string, session: string): GuardIO {
-  const recordFile = join(homedir(), '.veilio', WRITTEN_RECORD_FILE)
-  const noteFile = join(root, STORE_DIR, 'sessions', `codex-${short(session)}.record`)
+const noteFor = (root: string, session: string) =>
+  join(root, STORE_DIR, 'sessions', `codex-${short(session)}.record`)
+const recordPath = () => join(homedir(), '.veilio', WRITTEN_RECORD_FILE)
+const textOf = (path: string) => nodeIO.read(path).catch(() => '')
+const placeOf = async (root: string) => (await nodeIO.realPath(root)) ?? root
+const valueOnDisk = async (root: string) =>
+  writtenRecordValue(
+    sha(await textOf(join(root, STORE_DIR, 'map.json'))),
+    sha(await textOf(join(root, STORE_DIR, 'aliases.json')))
+  )
+
+type Snapshot = { value: string | null; aliases: string; map: Record<string, string> }
+const snapshotFile = (root: string) => stash(short(root), 'codex-map.json')
+/** A name with no shell syntax, no space and no option in it. */
+const PLAIN = /^[\p{L}\p{N}_$@./][\p{L}\p{N}_$@./-]*$/u
+
+/**
+ * In the hook: a map a filter added names to goes into the record of maps
+ * Veilio wrote (~/.veilio), which the filter cannot write. The sandbox can
+ * change the map, and read every key the filter has, so no word of the
+ * filter's is taken for it (security review, 2026-12-27): the hook compares
+ * the map with the last one it saw recorded. Only new placeholders for plain
+ * names may have come; any other change leaves the map unrecorded, and its
+ * names then restore only once shown.
+ */
+export async function settleRecord(root: string): Promise<void> {
+  try {
+    await nodeIO.exclusive!(recordPath(), async () => {
+      const mapText = await textOf(join(root, STORE_DIR, 'map.json'))
+      const aliases = sha(await textOf(join(root, STORE_DIR, 'aliases.json')))
+      const parsed = mapText === '' ? null : parseMapFile(mapText)
+      if (parsed && !parsed.ok) return
+      const map: Record<string, string> = parsed ? parsed.stored.map : {}
+      const value = writtenRecordValue(sha(mapText), aliases)
+      const record = parseWrittenRecord(await textOf(recordPath())) ?? {}
+      const place = await placeOf(root)
+      const keep = (recorded: string | null) =>
+        writePrivate(
+          snapshotFile(root),
+          JSON.stringify({ value: recorded, aliases, map } satisfies Snapshot)
+        )
+      let last: Snapshot | null = null
+      try {
+        last = JSON.parse(readPrivate(snapshotFile(root))) as Snapshot
+      } catch {
+        // none yet
+      }
+      if (record[place] === value) {
+        if (last?.value !== value) keep(value)
+        return
+      }
+      // A project with no map yet: what its first save must have grown from.
+      if (mapText === '' && record[place] === undefined) return keep(null)
+      const same = last !== null && last.value === (record[place] ?? null)
+      if (!same || last!.aliases !== aliases) return
+      const before = new Map(Object.entries(last!.map))
+      const added = Object.entries(map).filter(([p]) => !before.has(p))
+      if (
+        Object.keys(map).length - added.length !== before.size ||
+        [...before].some(([p, name]) => map[p] !== name) ||
+        added.some(([p, name]) => !/^__[A-Z0-9_]+__\d+$/.test(p) || !PLAIN.test(name))
+      )
+        return
+      record[place] = value
+      await nodeIO.write(recordPath(), `${JSON.stringify(record, null, 2)}\n`)
+      keep(value)
+    })
+  } catch {
+    // Not recorded: the safe side.
+  }
+}
+
+/** nodeIO for a Codex session: the map's lock is in the project, where hook and
+ *  filter can both hold it. In the filter, the record of the map Veilio wrote
+ *  (~/.veilio) is kept as a note beside the session, for this session's filters
+ *  only and while it matches the map on disk; the hook never reads it. */
+export function codexIO(root: string, session: string, inFilter: boolean): GuardIO {
+  const recordFile = recordPath()
+  const noteFile = noteFor(root, session)
+  const exclusive: NonNullable<GuardIO['exclusive']> = async (_key, fn) => {
+    let entered = false
+    const once = () => {
+      entered = true
+      return fn()
+    }
+    try {
+      return await withLock(join(root, STORE_DIR, 'sessions', 'codex-map'), once)
+    } catch (err) {
+      // A read-only sandbox: nothing can be saved, so nothing needs the lock.
+      const code = (err as { code?: string }).code ?? ''
+      if (!entered && ['EPERM', 'EACCES', 'EROFS'].includes(code)) return fn()
+      throw err
+    }
+  }
+  const io: GuardIO = { ...nodeIO, exclusive }
+  if (!inFilter) return io
   const box = sessionBox(root, session, 'record')
-  const textOf = (path: string) => nodeIO.read(path).catch(() => '')
-  const place = async () => (await nodeIO.realPath(root)) ?? root
-  const onDisk = async () =>
-    writtenRecordValue(
-      sha(await textOf(join(root, STORE_DIR, 'map.json'))),
-      sha(await textOf(join(root, STORE_DIR, 'aliases.json')))
-    )
   return {
-    ...nodeIO,
+    ...io,
     exists: async (path) => path === recordFile || nodeIO.exists(path),
     read: async (path) => {
       if (path !== recordFile) return nodeIO.read(path)
       const record = parseWrittenRecord(await textOf(recordFile)) ?? {}
       try {
         const value = box.open(await nodeIO.read(noteFile))
-        if (value === (await onDisk())) record[await place()] = value
+        if (value === (await valueOnDisk(root))) record[await placeOf(root)] = value
       } catch {
         // No note, or not this session's: the record as it is.
       }
@@ -160,23 +270,81 @@ export function codexIO(root: string, session: string): GuardIO {
     },
     write: async (path, text) => {
       if (path !== recordFile) return nodeIO.write(path, text)
-      const value = parseWrittenRecord(text)?.[await place()]
+      const value = parseWrittenRecord(text)?.[await placeOf(root)]
       if (value !== undefined) await nodeIO.write(noteFile, box.seal(value))
     },
-    exclusive: async (_key, fn) => {
-      let entered = false
-      const once = () => {
-        entered = true
-        return fn()
-      }
-      try {
-        return await withLock(join(root, STORE_DIR, 'sessions', 'codex-map'), once)
-      } catch (err) {
-        // A read-only sandbox: nothing can be saved, so nothing needs the lock.
-        const code = (err as { code?: string }).code ?? ''
-        if (!entered && ['EPERM', 'EACCES', 'EROFS'].includes(code)) return fn()
-        throw err
-      }
-    },
   }
+}
+
+// ── the guard, as one event or one block of output uses it ──────────────────
+
+export type Opened = {
+  g: Guard
+  /** Saves what `g` learned and showed. False only when something that must
+   *  stay removed could not be kept: then nothing is passed on. */
+  keep: () => boolean
+}
+
+/** The guard for `session`, knowing all that the session removed and showed so
+ *  far, or why there is none. */
+export async function openSession(
+  root: string,
+  cwd: string,
+  session: string,
+  inFilter: boolean
+): Promise<Opened | { stopped: string }> {
+  const again = 'Start a new Codex session'
+  const loaded = loadSession(root, 'codex', session)
+  if (!loaded.ok)
+    return { stopped: `Veilio could not read this session's state (${loaded.reason}). ${again}.` }
+  const state = loaded.state
+  if (state.stopped !== undefined) return { stopped: `Veilio guard stopped: ${state.stopped}.` }
+  const box = sessionBox(root, session, 'removed')
+  const removedFile = removedFileFor(root, session)
+  const g = new Guard(codexIO(root, session, inFilter), {
+    rawOnly: [],
+    mcpRestore: [],
+    savedIndex: { hash, stamp: STAMP },
+  })
+  await g.load(cwd, homedir())
+  // The session's files and the map must be the same project's.
+  if (g.root !== root) throw new Error('another project')
+  if (g.state === 'stopped') return { stopped: `Veilio guard stopped: ${g.stoppedReason}.` }
+  const removed = loadRemoved(removedFile, state, box)
+  if (!removed.ok)
+    return { stopped: `Veilio could not read this session's state (${removed.reason}). ${again}.` }
+  g.destroyed.learn(removed.values)
+  g.restoreQuarantine(removed.quarantined)
+  g.rememberShown(state.shown ?? {})
+  const keep = () => {
+    const saved = updateSession(
+      root,
+      'codex',
+      session,
+      (s, mark, quarantine) => {
+        for (const value of g.destroyed.learned) mark(value)
+        for (const [own, name] of g.quarantined) quarantine(name, own)
+        // Merged, so a parallel event's entries stay; a name quarantined since
+        // it was shown is dropped (as copilot.ts keeps it).
+        const held = new Set(g.quarantined.map(([, name]) => name))
+        s.shown = Object.fromEntries(
+          Object.entries({ ...s.shown, ...g.shownNames() }).filter(
+            ([, name]) => !held.has(name) && !isQuarantined(s, name)
+          )
+        )
+        s.notices = [...new Set([...(s.notices ?? []), ...g.notices.splice(0)])]
+      },
+      Date.now(),
+      removedFile,
+      box
+    ).ok
+    // In a read-only sandbox nothing can be saved: that matters only when
+    // there was something the session did not know.
+    return (
+      saved ||
+      (g.destroyed.learned.every((v) => hasDestroyed(state, v)) &&
+        g.quarantined.every(([, name]) => isQuarantined(state, name)))
+    )
+  }
+  return { g, keep }
 }

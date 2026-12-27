@@ -1,0 +1,321 @@
+// The Codex adapter (spec 069 US2, research R14; live/codex.md, recorded on
+// Codex 0.180): the CLI, its IDE extension and the ChatGPT app's threads.
+//
+// - A shell command is piped into the masking filter (hook/mask.ts) before it
+//   runs: replacing its result afterwards leaks what a long-running one prints.
+// - Real names go into the arguments (`updatedInput`), which Codex keeps out of
+//   the history.
+// - Any other result is replaced by blocking it, with the masked text as the
+//   reason. Codex shows the model such a result as failed.
+// - A prompt cannot be rewritten: one with a credential is blocked.
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Guard, type ToolEvent } from '../guard.ts'
+import { FAILED, type Answer, type Moment } from '../hook/failclosed.ts'
+import { nodeIO } from '../hook/node-io.ts'
+import { STAMP, hash } from '../hook/stamp.ts'
+import { unknownTextField } from '../prompt-fields.ts'
+import { writtenPaths } from '../restore-on-disk.ts'
+import { startSession, updateSession } from '../session-state.ts'
+import {
+  createKey,
+  isComplete,
+  loadCall,
+  openSession,
+  pipedInto,
+  pruneCalls,
+  saveCall,
+  settleRecord,
+} from './codex-session.ts'
+import { instructionFile } from './copilot.ts'
+
+export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
+  'session-start': ['allow'],
+  'before-tool': ['allow', 'allow-with-args', 'refuse'],
+  'after-tool': ['allow', 'replace-result', 'withhold'],
+  prompt: ['allow', 'block-prompt'],
+}
+
+type Payload = Record<string, unknown>
+
+const EVENTS: Record<string, Moment> = {
+  SessionStart: 'session-start',
+  PreToolUse: 'before-tool',
+  PostToolUse: 'after-tool',
+  UserPromptSubmit: 'prompt',
+}
+
+// The fields of the recorded payloads. Another one that holds text is one the
+// guard cannot check, so the event is not passed on (as copilot.ts).
+const COMMON = [
+  'session_id',
+  'turn_id',
+  'transcript_path',
+  'cwd',
+  'hook_event_name',
+  'model',
+  'permission_mode',
+  'agent_id',
+  'agent_type',
+]
+const PROMPT_FIELDS = new Set([...COMMON, 'prompt'])
+const TOOL_FIELDS = new Set([
+  ...COMMON,
+  'tool_name',
+  'tool_input',
+  'tool_response',
+  'tool_use_id',
+  'tool_target_is_remote',
+])
+
+/** Codex names the event in the payload; the hook's command line names it too,
+ *  and an event the two disagree on is refused by `run`. */
+export function moment(payload: unknown, event?: string): Moment {
+  const named = event ?? (payload as Payload | null)?.hook_event_name
+  if (typeof named !== 'string' || !Object.hasOwn(EVENTS, named))
+    throw new Error('a Codex event this adapter does not handle')
+  return EVENTS[named]!
+}
+
+const MASKED = 'Masked by Veilio; the tool itself did not fail. Its result:'
+
+export function format(answer: Answer, payload: unknown, event?: string): unknown {
+  const at = moment(payload, event)
+  if (!(expresses[at] ?? []).includes(answer.kind))
+    throw new Error(`Codex cannot be given ${answer.kind} at ${at}`)
+  const pre = (output: object) => ({
+    hookSpecificOutput: { hookEventName: 'PreToolUse', ...output },
+  })
+  switch (answer.kind) {
+    case 'allow':
+      return {}
+    case 'allow-with-args':
+      return pre({ permissionDecision: 'allow', updatedInput: answer.args })
+    case 'refuse':
+      return pre({ permissionDecision: 'deny', permissionDecisionReason: answer.reason })
+    case 'replace-result':
+      return { decision: 'block', reason: `${MASKED}\n${answer.text}` }
+    case 'withhold':
+    case 'block-prompt':
+      return { decision: 'block', reason: answer.reason }
+    default:
+      throw new Error(`Codex cannot be given ${answer.kind}`)
+  }
+}
+
+const NO = new Set<Answer['kind']>(['refuse', 'withhold', 'block-prompt'])
+function no(at: Moment, reason: string): Answer {
+  if (at === 'before-tool') return { kind: 'refuse', reason }
+  if (at === 'after-tool') return { kind: 'withhold', reason }
+  if (at === 'prompt') return { kind: 'block-prompt', reason }
+  return { kind: 'allow' }
+}
+
+// User-facing texts: strings.md, pending approval.
+const SAVE_FAILED = 'Veilio could not save what this session must keep redacted.'
+const NO_IMAGES =
+  'Veilio refused this: it cannot mask an image. Ask the user to describe what you need from it.'
+const REMOTE = 'Veilio refused this: it runs on another machine, where Veilio cannot mask it.'
+const NOT_COMPLETE =
+  'Veilio refused this command: the shell does not read it as complete on its own, so its output could not be masked. Check its quotes and brackets.'
+const TERMINAL =
+  'Veilio refused this command: it names the terminal (/dev/tty), where its output cannot be masked.'
+const PROMPT_CREDENTIAL =
+  'Veilio blocked this prompt: it holds a credential, and Codex gives Veilio no way to remove it. Take it out and send the prompt again.'
+const NO_NAME_IN_INSTRUCTIONS =
+  'Veilio refused this edit: Codex loads this file as instructions without masking, so a placeholder in it is not turned into a real name. Leave the placeholder out or ask the user to write it.'
+
+/** Tools that read nothing: the plan, and Codex's own subagents, whose shell
+ *  calls run these hooks themselves (row 15). */
+const HARMLESS = /^(?:update_plan|collaboration\w+)$/
+
+/** This program's filter, for call `id`. */
+const quote = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`
+const PROGRAM = fileURLToPath(
+  new URL(`../hook/main${import.meta.url.endsWith('.ts') ? '.ts' : '.js'}`, import.meta.url)
+)
+const filterFor = (id: string) => `${quote(process.execPath)} ${quote(PROGRAM)} mask ${id}`
+
+/** Whether `command` is one this session's hook piped into the filter. */
+function filtered(command: unknown, session: string): boolean {
+  const id = typeof command === 'string' && / mask ([0-9a-f]{32})$/.exec(command)?.[1]
+  if (!id) return false
+  try {
+    const call = loadCall(id)
+    return call.session === session && pipedInto(call.command, filterFor(id)) === command
+  } catch {
+    return false
+  }
+}
+
+/** The user's shell, which Codex runs commands in (`<shell> -lc`). */
+const shellOf = () => (/(?:^|\/)bash$/.test(process.env.SHELL ?? '') ? 'bash' : 'zsh')
+
+/** The project `cwd` is in, as Guard.load finds it (openSession checks that
+ *  the two agree). */
+async function rootOf(cwd: string): Promise<string> {
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if ((await nodeIO.exists(join(dir, '.veilio'))) || (await nodeIO.exists(join(dir, '.git'))))
+      return dir
+    if (dirname(dir) === dir) return cwd
+  }
+}
+
+export async function run(payload: unknown, event?: string): Promise<Answer> {
+  const at = moment(payload, event)
+  const p = payload as Payload
+  if (
+    p.hook_event_name !== (event ?? p.hook_event_name) ||
+    typeof p.session_id !== 'string' ||
+    typeof p.cwd !== 'string'
+  )
+    return no(at, FAILED)
+  const cwd = p.cwd
+  // A subagent's events carry its parent's session (row 15).
+  const session = p.session_id
+  const root = await rootOf(cwd)
+
+  if (at === 'session-start') {
+    // `resume` and `compact` go on with a session: without its file, what it
+    // removed is not known, and every later event fails closed.
+    const resumed = p.source === 'resume' || p.source === 'compact'
+    if (!startSession(root, 'codex', session, Date.now(), { resumed }).ok) return { kind: 'allow' }
+    createKey(root, session)
+    pruneCalls()
+    await settleRecord(root)
+    const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
+    await g.load(cwd, homedir())
+    updateSession(
+      root,
+      'codex',
+      session,
+      (state) => {
+        if (g.state === 'stopped') state.stopped = g.stoppedReason
+        else delete state.stopped
+        state.notices = [...new Set([...(state.notices ?? []), ...g.notices.splice(0)])]
+      },
+      Date.now()
+    )
+    if (g.state === 'on') await g.indexProject(Date.now() + 15_000).catch(() => undefined)
+    await settleRecord(root)
+    return { kind: 'allow' }
+  }
+
+  const tool = typeof p.tool_name === 'string' ? p.tool_name : ''
+  const input = (p.tool_input ?? {}) as Payload
+  // The filter printed it masked already.
+  if (at === 'after-tool' && tool === 'Bash' && filtered(input.command, session))
+    return { kind: 'allow' }
+
+  await settleRecord(root)
+  const opened = await openSession(root, cwd, session, false)
+  if ('stopped' in opened) return no(at, opened.stopped)
+  const { g, keep } = opened
+  const budget = g.invocation()
+  const deadline = Date.now() + 18_000
+
+  // What the event learned is kept however it ends; a refusal stands.
+  let kept: boolean
+  let answer: Answer
+  try {
+    answer = await judge()
+  } finally {
+    kept = keep()
+    // What this event saved itself is what the next one compares with.
+    await settleRecord(root)
+  }
+  return kept || NO.has(answer.kind) ? answer : no(at, SAVE_FAILED)
+
+  async function judge(): Promise<Answer> {
+    if (at === 'prompt') {
+      if (unknownTextField(p, PROMPT_FIELDS) !== undefined || typeof p.prompt !== 'string')
+        return no(at, FAILED)
+      const prompt = p.prompt
+      g.learnTogether([prompt])
+      return g.destroyed.values.some((v) => prompt.includes(v)) || g.destroyed.reshaped(prompt)
+        ? no(at, PROMPT_CREDENTIAL)
+        : { kind: 'allow' }
+    }
+    if (unknownTextField(p, TOOL_FIELDS) !== undefined || tool === '') return no(at, FAILED)
+    return at === 'before-tool' ? before() : after()
+  }
+
+  async function before(): Promise<Answer> {
+    if (p.tool_target_is_remote === true) return no(at, REMOTE)
+    const check = (e: ToolEvent) => g.beforeTool(e, budget)
+    if (tool === 'Bash') {
+      if (typeof input.command !== 'string') return no(at, FAILED)
+      const checked = await check({ tool: 'Bash', command: input.command })
+      if ('deny' in checked) return no(at, checked.deny)
+      const command = String(checked.args.command)
+      if (/\/dev\/(?:tty|pts|console)|\/proc\/\S*\/fd/.test(command.replace(/['"\\]/g, '')))
+        return no(at, TERMINAL)
+      if (!(await isComplete(command, shellOf()))) return no(at, NOT_COMPLETE)
+      const id = saveCall({ session, root, cwd, command })
+      return {
+        kind: 'allow-with-args',
+        args: { ...input, command: pipedInto(command, filterFor(id)) },
+      }
+    }
+    if (tool === 'apply_patch') {
+      const patch = input.command
+      const named = writtenPaths(tool, patch, cwd)
+      if (typeof patch !== 'string' || !named?.length)
+        return no(at, 'Veilio refused this patch: it cannot tell which files it writes.')
+      const first = await check({ tool: 'Write', file_path: named[0], content: patch })
+      if ('deny' in first) return no(at, first.deny)
+      const restored = String(first.args.content)
+      // Every file the patch writes, under its real name.
+      const paths = writtenPaths(tool, restored, cwd)
+      if (!paths?.length)
+        return no(at, 'Veilio refused this patch: it cannot tell which files it writes.')
+      for (const path of paths) {
+        const checked = await check({ tool: 'Write', file_path: path, content: patch })
+        if ('deny' in checked) return no(at, checked.deny)
+        if (restored !== patch && (await instructionFile(path))) {
+          const held = await readFile(path, 'utf8').catch(() => '')
+          const names = [...patch.matchAll(/__[A-Z0-9_]+__\d+/g)].map(([ph]) => {
+            const r = g.restoreWritten(ph, '')
+            return 'deny' in r ? ph : r.text
+          })
+          if (names.some((name) => !held.includes(name))) return no(at, NO_NAME_IN_INSTRUCTIONS)
+        }
+      }
+      return restored === patch
+        ? { kind: 'allow' }
+        : { kind: 'allow-with-args', args: { ...input, command: restored } }
+    }
+    if (tool === 'view_image') return no(at, NO_IMAGES)
+    if (!tool.startsWith('mcp__') && !HARMLESS.test(tool))
+      return no(at, `Veilio refused ${tool}: a tool it does not know.`)
+    // Placeholders stay in an MCP tool's arguments, as on Claude Code by
+    // default; one that names a file kept from the model is refused.
+    const checked = await check({ tool, input: p.tool_input })
+    return 'deny' in checked ? no(at, checked.deny) : { kind: 'allow' }
+  }
+
+  async function after(): Promise<Answer> {
+    const result = p.tool_response
+    if (tool === 'view_image') return no(at, NO_IMAGES)
+    // An empty or missing result has nothing to mask.
+    if (result === undefined || result === null || result === '') return { kind: 'allow' }
+    const shell = tool === 'Bash' && typeof result === 'string'
+    const out = await g.afterTool(
+      tool,
+      tool === 'Bash' ? { tool, command: input.command } : { tool, input: p.tool_input },
+      { result: shell ? { stdout: result } : result },
+      deadline,
+      budget
+    )
+    if ('deny' in out) return no(at, out.deny)
+    const masked = shell ? (out.result as { stdout: string }).stdout : out.result
+    // Nothing to mask: left as it is, so the model does not see it as failed.
+    if (JSON.stringify(masked) === JSON.stringify(result)) return { kind: 'allow' }
+    return {
+      kind: 'replace-result',
+      text: typeof masked === 'string' ? masked : JSON.stringify(masked),
+    }
+  }
+}

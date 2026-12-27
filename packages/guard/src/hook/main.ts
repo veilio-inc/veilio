@@ -119,6 +119,7 @@ const sibling = (path: string) => new URL(`${path}${EXT}`, import.meta.url).href
 /** The adapters this program ships, by agent name; one is added with each agent. */
 const ADAPTERS: Record<string, string> = {
   copilot: sibling('../adapters/copilot'),
+  codex: sibling('../adapters/codex'),
 }
 
 // import.meta.main is Node 24; without it (an older node first on PATH) the

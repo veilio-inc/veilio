@@ -145,6 +145,24 @@ describe('the filter', () => {
     )
   })
 
+  it('the patch of a file kept from the model is dropped, however it is split', async () => {
+    const f = filter(saveCall(call('git log -p')), SOON)
+    f.input.write('commit one two\ndiff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n')
+    await until(() => f.text().includes('commit'))
+    f.input.write('@@ -1,1 +1,2 @@\n PLAN=gold\n')
+    await new Promise((r) => setTimeout(r, 60))
+    f.input.end('+TIER=silver\n')
+    await f.done
+    expect(f.text()).not.toMatch(/gold|silver/)
+  })
+
+  it('a command run in another folder is judged by the files there', async () => {
+    writeFileSync(join(root, '.veilio', 'guard.json'), '{"rawOnly":["src/plans.ts"]}')
+    const c = call('cat plans.ts')
+    expect(await maskOutput(c, 'tier gold\n', '', join(root, 'src'))).not.toContain('gold')
+    expect(await maskOutput(c, 'tier gold\n')).toContain('gold')
+  })
+
   it('more than it can check at once is withheld, and the command is read to its end', async () => {
     const f = filter(saveCall(call()), { wholeMs: 5_000, everyMs: 1, maxChars: 1_000 })
     for (let i = 0; i < 50; i++) f.input.write(`${CANARY} ${'x'.repeat(100)}\n`)
@@ -162,6 +180,11 @@ describe('what is ready to be masked', () => {
     ['one\npassword:\n', 'one\n'],
     ['one\ncurl -H \\\n', 'one\n'],
     ['one\n-----BEGIN X-----\nabc\n', 'one\n'],
+    ['one\ndiff --git a/.env b/.env\n+x\n', 'one\n'],
+    ['diff --git a/.env b/.env\n+x\n', ''],
+    ['one two\nconfig/.env\n', 'one two\n'],
+    ['one two\nconfig/.env\n1:a\n2:b\n', 'one two\n'],
+    ['12:01 GET\n12:02 GET\n', '12:01 GET\n12:02 GET\n'],
     ['one\n-----BEGIN X-----\nabc\n-----END X', 'one\n'],
     [
       '-----BEGIN X-----\nabc\n-----END X-----\ntwo\n',
@@ -238,7 +261,7 @@ describe('what it leaves behind', () => {
     expect(out).not.toContain('VellumBrindleGate')
     expect(readFileSync(join(root, '.veilio', 'map.json'), 'utf8')).toContain('VellumBrindleGate')
     expect(readFileSync(join(home, '.veilio', 'written.json'), 'utf8')).toBe(before)
-    const g = new Guard(codexIO(root, SESSION), { rawOnly: [], mcpRestore: [] })
+    const g = new Guard(codexIO(root, SESSION, true), { rawOnly: [], mcpRestore: [] })
     await g.load(root, home)
     expect(g.notices).toEqual([])
     // Changed by anyone else, it is not.
@@ -246,7 +269,7 @@ describe('what it leaves behind', () => {
       join(root, '.veilio', 'map.json'),
       readFileSync(join(root, '.veilio', 'map.json'), 'utf8').replace('VellumBrindle', 'Planted')
     )
-    const later = new Guard(codexIO(root, SESSION), { rawOnly: [], mcpRestore: [] })
+    const later = new Guard(codexIO(root, SESSION, true), { rawOnly: [], mcpRestore: [] })
     await later.load(root, home)
     expect(later.notices.length).toBe(1)
   })
