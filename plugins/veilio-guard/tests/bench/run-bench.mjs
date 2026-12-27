@@ -24,6 +24,10 @@
 //                       Copilot's debug log (its wire requests); the cost is
 //                       Copilot's AI credits. --model and --max-turns do not
 //                       apply to them.
+//                       codex-plain, codex-guard: `codex exec` with the
+//                       model of --codex-model, in its workspace-write
+//                       sandbox, on the developer's Codex sign-in and plan.
+//     --codex-model <id>  the model of the codex arms
 //     --copilot-model <id>  the model of the copilot arms, as `copilot --model`
 //                       takes it (default: gpt-6-luna). Always named: the model
 //                       decides which tools Copilot offers and what a run costs.
@@ -63,6 +67,7 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
+  statSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -77,9 +82,13 @@ import {
   RAW_READ_CALL,
   COPILOT_MODEL,
   copilotArgs,
+  codexArgs,
+  codexSession,
+  codexThread,
   copilotSession,
   deadlinePassed,
   guardRan,
+  isCodexArm,
   isCopilotArm,
   isTeamArm,
   leaksOf,
@@ -114,6 +123,7 @@ const { values: opt } = parseArgs({
     tasks: { type: 'string', default: join(HERE, 'tasks/veilio-oss.json') },
     model: { type: 'string', default: 'claude-sonnet-5-5' },
     'copilot-model': { type: 'string', default: COPILOT_MODEL },
+    'codex-model': { type: 'string', default: COPILOT_MODEL },
     reps: { type: 'string', default: '3' },
     arms: { type: 'string', default: DEFAULT_ARMS.join(',') },
     only: { type: 'string' },
@@ -414,10 +424,13 @@ async function session(task, arm, rep, outDir, member) {
     const prompt = spec.prompt.replaceAll('{test}', task.test)
     // Before the map is counted: the install indexes the project.
     const copilotHome = a.agent === 'copilot' ? copilotSetup(a, arm, dir, repo, base) : null
+    const codex = a.agent === 'codex' ? codexSetup(a, arm, dir, repo, base) : null
     const mapBefore = mapSize(repo)
     const { run, wallMs, s } = copilotHome
       ? await runCopilot(a, prompt, repo, copilotHome, base)
-      : await runClaude(a, prompt, repo, dir, base)
+      : codex
+        ? await runCodex(a, prompt, repo, codex, base)
+        : await runClaude(a, prompt, repo, dir, base)
     if (veilioFingerprint(DEV_VEILIO) !== DEV_VEILIO_PRINT)
       throw new Error(
         `${DEV_VEILIO} appeared during a wave with ${task.id} ${arm} #${rep} (any session of the wave may have written it): the run stops; look at it, remove it, then resume`
@@ -427,10 +440,10 @@ async function session(task, arm, rep, outDir, member) {
     // the same --out runs it again. A turn limit or a timeout is scored.
     if (sessionStops(run, s))
       throw new Error(
-        `${task.id} ${arm} #${rep} did not run to an answer (${run.error?.message ?? s.subtype}): see ${base}.err and ${base}.${copilotHome ? 'out' : 'jsonl'}`
+        `${task.id} ${arm} #${rep} did not run to an answer (${run.error?.message ?? s.subtype}): see ${base}.err and ${base}.${copilotHome || codex ? 'out' : 'jsonl'}`
       )
-    // A copilot-guard session the hooks never touched was not guarded.
-    if (arm === 'copilot-guard' && !guardRan(repo))
+    // A guarded session the hooks never touched was not guarded.
+    if ((arm === 'copilot-guard' || arm === 'codex-guard') && !guardRan(repo, a.agent))
       throw new Error(
         `${task.id} ${arm} #${rep}: the guard's hooks left no session file in .veilio/sessions, so the session was not guarded and is not scored: see ${base}.out and ${base}.log.gz`
       )
@@ -547,6 +560,63 @@ async function runCopilot(a, prompt, repo, home, base) {
   return { run, wallMs, s: copilotSession({ run, stdout, stderr, log, token: GH_TOKEN }) }
 }
 
+// On PATH, or the one the ChatGPT app brings.
+const CODEX =
+  ['codex', '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'].find(
+    (c) => spawnSync(c, ['--version']).status === 0
+  ) ?? 'codex'
+
+// The Codex session's own HOME and temporary folder, inside the session's
+// directory. codex-guard installs the guard into a CODEX_HOME there, and the
+// session is given the hooks it wrote: the developer's own stays as it is.
+function codexSetup(a, arm, dir, repo, base) {
+  const home = join(dir, 'home')
+  mkdirSync(home)
+  mkdirSync(join(dir, 'tmp'))
+  if (!a.guard) return { home, hooks: null }
+  const env = { ...sessionEnv(a, { home }), CODEX_HOME: join(home, 'codex') }
+  const r = spawnSync('node', [CLI, 'guard', 'install', '--agent', 'codex'], {
+    cwd: repo,
+    env,
+    encoding: 'utf8',
+    maxBuffer: 64 << 20,
+    timeout: 600_000,
+  })
+  writeFileSync(`${base}.install.log`, `${r.stdout ?? ''}${r.stderr ?? ''}`)
+  if (r.status !== 0)
+    throw new Error(
+      `${arm}: veilio guard install --agent codex failed, so the session was not run: see ${base}.install.log`
+    )
+  return { home, hooks: JSON.parse(readFileSync(join(home, 'codex', 'hooks.json'), 'utf8')).hooks }
+}
+
+async function runCodex(a, prompt, repo, { home, hooks }, base) {
+  rmSync(`${base}.timing`, { force: true })
+  const env = sessionEnv(a, { home, timing: `${base}.timing` })
+  const { run, wallMs } = await runAgent(
+    CODEX,
+    codexArgs(prompt, opt['codex-model'], repo, hooks),
+    { cwd: repo, env, out: `${base}.out`, err: `${base}.err`, timeoutMs: SESSION_MS }
+  )
+  const stdout = readFileSync(`${base}.out`, 'utf8')
+  // Codex's log of the session, and of each subagent, whose first line names
+  // the session as its own (packages/guard agent-version.ts).
+  const thread = codexThread(stdout)
+  const sessions = join(env.CODEX_HOME, 'sessions')
+  const logs = thread
+    ? readdirSync(sessions, { recursive: true })
+        .filter(
+          (f) =>
+            f.endsWith('.jsonl') &&
+            statSync(join(sessions, f)).mtimeMs > Date.now() - wallMs - 60_000
+        )
+        .map((f) => readFileSync(join(sessions, f), 'utf8'))
+        .filter((t) => t.slice(0, t.indexOf('\n')).includes(`"session_id":"${thread}"`))
+    : []
+  writeFileSync(`${base}.log.gz`, gzipSync(logs.join('\n')))
+  return { run, wallMs, s: codexSession({ run, stdout, logs }) }
+}
+
 // The planted bug's test, the diff and what reached the model: the same for
 // every agent.
 async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs }) {
@@ -591,7 +661,7 @@ async function score(task, arm, rep, member, repo, base, s, { mapBefore, wallMs 
     task: task.id,
     language: task.language ?? null,
     member: member ?? null,
-    agent: isCopilotArm(arm) ? 'copilot' : 'claude',
+    agent: isCopilotArm(arm) ? 'copilot' : isCodexArm(arm) ? 'codex' : 'claude',
     arm,
     rep,
     leakedNames,
@@ -666,7 +736,8 @@ const armArgsFor = (x) =>
   armArgs(x, { armPrompts: spec.armPrompts, mcpServer: MCP_SERVER, home: MEMBER_HOME })
 for (const x of arms) armArgsFor(x)
 if (
-  (arms.some((x) => ['guard-warm', 'mcp', 'cli', 'copilot-guard'].includes(x)) || TEAM) &&
+  (arms.some((x) => ['guard-warm', 'mcp', 'cli', 'copilot-guard', 'codex-guard'].includes(x)) ||
+    TEAM) &&
   !existsSync(CLI)
 )
   throw new Error(`${CLI} is missing: npm run build:packages first`)
@@ -693,6 +764,8 @@ if (!existsSync(join(outDir, 'meta.json')))
         date: new Date().toISOString(),
         model: opt.model,
         copilotModel: opt['copilot-model'],
+        codexModel: opt['codex-model'],
+        codex: arms.some(isCodexArm) ? version(`"${CODEX}" --version`) : null,
         claudeCode: version('claude --version'),
         copilot: copilotVersion(),
         node: process.version,

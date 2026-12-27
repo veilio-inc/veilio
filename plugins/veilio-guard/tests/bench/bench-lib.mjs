@@ -383,11 +383,14 @@ export function redactDeep(value, token) {
 export const pluginListed = (stdout) =>
   stdout.split('\n').some((l) => /(^|\s)veilio-guard(\s|$)/.test(l) && !/disabled/i.test(l))
 
-/** The guard's hooks ran in this project: they leave a Copilot session file
- *  (packages/guard session-state.ts: .veilio/sessions/copilot-<id>.json). */
-export function guardRan(repo) {
+/** The guard's hooks ran in this project: they leave a session file of the
+ *  agent's (packages/guard session-state.ts: .veilio/sessions/<agent>-<id>.json). */
+export function guardRan(repo, agent = 'copilot') {
   const dir = join(repo, '.veilio', 'sessions')
-  return existsSync(dir) && readdirSync(dir).some((f) => /^copilot-.+\.json$/.test(f))
+  return (
+    existsSync(dir) &&
+    readdirSync(dir).some((f) => f.startsWith(`${agent}-`) && f.endsWith('.json'))
+  )
 }
 
 /**
@@ -410,6 +413,113 @@ export async function runAgent(cmd, args, { cwd, env, out, err, timeoutMs }) {
   closeSync(outFd)
   closeSync(errFd)
   return { run: { ...run, timedOut }, wallMs: (run.endedAt ?? Date.now()) - started }
+}
+
+/**
+ * `codex exec` arguments for one headless session. `hooks`: what `veilio guard
+ * install --agent codex` wrote, given for this session only; nobody can trust
+ * them in `/hooks` here, so a guarded session bypasses that.
+ */
+export function codexArgs(prompt, model, repo, hooks) {
+  const toml = Object.entries(hooks ?? {}).flatMap(([event, groups]) => {
+    const { command, timeout } = groups[0].hooks[0]
+    return [
+      '-c',
+      `hooks.${event}=[{hooks=[{type="command",command=${JSON.stringify(command)},timeout=${timeout}}]}]`,
+    ]
+  })
+  return [
+    'exec',
+    '--json',
+    '--ignore-user-config',
+    '-s',
+    'workspace-write',
+    ...(hooks ? ['--dangerously-bypass-hook-trust', ...toml] : []),
+    '-m',
+    model,
+    '--effort',
+    'low',
+    '-C',
+    repo,
+    prompt,
+  ]
+}
+
+const jsonLines = (text) =>
+  text.split('\n').flatMap((l) => {
+    try {
+      return l ? [JSON.parse(l)] : []
+    } catch {
+      return []
+    }
+  })
+
+/** The thread `codex exec --json` ran, from its first event. */
+export const codexThread = (stdout) =>
+  jsonLines(stdout).find((l) => l.type === 'thread.started')?.thread_id ?? null
+
+/**
+ * One Codex session, in the fields readStream gives a Claude one, from its
+ * exit, its events and its own logs (`logs`: the session's, then its
+ * subagents'). Codex gives no price: a session's share of the plan's limit is
+ * `planUsed`, in percent at its end.
+ */
+export function codexSession({ run, stdout, logs }) {
+  const events = jsonLines(stdout)
+  const end = events.findLast((l) => l.type === 'turn.completed')
+  const final =
+    events.findLast((l) => l.type === 'item.completed' && l.item?.type === 'agent_message')?.item
+      .text ?? ''
+  const lines = logs.flatMap(jsonLines)
+  const counts = lines.filter((l) => l.payload?.type === 'token_count').map((l) => l.payload)
+  const w = copilotSent([
+    {
+      instructions: lines
+        .filter((l) => l.type === 'session_meta')
+        .map((l) => textOf(l.payload.base_instructions))
+        .join('\n'),
+      input: lines.filter((l) => l.type === 'response_item').map((l) => l.payload),
+    },
+  ])
+  const u = end?.usage
+  return {
+    subtype: run.timedOut
+      ? 'timeout'
+      : !u || !lines.length
+        ? 'no-result'
+        : run.status === 0
+          ? 'success'
+          : 'error',
+    isError: run.status !== 0 || Boolean(run.timedOut),
+    // One count per request to the model.
+    turns: counts.filter((c) => c.info).length,
+    durationMs: null,
+    costUsd: null,
+    planUsed:
+      counts.findLast((c) => c.rate_limits?.primary)?.rate_limits.primary.used_percent ?? null,
+    inputTokens: u ? u.input_tokens - u.cached_input_tokens : null,
+    cacheReadTokens: u?.cached_input_tokens ?? null,
+    cacheWriteTokens: u ? 0 : null,
+    outputTokens: u?.output_tokens ?? null,
+    reasoningTokens: u?.reasoning_output_tokens ?? null,
+    models: [
+      ...new Set(lines.filter((l) => l.type === 'turn_context').map((l) => l.payload.model)),
+    ],
+    toolCalls: w.toolCalls,
+    toolCallCount: Object.values(w.toolCalls).reduce((x, y) => x + y, 0),
+    permissionDenials: 0,
+    guardRefused: w.toolResults.filter((t) => /blocked by PreToolUse hook/.test(t)).length,
+    guardWithheld: w.toolResults.filter((t) => /Veilio (?:withheld|could not mask)/.test(t)).length,
+    rateLimited: 0,
+    finalHasPlaceholders: /__[A-Z]+__\d+/.test(final),
+    final: final.slice(-600),
+    sent: w.sent,
+    agentPrompt: w.agentPrompt,
+    plugins: [],
+    mcpServers: [],
+    mcpStatus: [],
+    rawReadCalls: [],
+  }
 }
 
 // A shell call that prints a source file whole, past the arm's own reading
@@ -541,13 +651,19 @@ export const ARM_ORDER = [
   'cli-team',
   'copilot-plain',
   'copilot-guard',
+  'codex-plain',
+  'codex-guard',
 ]
 
 /** An arm run with GitHub Copilot CLI instead of Claude Code (spec 069 T022). */
 export const isCopilotArm = (arm) => arm.startsWith('copilot-')
 
+/** An arm run with Codex (spec 069 T028). */
+export const isCodexArm = (arm) => arm.startsWith('codex-')
+
 /** The unguarded arm of the same agent: a Copilot arm is read against Copilot. */
-export const baselineOf = (arm) => (isCopilotArm(arm) ? 'copilot-plain' : 'plain')
+export const baselineOf = (arm) =>
+  isCopilotArm(arm) ? 'copilot-plain' : isCodexArm(arm) ? 'codex-plain' : 'plain'
 
 /** Timing of each guarded arm in `now` against the same arm in `before`
  *  (results.jsonl rows): its median wall time over its own plain arm's, and
@@ -631,6 +747,8 @@ const withoutRawReads = (extra) =>
  * - copilot-plain, copilot-guard: Copilot CLI with the same tools
  *   (COPILOT_TOOLS); copilot-guard has the guard installed into the
  *   session's own home by `veilio guard install --agent copilot`.
+ * - codex-plain, codex-guard: `codex exec` in its own sandbox; codex-guard has
+ *   the hooks `veilio guard install --agent codex` writes.
  * - mcp: no guard; code is read only through the Veilio MCP server's
  *   anonymize_file, and a fix goes back through `veilio restore`.
  * - cli: no guard; code is read only through `veilio scrub`, and a fix goes
@@ -685,6 +803,16 @@ export function armArgs(arm, { armPrompts = {}, mcpServer, home } = {}) {
       appendPrompt: null,
       veilioOnPath: false,
     }
+  if (isCodexArm(arm))
+    return {
+      agent: 'codex',
+      guard: arm === 'codex-guard',
+      allowed: 'the workspace-write sandbox',
+      disallowed: null,
+      mcpConfig: null,
+      appendPrompt: null,
+      veilioOnPath: false,
+    }
   return {
     agent: 'claude',
     guard: arm !== 'plain',
@@ -727,6 +855,23 @@ export function sessionEnv(a, { env = process.env, bin, home, token, timing }) {
       USERPROFILE: home,
       COPILOT_HOME: join(home, '.copilot'),
       GH_TOKEN: token,
+      VEILIO_PROJECT: '',
+      ...timed,
+    }
+  }
+  if (a.agent === 'codex') {
+    // Codex signs in from its own folder, so CODEX_HOME stays the developer's
+    // (codexArgs leaves its settings out); HOME is the session's, so ~/.veilio
+    // is. TMPDIR is beside it: the sandbox may write there, and must not be
+    // able to write the session's home, as it cannot write a real one.
+    if (!home) throw new Error('a Codex session needs its own home')
+    const e = Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('ORCA_')))
+    return {
+      ...e,
+      HOME: home,
+      USERPROFILE: home,
+      CODEX_HOME: env.CODEX_HOME || join(env.HOME, '.codex'),
+      TMPDIR: join(home, '..', 'tmp'),
       VEILIO_PROJECT: '',
       ...timed,
     }
