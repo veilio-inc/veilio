@@ -128,7 +128,13 @@ const isMain =
   (process.argv[1] !== undefined &&
     realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)))
 
-if (isMain) {
+if (isMain && process.argv[2] === 'mask') {
+  // Codex's masking filter (R14). It ends with 0 whatever happens: the exit
+  // code the agent sees is the command's.
+  const { runMask } = await import('./mask.ts')
+  await runMask(process.argv[3] ?? '', process.stdin, process.stdout)
+  process.exit(0)
+} else if (isMain) {
   const agent = process.argv[2] ?? ''
   const url = ADAPTERS[agent]
   if (!url) {
