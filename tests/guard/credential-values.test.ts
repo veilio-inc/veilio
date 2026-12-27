@@ -268,6 +268,11 @@ describe('applyMap: a lambda given as `key` is code', () => {
     ['x = sorted(a, key=lambda c: Winter2024(prod))', 'Winter2024'],
     ['x = sorted(a, key=lambda c: "hunter2wq9c")', 'hunter2wq9c'],
     ['x = sorted(a, key=lambda c: hunter-c-2wq9)', '2wq9'],
+    // Security review, 2026-12-27: no comma between the lambda and the credential.
+    ['x = f(a, key=lambda c: c.x or password="hunter2wq9")', 'hunter2wq9'],
+    ['x = f(a, key=lambda c: c.x or password=hunter2wq9)', 'hunter2wq9'],
+    ['x = f(a, key=lambda c: c.x) hunter2wq9', 'hunter2wq9'],
+    ['x = f(a, key=lambda c: c["hunter2wq9"])', 'hunter2wq9'],
     ['PASSWORD=lambda c: hunter2wq9', 'hunter2wq9'],
     ['key: lambda c: hunter2wq9', 'hunter2wq9'],
     ['password=lambda c: c.hunter2wq9', 'hunter2wq9'],

@@ -156,10 +156,12 @@ function longOption(word: string, ...names: string[]): boolean {
 
 // Flags of those commands that write a file or run a program (security
 // review), and shell syntax the chain split below does not see: a newline,
-// a lone &, a subshell, process substitution, a heredoc.
+// a lone &, a subshell, process substitution, a heredoc. Any white space but
+// space, tab and newline is part of a word to a shell, and to sed a gap
+// before the next command (security review, 2026-12-27): refused.
 const UNSAFE_FLAGS =
   /\s-(fprint\w*|fls)\b|\s(--pre|--pre-glob|--search-zip|-z)\b|\s--(output|ext-diff|textconv)\b|^git\s+-c\b|\s-c\s/
-const CONTROL = /\n|\r|(^|[^&])&([^&]|$)|[(){}]|<</
+const CONTROL = /\n|[^\S \t\n]|(^|[^&])&([^&]|$)|[(){}]|<</
 // Anything that could write, run code or rewrite the command line. sed is
 // judged by printsLines, as the program of its command.
 const WRITES_OR_RUNS =
@@ -187,7 +189,7 @@ export function shellWords(command: string): string[] | null {
     } else if (c === '\\' && i + 1 < command.length) {
       word += command[++i]
       started = true
-    } else if (/\s/.test(c)) {
+    } else if (c === ' ' || c === '\t' || c === '\n') {
       if (started) words.push(word)
       word = ''
       started = false
@@ -307,7 +309,7 @@ export function shellRefusal(command: string, afterCd = false): string | null {
   const lead = afterCd ? null : leadingCd(command)
   if (lead) return lead.rest.trim() === '' ? null : shellRefusal(lead.rest, true)
   // `2>&1` only as itself: `>&1out` writes a file.
-  const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
+  const c = command.replace(/\d?>&\d(?=[ \t\n]|$)/g, ' ')
   if (shellExpands(c))
     return (
       'a command that names a file by its placeholder may only read or test it: no variables, globs or other expansions' +
@@ -448,7 +450,7 @@ export function restoreRefusal(
   // what follows it is judged as any command, and a cd in it is refused.
   const lead = cdInside ? leadingCd(command) : null
   if (lead) return lead.rest.trim() === '' ? null : restoreRefusal(lead.rest, tool)
-  const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
+  const c = command.replace(/\d?>&\d(?=[ \t\n]|$)/g, ' ')
   const chain = splitChain(c)
   const parts = chain?.map((p) => shellWords(p)) ?? null
   if (chain === null || parts === null || parts.some((w) => w === null))

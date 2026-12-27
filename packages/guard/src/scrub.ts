@@ -934,8 +934,10 @@ type ValueSpan = ReturnType<typeof valueSpans>[number]
  *  run so a `KEY=value` line in a comment or a string is caught, also read
  *  code (`key=lambda c: ...`, `key = (a, b)`): such a value is no credential. */
 function keyedSpans(redacted: string, held: ReadonlySet<string>, code = false): ValueSpan[] {
-  return credentialsAmong(valueSpans(redacted)).filter(
-    (s) => !held.has(s.value) && !isSortKey(s, redacted) && !(code && readsAsCode(s, redacted))
+  // Before overlaps are settled, so a credential inside one is still found.
+  const spans = valueSpans(redacted).filter((s) => !isSortKey(s, redacted))
+  return credentialsAmong(spans).filter(
+    (s) => !held.has(s.value) && !(code && readsAsCode(s, redacted))
   )
 }
 
@@ -950,7 +952,8 @@ function isSortKey(span: ValueSpan, text: string): boolean {
   if (span.key === 'key' && /^lambda:?$/.test(span.value))
     return /^(?: [\w*, ]+)?:/.test(text.slice(span.start + 'lambda'.length, span.end + 200))
   const params = /[(,]\s*key=lambda ([\w*, ]+)$/.exec(span.key ?? '')?.[1]
-  if (!params) return false
+  // One term only: text after it on the line may be anything.
+  if (!params || /[\s'"`=;#]/.test(span.value)) return false
   const used =
     /^[([{-]*(?:([A-Za-z_]\w*)(?=[.[]|[),\]}]*$)|[A-Za-z_][\w.]*\(-?([A-Za-z_]\w*))/.exec(
       span.value
