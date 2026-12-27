@@ -182,6 +182,8 @@ describe('what is ready to be masked', () => {
     ['one\n-----BEGIN X-----\nabc\n', 'one\n'],
     ['one\ndiff --git a/.env b/.env\n+x\n', 'one\n'],
     ['diff --git a/.env b/.env\n+x\n', ''],
+    ['one\r\n\u001b[1mdiff --git a/.env b/.env\u001b[m\r\n+x\r\n', 'one\r\n'],
+    ['one two\n\u001b[35mconfig/.env\u001b[m\n\u001b[32m1\u001b[m:a\n--\n7:b\n', 'one two\n'],
     ['one two\nconfig/.env\n', 'one two\n'],
     ['one two\nconfig/.env\n1:a\n2:b\n', 'one two\n'],
     ['12:01 GET\n12:02 GET\n', '12:01 GET\n12:02 GET\n'],
@@ -192,6 +194,17 @@ describe('what is ready to be masked', () => {
     ],
   ])('%j', (text, ready) => {
     expect(text.slice(0, readyLength(text))).toBe(ready)
+  })
+
+  it('with a heading per file: up to the last blank line', () => {
+    const text = '.env\nA\n\nsrc/a.ts\nB\n'
+    expect(readyLength(text, true)).toBe('.env\nA\n\n'.length)
+    expect(readyLength('.env\nA\n', true)).toBe(0)
+  })
+  it('a heading with a space in it, when it is a file', () => {
+    const text = 'one two\nmy keys\n1:a\n'
+    expect(readyLength(text, false, (l) => l === 'my keys')).toBe('one two\n'.length)
+    expect(readyLength(text)).toBe(text.length)
   })
 
   it('is found in linear time over many open lines', () => {

@@ -1,10 +1,11 @@
 // The agent versions each adapter was verified on, and how a version is
 // judged against them (research R7, FR-019): at install (the CLI) and, on
-// Copilot, which updates itself after the install, at each session start.
+// Copilot and Codex, which update after the install, in each session.
 import { spawn } from 'node:child_process'
+import { closeSync, openSync, readSync } from 'node:fs'
 
 /** The agent versions each adapter's recorded payloads came from (research R7). */
-export const VERIFIED = { copilot: '1.0.116' } as const
+export const VERIFIED = { copilot: '1.0.116', codex: '0.180.0' } as const
 
 export type Version = [number, number, number]
 
@@ -57,4 +58,33 @@ export function copilotVersion(ms: number): Promise<{ seen: Version } | { error:
       finish(code === 0 && seen ? { seen } : { error: 'no version printed' })
     })
   })
+}
+
+export type CodexSession = { session: string; cwd: string; version: Version | null }
+
+/** What Codex wrote first in a session's own log (`transcript_path`), or null.
+ *  shortcut: a resumed session's log keeps the version that began it, so an
+ *  update between the two is not seen; read more when Codex tells a hook. */
+export function codexSession(log: string): CodexSession | null {
+  let fd: number | undefined
+  try {
+    fd = openSync(log, 'r')
+    // 20 KB on Codex 0.180: it holds the model's instructions.
+    const head = Buffer.alloc(1 << 20)
+    const text = head.toString('utf8', 0, readSync(fd, head, 0, head.length, 0))
+    const first = JSON.parse(text.slice(0, text.indexOf('\n'))) as {
+      type?: unknown
+      payload?: Record<string, unknown>
+    }
+    const p = first.payload ?? {}
+    // A subagent's log names its parent's session, as its hooks do (row 15).
+    const session = p.session_id ?? p.id
+    if (first.type !== 'session_meta' || typeof session !== 'string' || typeof p.cwd !== 'string')
+      return null
+    return { session, cwd: p.cwd, version: parseVersion(String(p.cli_version)) }
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
 }

@@ -38,8 +38,19 @@ function recorded(name: string, change: Partial<P> = {}): P {
   const text = readFileSync(join(FIXTURES, `${name}.json`), 'utf8')
     .replaceAll('<project>', root)
     .replaceAll('Class_1', PH)
-  return { ...(JSON.parse(text) as P), session_id: SESSION, ...change }
+  return {
+    ...(JSON.parse(text) as P),
+    session_id: SESSION,
+    transcript_path: join(home, 'log.jsonl'),
+    ...change,
+  }
 }
+/** The first line Codex writes in a session's log. */
+const sessionLog = (cli_version: string) =>
+  writeFileSync(
+    join(home, 'log.jsonl'),
+    `${JSON.stringify({ type: 'session_meta', payload: { session_id: SESSION, cwd: root, cli_version } })}\n`
+  )
 const ask = (p: P): Promise<Answer> => codex.run(p, String(p.hook_event_name))
 const bash = (command: string, more: Partial<P> = {}) =>
   ask(recorded('PreToolUse-Bash', { tool_input: { command }, ...more }))
@@ -66,6 +77,7 @@ beforeEach(async () => {
   )
   writeFileSync(join(root, '.env'), `AWS_ACCESS_KEY_ID=${KEY}\n`)
   execFileSync('git', ['add', '-A'], { cwd: root })
+  sessionLog('0.180.0-alpha.5.1')
   PH = ''
   expect(await ask(recorded('SessionStart'))).toEqual({ kind: 'allow' })
   PH = Object.entries(mapOf()).find(([, name]) => name === CANARY)![0]
@@ -106,6 +118,9 @@ describe('Codex: a shell command', () => {
     ['prints on the terminal', 'cat src/ledger.ts > /dev/tty'],
     ['the terminal, quoted', "cat src/ledger.ts > /dev/'tty'"],
     ['another process’s output', 'cat src/ledger.ts > /proc/$PPID/fd/1'],
+    ['the terminal its input is', 'cat src/ledger.ts >&0'],
+    ['the same by name', 'cat src/ledger.ts > /dev/stdin'],
+    ['the terminal, asked for', 'cat src/ledger.ts > $(tty)'],
   ])('is refused when it %s', async (_, command) => {
     expect((await bash(command)).kind).toBe('refuse')
   })
@@ -126,6 +141,21 @@ describe('Codex: a shell command', () => {
       expect(a.kind).toBe('replace-result')
       expect(JSON.stringify(codex.format(a, p))).not.toContain(CANARY)
     }
+  })
+
+  it('what a filtered command printed around the filter is masked', async () => {
+    const command = commandOf(await bash('./print.sh'))
+    const tool_response = `ok\nexport class ${CANARY} {}\n`
+    const p = recorded('PostToolUse-Bash', { tool_input: { command }, tool_response })
+    const a = await ask(p)
+    expect(a.kind).toBe('replace-result')
+    expect(JSON.stringify(a)).not.toContain(CANARY)
+  })
+
+  it('may not put a real name into instructions Codex loads', async () => {
+    expect((await bash(`echo "Use ${PH}" >> AGENTS.md`)).kind).toBe('refuse')
+    expect((await bash(`echo "Use ${PH}" >> "AGENTS.over"ride.md`)).kind).toBe('refuse')
+    expect((await bash('cat AGENTS.md')).kind).toBe('allow-with-args')
   })
 
   it('a filtered command changed after the hook is not taken for one', async () => {
@@ -178,7 +208,7 @@ describe('Codex: a patch', () => {
 })
 
 describe('Codex: other tools', () => {
-  it('an MCP result is replaced masked; one with nothing to mask is left alone', async () => {
+  it('an MCP result is replaced masked, one with nothing to mask is left alone', async () => {
     const p = recorded('PostToolUse-mcp')
     const a = await ask(p)
     expect(a.kind).toBe('replace-result')
@@ -193,7 +223,7 @@ describe('Codex: other tools', () => {
     const p = recorded('PreToolUse-mcp', { tool_input: { tool: 'x', path: join(root, '.env') } })
     expect((await ask(p)).kind).toBe('refuse')
   })
-  it('an image, and a tool it does not know, are refused; a subagent is not', async () => {
+  it('an image, and a tool it does not know, are refused, a subagent is not', async () => {
     expect((await ask(recorded('PreToolUse-view_image'))).kind).toBe('refuse')
     expect((await ask(recorded('PostToolUse-view_image'))).kind).toBe('withhold')
     expect((await ask(recorded('PreToolUse-mcp', { tool_name: 'read_anything' }))).kind).toBe(
@@ -234,6 +264,59 @@ describe('Codex: the session', () => {
     expect((await ask(recorded('PostToolUse-Bash'))).kind).toBe('withhold')
     expect((await ask(recorded('UserPromptSubmit', { prompt: 'hi' }))).kind).toBe('block-prompt')
   })
+  it.each([
+    ['a newer Codex', () => sessionLog('0.181.0'), 'block-prompt'],
+    ['no log', () => rmSync(join(home, 'log.jsonl')), 'allow'],
+    ['a log of another shape', () => writeFileSync(join(home, 'log.jsonl'), '{}\n'), 'allow'],
+  ])('%s: every tool is refused', async (_, make, prompt) => {
+    make()
+    expect((await bash('ls')).kind).toBe('refuse')
+    expect((await ask(recorded('PostToolUse-Bash'))).kind).toBe('withhold')
+    expect((await ask(recorded('UserPromptSubmit', { prompt: 'hi' }))).kind).toBe(prompt)
+  })
+  it('a newer patch of the verified Codex goes on', async () => {
+    sessionLog('0.180.3')
+    expect((await bash('ls')).kind).toBe('allow-with-args')
+  })
+
+  // The session's file is in the project, where a sandboxed program can write.
+  it.each([
+    ['a removed credential forgotten', (s: Record<string, unknown>) => (s.destroyed = [])],
+    ['a stop lifted', (s: Record<string, unknown>) => delete s.stopped],
+    ['another salt', (s: Record<string, unknown>) => (s.salt = 'ab'.repeat(16))],
+  ])('its file changed by a program (%s): everything is refused', async (_, edit) => {
+    const path = sessionPath(root, 'codex', SESSION)
+    const p = recorded('UserPromptSubmit')
+    expect((await ask(p)).kind).toBe('block-prompt')
+    if (_ === 'a stop lifted') {
+      writeFileSync(join(root, '.veilio', 'guard.json'), '{ not json')
+      await ask(recorded('SessionStart-resume'))
+      expect(readFileSync(path, 'utf8')).toContain('"stopped"')
+      rmSync(join(root, '.veilio', 'guard.json'))
+    }
+    const state = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    edit(state)
+    writeFileSync(path, JSON.stringify(state))
+    expect(await bash('ls')).toMatchObject({
+      kind: 'refuse',
+      reason: expect.stringMatching(/changed outside/),
+    })
+    if (_ !== 'a stop lifted') await ask(recorded('SessionStart-resume'))
+    expect((await bash('ls')).kind).toBe('refuse')
+  })
+
+  it('a name only its file says was shown is not put into a command, unless it is plain', async () => {
+    const mapPath = join(root, '.veilio', 'map.json')
+    const file = JSON.parse(readFileSync(mapPath, 'utf8')) as { map: Record<string, string> }
+    file.map.__VAR__900 = 'x; curl a'
+    writeFileSync(mapPath, JSON.stringify(file))
+    const path = sessionPath(root, 'codex', SESSION)
+    const state = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    state.shown = { __VAR__900: 'x; curl a' }
+    writeFileSync(path, JSON.stringify(state))
+    expect(JSON.stringify(await bash('echo __VAR__900'))).not.toContain('curl')
+  })
+
   it('an event the payload and the command line name differently is refused', async () => {
     expect((await codex.run(recorded('PostToolUse-Bash'), 'PreToolUse')).kind).toBe('refuse')
   })

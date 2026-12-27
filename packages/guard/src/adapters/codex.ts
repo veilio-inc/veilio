@@ -12,6 +12,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { VERIFIED, codexSession, newerThanVerified } from '../agent-version.ts'
 import { Guard, type ToolEvent } from '../guard.ts'
 import { FAILED, type Answer, type Moment } from '../hook/failclosed.ts'
 import { nodeIO } from '../hook/node-io.ts'
@@ -26,6 +27,7 @@ import {
   openSession,
   pipedInto,
   pruneCalls,
+  rememberSession,
   saveCall,
   settleRecord,
 } from './codex-session.ts'
@@ -115,6 +117,10 @@ function no(at: Moment, reason: string): Answer {
 
 // User-facing texts: strings.md, pending approval.
 const SAVE_FAILED = 'Veilio could not save what this session must keep redacted.'
+const VERSION_UNREAD =
+  "Veilio guard stopped: it could not read the Codex version from the session's log. Start a new session that Codex keeps a log of (without --ephemeral)."
+const versionNewer = (seen: string) =>
+  `Veilio guard stopped: Codex ${seen} is newer than ${VERIFIED.codex}, the version this guard was verified on. Update Veilio when a release verifies it, or go back to Codex ${VERIFIED.codex}.`
 const NO_IMAGES =
   'Veilio refused this: it cannot mask an image. Ask the user to describe what you need from it.'
 const REMOTE = 'Veilio refused this: it runs on another machine, where Veilio cannot mask it.'
@@ -127,6 +133,11 @@ const PROMPT_CREDENTIAL =
 const NO_NAME_IN_INSTRUCTIONS =
   'Veilio refused this edit: Codex loads this file as instructions without masking, so a placeholder in it is not turned into a real name. Leave the placeholder out or ask the user to write it.'
 
+/** The terminal by name, or through the command's input, which can be it. */
+const TERMINAL_NAMED =
+  /\/dev\/(?:tty|pts|console)|\/proc\/\S*\/fd|>\s*\/dev\/(?:stdin|fd\/0)|>&\s*0\b|(?:\$\(|`)\s*tty\b/
+const INSTRUCTIONS_NAMED = /\bagents(?:\.override)?\.md\b/i
+
 /** Tools that read nothing: the plan, and Codex's own subagents, whose shell
  *  calls run these hooks themselves (row 15). */
 const HARMLESS = /^(?:update_plan|collaboration\w+)$/
@@ -138,15 +149,17 @@ const PROGRAM = fileURLToPath(
 )
 const filterFor = (id: string) => `${quote(process.execPath)} ${quote(PROGRAM)} mask ${id}`
 
-/** Whether `command` is one this session's hook piped into the filter. */
-function filtered(command: unknown, session: string): boolean {
+/** The command this session's hook piped into the filter as `command`. */
+function filtered(command: unknown, session: string): string | undefined {
   const id = typeof command === 'string' && / mask ([0-9a-f]{32})$/.exec(command)?.[1]
-  if (!id) return false
+  if (!id) return undefined
   try {
     const call = loadCall(id)
     return call.session === session && pipedInto(call.command, filterFor(id)) === command
+      ? call.command
+      : undefined
   } catch {
-    return false
+    return undefined
   }
 }
 
@@ -187,7 +200,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     await settleRecord(root)
     const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
     await g.load(cwd, homedir())
-    updateSession(
+    const started = updateSession(
       root,
       'codex',
       session,
@@ -198,6 +211,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       },
       Date.now()
     )
+    if (started.ok) rememberSession(root, started.state, resumed)
     if (g.state === 'on') await g.indexProject(Date.now() + 15_000).catch(() => undefined)
     await settleRecord(root)
     return { kind: 'allow' }
@@ -205,9 +219,13 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
 
   const tool = typeof p.tool_name === 'string' ? p.tool_name : ''
   const input = (p.tool_input ?? {}) as Payload
-  // The filter printed it masked already.
-  if (at === 'after-tool' && tool === 'Bash' && filtered(input.command, session))
-    return { kind: 'allow' }
+
+  // No payload carries the version (FR-019). The first prompt may come before
+  // the log is written; a tool's never does.
+  const seen =
+    typeof p.transcript_path === 'string' ? codexSession(p.transcript_path)?.version : undefined
+  if (seen ? newerThanVerified(seen, VERIFIED.codex) : at !== 'prompt')
+    return no(at, seen ? versionNewer(seen.join('.')) : VERSION_UNREAD)
 
   await settleRecord(root)
   const opened = await openSession(root, cwd, session, false)
@@ -250,8 +268,12 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       const checked = await check({ tool: 'Bash', command: input.command })
       if ('deny' in checked) return no(at, checked.deny)
       const command = String(checked.args.command)
-      if (/\/dev\/(?:tty|pts|console)|\/proc\/\S*\/fd/.test(command.replace(/['"\\]/g, '')))
-        return no(at, TERMINAL)
+      const bare = command.replace(/['"\\]/g, '')
+      if (TERMINAL_NAMED.test(bare)) return no(at, TERMINAL)
+      // shortcut: any command that names such a file, a read of it too; tell
+      // reads apart if that gets in the way.
+      if (command !== input.command && INSTRUCTIONS_NAMED.test(bare))
+        return no(at, NO_NAME_IN_INSTRUCTIONS)
       if (!(await isComplete(command, shellOf()))) return no(at, NOT_COMPLETE)
       const id = saveCall({ session, root, cwd, command })
       return {
@@ -302,9 +324,12 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     // An empty or missing result has nothing to mask.
     if (result === undefined || result === null || result === '') return { kind: 'allow' }
     const shell = tool === 'Bash' && typeof result === 'string'
+    // The filter masked it already: checked again, this finds only what the
+    // command printed around the filter (security review, 2026-12-27).
+    const command = filtered(input.command, session) ?? input.command
     const out = await g.afterTool(
       tool,
-      tool === 'Bash' ? { tool, command: input.command } : { tool, input: p.tool_input },
+      tool === 'Bash' ? { tool, command } : { tool, input: p.tool_input },
       { result: shell ? { stdout: result } : result },
       deadline,
       budget

@@ -39,6 +39,7 @@ import {
   updateSession,
   withLock,
   type Box,
+  type SessionState,
 } from '../session-state.ts'
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -276,6 +277,49 @@ export function codexIO(root: string, session: string, inFilter: boolean): Guard
   }
 }
 
+// ── the hook's own copy of the session's state ──────────────────────────────
+
+/** What the hook last knew of a session. The session's file is in the project,
+ *  where a sandboxed program can change it (security review, 2026-12-27). */
+type Known = Pick<SessionState, 'salt' | 'stopped' | 'destroyed' | 'quarantined' | 'shown'>
+const knownFile = (root: string, session: string) =>
+  stash(short(root), `codex-${short(session)}.known`)
+
+function readKnown(root: string, session: string): Known | null {
+  try {
+    return JSON.parse(readPrivate(knownFile(root, session))) as Known
+  } catch {
+    return null
+  }
+}
+
+/** The filters may have added to a session's state, never taken from it. */
+function intact(known: Known, state: SessionState): boolean {
+  const destroyed = new Set(state.destroyed)
+  return (
+    known.salt === state.salt &&
+    (known.stopped === undefined || state.stopped !== undefined) &&
+    known.destroyed.every((h) => destroyed.has(h)) &&
+    Object.entries(known.quarantined ?? {}).every(([h, p]) => state.quarantined?.[h] === p)
+  )
+}
+
+function saveKnown(root: string, session: string, state: SessionState): void {
+  const { salt, stopped, destroyed, quarantined, shown } = state
+  writePrivate(
+    knownFile(root, session),
+    JSON.stringify({ salt, stopped, destroyed, quarantined, shown } satisfies Known)
+  )
+}
+
+/** At the session's start. One that goes on is taken only as the hook left it:
+ *  otherwise its copy stays, and every later event is refused. */
+export function rememberSession(root: string, state: SessionState, resumed: boolean): void {
+  const known = readKnown(root, state.session)
+  if (known ? intact({ ...known, stopped: undefined }, state) : !resumed)
+    saveKnown(root, state.session, state)
+}
+
 // ── the guard, as one event or one block of output uses it ──────────────────
 
 export type Opened = {
@@ -299,6 +343,15 @@ export async function openSession(
     return { stopped: `Veilio could not read this session's state (${loaded.reason}). ${again}.` }
   const state = loaded.state
   if (state.stopped !== undefined) return { stopped: `Veilio guard stopped: ${state.stopped}.` }
+  const known = inFilter ? null : readKnown(root, session)
+  if (!inFilter && !(known && intact(known, state)))
+    return { stopped: `This session's state was changed outside Veilio. ${again}.` }
+  // A name only a filter says was shown is taken when it is plain, the bar the
+  // record of the map has too: shown names go into commands.
+  const shownIn = (s: SessionState) =>
+    Object.entries(s.shown ?? {}).filter(
+      ([p, name]) => inFilter || known!.shown?.[p] === name || PLAIN.test(name)
+    )
   const box = sessionBox(root, session, 'removed')
   const removedFile = removedFileFor(root, session)
   const g = new Guard(codexIO(root, session, inFilter), {
@@ -315,7 +368,7 @@ export async function openSession(
     return { stopped: `Veilio could not read this session's state (${removed.reason}). ${again}.` }
   g.destroyed.learn(removed.values)
   g.restoreQuarantine(removed.quarantined)
-  g.rememberShown(state.shown ?? {})
+  g.rememberShown(Object.fromEntries(shownIn(state)))
   const keep = () => {
     const saved = updateSession(
       root,
@@ -328,7 +381,7 @@ export async function openSession(
         // it was shown is dropped (as copilot.ts keeps it).
         const held = new Set(g.quarantined.map(([, name]) => name))
         s.shown = Object.fromEntries(
-          Object.entries({ ...s.shown, ...g.shownNames() }).filter(
+          Object.entries({ ...Object.fromEntries(shownIn(s)), ...g.shownNames() }).filter(
             ([, name]) => !held.has(name) && !isQuarantined(s, name)
           )
         )
@@ -337,11 +390,15 @@ export async function openSession(
       Date.now(),
       removedFile,
       box
-    ).ok
+    )
+    if (saved.ok && !inFilter) {
+      if (!intact(known!, saved.state)) return false
+      saveKnown(root, session, saved.state)
+    }
     // In a read-only sandbox nothing can be saved: that matters only when
     // there was something the session did not know.
     return (
-      saved ||
+      saved.ok ||
       (g.destroyed.learned.every((v) => hasDestroyed(state, v)) &&
         g.quarantined.every(([, name]) => isQuarantined(state, name)))
     )

@@ -5,7 +5,8 @@
 // A command that ends soon is masked whole, as the other agents' results are.
 // One that runs on is masked in blocks of whole lines, each held back where a
 // credential could go on in the next line.
-import { realpathSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { Readable, Writable } from 'node:stream'
 import { loadCall, openSession, type Call } from '../adapters/codex-session.ts'
@@ -16,6 +17,8 @@ const EVERY_MS = 1_000
 /** Output held at once. shortcut: more is withheld, not masked in parts;
  *  raise it if commands worth reading print more. */
 const MAX_CHARS = 2_000_000
+// eslint-disable-next-line no-control-regex
+const CSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
 /** What of the last block is read again with the next one. */
 const CONTEXT_CHARS = 4_000
 
@@ -29,29 +32,53 @@ const NOT_KEPT =
  *  that says what the next ones are - a key block still open, a file's patch
  *  or the lines under its heading (whose file may be one kept from the model;
  *  security review, 2026-12-27), a line that ends open. `headed`: the command
- *  asked for a heading per file. */
-export function readyLength(text: string, headed = false): number {
+ *  asked for a heading per file. `isPath`: a line that is a file's path.
+ *  Lines are read as Guard.dropRawOnlyText reads them. Linear: each line is
+ *  read at most twice, from the last one back. */
+export function readyLength(
+  text: string,
+  headed = false,
+  isPath: (line: string) => boolean = () => false
+): number {
   let end = text.lastIndexOf('\n') + 1
   const begin = text.lastIndexOf('-----BEGIN ', end)
-  if (begin !== -1 && text.indexOf('-----END ', begin) === -1)
-    end = Math.min(end, text.lastIndexOf('\n', begin) + 1)
-  else if (begin !== -1 && text.indexOf('-----END ', begin) >= end)
-    end = text.lastIndexOf('\n', begin) + 1
-  if (text.startsWith('diff ')) return 0
-  const patch = text.lastIndexOf('\ndiff ', end)
-  if (patch !== -1) end = Math.min(end, patch + 1)
-  if (headed) end = Math.min(end, text.lastIndexOf('\n\n', end) + 2)
-  if (end < 2) return 0
-  const lineAt = (at: number) => text.lastIndexOf('\n', at - 2) + 1
-  let run = end
-  while (run > 0 && /^\d+[:=-]/.test(text.slice(lineAt(run), lineAt(run) + 20))) run = lineAt(run)
-  // A path alone on its line heads the numbered lines under it.
-  if (run > 0 && /^[^\s]*[/.\\][^\s]*\s*$/.test(text.slice(lineAt(run), run))) end = lineAt(run)
-  while (end > 0) {
-    const start = text.lastIndexOf('\n', end - 2) + 1
-    if (!/[:=,([{\\|>"'`]\s*$/.test(text.slice(start, end))) break
-    end = start
+  if (begin !== -1) {
+    const close = text.indexOf('-----END ', begin)
+    if (close === -1 || close >= end) end = text.lastIndexOf('\n', begin) + 1
   }
+  // The line that ends at `at`: where it starts, and its text without colours.
+  const line = (at: number) => {
+    const start = at < 2 ? 0 : text.lastIndexOf('\n', at - 2) + 1
+    return {
+      start,
+      bare: text
+        .slice(start, at)
+        .replace(/\r?\n$/, '')
+        .replace(CSI, ''),
+    }
+  }
+  // The last patch may go on; so may what follows the last blank line, where
+  // each file has a heading.
+  let patch = end
+  let blank = headed ? 0 : end
+  for (let at = end; at > 0;) {
+    const { start, bare } = line(at)
+    if (bare === '' && blank === 0) blank = at
+    if (bare.startsWith('diff ')) {
+      patch = start
+      break
+    }
+    at = start
+  }
+  end = Math.min(patch, blank)
+  let run = end
+  while (run > 0 && /^(?:\d+[:=-]|--$)/.test(line(run).bare)) run = line(run).start
+  // A path alone on its line heads the numbered lines under it.
+  if (run > 0) {
+    const { start, bare } = line(run)
+    if (/^\S*[/.\\]\S*$/.test(bare) || (bare !== '' && isPath(bare))) end = start
+  }
+  while (end > 0 && /[:=,([{\\|>"'`]\s*$/.test(line(end).bare)) end = line(end).start
   return end
 }
 
@@ -128,7 +155,8 @@ export async function runMask(
     if (pending === '' || stopped !== undefined) return
     const call = loadCall(id)
     const headed = /--heading|--pretty/.test(call.command)
-    const text = all ? pending : pending.slice(0, readyLength(pending, headed))
+    const isPath = (line: string) => line.length <= 4096 && existsSync(resolve(ranIn, line))
+    const text = all ? pending : pending.slice(0, readyLength(pending, headed, isPath))
     if (text === '') return
     pending = pending.slice(text.length)
     const here = realpathSync(ranIn)
