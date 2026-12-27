@@ -133,9 +133,10 @@ const PROMPT_CREDENTIAL =
 const NO_NAME_IN_INSTRUCTIONS =
   'Veilio refused this edit: Codex loads this file as instructions without masking, so a placeholder in it is not turned into a real name. Leave the placeholder out or ask the user to write it.'
 
-/** The terminal by name, or through the command's input, which can be it. */
+/** The terminal by name, or through the command's input, which can be it. A
+ *  name put together as the command runs is not seen (COVERAGE.md). */
 const TERMINAL_NAMED =
-  /\/dev\/(?:tty|pts|console)|\/proc\/\S*\/fd|>\s*\/dev\/(?:stdin|fd\/0)|>&\s*0\b|(?:\$\(|`)\s*tty\b/
+  /\/dev\/(?:tty|pts|console|stdin\b|fd\/0\b)|\/proc\/\S*\/fd|[<>]&\s*0\b|(?:\$\(|`)\s*tty\b/
 const INSTRUCTIONS_NAMED = /\bagents(?:\.override)?\.md\b/i
 
 /** Tools that read nothing: the plan, and Codex's own subagents, whose shell
@@ -250,14 +251,15 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     if (at === 'prompt') {
       if (unknownTextField(p, PROMPT_FIELDS) !== undefined || typeof p.prompt !== 'string')
         return no(at, FAILED)
-      const prompt = p.prompt
-      g.learnTogether([prompt])
-      return g.destroyed.values.some((v) => prompt.includes(v)) || g.destroyed.reshaped(prompt)
-        ? no(at, PROMPT_CREDENTIAL)
-        : { kind: 'allow' }
+      return holdsCredential(p.prompt) ? no(at, PROMPT_CREDENTIAL) : { kind: 'allow' }
     }
     if (unknownTextField(p, TOOL_FIELDS) !== undefined || tool === '') return no(at, FAILED)
     return at === 'before-tool' ? before() : after()
+  }
+
+  function holdsCredential(text: string): boolean {
+    g.learnTogether([text])
+    return g.destroyed.values.some((v) => text.includes(v)) || g.destroyed.reshaped(text)
   }
 
   async function before(): Promise<Answer> {
@@ -269,7 +271,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       if ('deny' in checked) return no(at, checked.deny)
       const command = String(checked.args.command)
       const bare = command.replace(/['"\\]/g, '')
-      if (TERMINAL_NAMED.test(bare)) return no(at, TERMINAL)
+      if (TERMINAL_NAMED.test(bare.replace(/\/(?:\.?\/)+/g, '/'))) return no(at, TERMINAL)
       // shortcut: any command that names such a file, a read of it too; tell
       // reads apart if that gets in the way.
       if (command !== input.command && INSTRUCTIONS_NAMED.test(bare))
@@ -323,6 +325,14 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     if (tool === 'view_image') return no(at, NO_IMAGES)
     // An empty or missing result has nothing to mask.
     if (result === undefined || result === null || result === '') return { kind: 'allow' }
+    // Codex's own words and the names the model gave its subagents: masked only
+    // when something the session must not show is in them. Linear.
+    if (HARMLESS.test(tool)) {
+      const text = JSON.stringify(result)
+      const names = new Set(Object.values(g.map))
+      const known = (text.match(/[\p{L}\p{N}_$]+/gu) ?? []).some((word) => names.has(word))
+      if (!known && !holdsCredential(text)) return { kind: 'allow' }
+    }
     const shell = tool === 'Bash' && typeof result === 'string'
     // The filter masked it already: checked again, this finds only what the
     // command printed around the filter (security review, 2026-12-27).

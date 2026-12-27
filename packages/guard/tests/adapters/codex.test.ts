@@ -120,6 +120,9 @@ describe('Codex: a shell command', () => {
     ['another process’s output', 'cat src/ledger.ts > /proc/$PPID/fd/1'],
     ['the terminal its input is', 'cat src/ledger.ts >&0'],
     ['the same by name', 'cat src/ledger.ts > /dev/stdin'],
+    ['the same, given to a program', 'cat src/ledger.ts | tee /dev/stdin'],
+    ['its input opened as its output', 'cat src/ledger.ts 1<&0'],
+    ['the terminal, spelled with more slashes', 'cat src/ledger.ts > /dev/.//tty'],
     ['the terminal, asked for', 'cat src/ledger.ts > $(tty)'],
   ])('is refused when it %s', async (_, command) => {
     expect((await bash(command)).kind).toBe('refuse')
@@ -230,6 +233,25 @@ describe('Codex: other tools', () => {
       'refuse'
     )
     expect((await ask(recorded('PreToolUse-spawn_agent'))).kind).toBe('allow')
+  })
+})
+
+describe('Codex: its own subagent tools', () => {
+  // Live run of 2026-12-27: their field names came back as placeholders.
+  const result = (tool_response: unknown) =>
+    ask(recorded('PostToolUse-spawn_agent', { tool_response }))
+  it('their result, which the model itself named, is left as it is', async () => {
+    expect(await result('{"task_name":"/root/read_ledger_class"}')).toEqual({ kind: 'allow' })
+    expect(await result({ message: 'Wait completed.', timed_out: false })).toEqual({
+      kind: 'allow',
+    })
+  })
+  it('one that holds a name the map masks, or a credential, is masked', async () => {
+    for (const text of [`found ${CANARY}`, `key ${KEY}`]) {
+      const a = await result({ message: text })
+      expect(a.kind).toBe('replace-result')
+      expect(JSON.stringify(a)).not.toMatch(new RegExp(`${CANARY}|${KEY}`))
+    }
   })
 })
 
