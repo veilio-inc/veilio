@@ -2351,7 +2351,9 @@ const PS_ESCAPES: Readonly<Record<string, string>> = {
   t: '\t',
   v: '\v',
 }
-const PS_END = /[ \t\r\n;|&(){}'"`$<>,]/
+// PowerShell splits at any white space, U+00A0 and form feed included; bash and
+// zsh do not (shellWords).
+const PS_END = /[\s;|&(){}'"`$<>,]/
 const PS_KEYWORD =
   /^(?:if|foreach|for|while|do|switch|try|function|filter|param|class|enum|data|trap)(?=[ \t\r\n({]|$)/i
 const lit = (text: string, quoted: boolean): Part => ({ kind: 'lit', text, quoted })
@@ -2376,7 +2378,7 @@ class PsReader {
     const s = this.s
     for (;;) {
       const c = s[this.i]
-      if (c === ' ' || c === '\t' || c === '\r' || (newlines && c === '\n')) this.i++
+      if (c !== undefined && /\s/.test(c) && (newlines || c !== '\n')) this.i++
       else if (c === '`' && s[this.i + 1] === '\n') this.i += 2
       else if (c === '`' && s[this.i + 1] === '\r' && s[this.i + 2] === '\n') this.i += 3
       else if (s.startsWith('<#', this.i)) {

@@ -280,3 +280,21 @@ describe('applyMap: a lambda given as `key` is code', () => {
     expect(applyMap(line, {})).not.toContain(secret)
   })
 })
+
+// Security review, 2026-12-27: a value read as code may hold a credential.
+it.each([
+  'token: login({ password: "sunshine" })',
+  'key: fmt(password="sunshine")',
+  'token: best = login(password="sunshine")',
+  'token: login(c.id, secret=sunshine)',
+  'x = f(a, key=lambda c: login(c, password="sunshine"))',
+])('in code, a credential inside a call still goes: %s', (line) => {
+  expect(applyMap(line, {}, undefined, { code: true })).not.toContain('sunshine')
+})
+
+it.each(['key = (slip.length_m, slip.slip_id)', 'key: getKey(user.id)', 'best = (key, slip)'])(
+  'in code, a value that is code stays: %s',
+  (line) => {
+    expect(applyMap(line, {}, undefined, { code: true })).toBe(line)
+  }
+)

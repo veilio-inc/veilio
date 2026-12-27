@@ -125,7 +125,10 @@ const CD_PROGRAMS = new Set(['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push
  *  `&&`, `||`, `;`, `|`, a lone `&` or a newline, or inside a subshell. */
 export function cdTargets(command: string): string[] {
   const targets: string[] = []
-  for (const piece of command.split(/\r?\n|(?<!&)&(?!&)/)) {
+  // PowerShell splits words at any white space, bash only at space and tab: read
+  // as PowerShell does, which finds a cd in more commands.
+  const spaced = command.replace(/[^\S\r\n]/g, ' ')
+  for (const piece of spaced.split(/\r?\n|(?<!&)&(?!&)/)) {
     const chain = splitChain(piece)
     const parts = chain ? chain.map((p) => shellWords(p)) : [piece.split(/\s+/)]
     for (const raw of parts) {

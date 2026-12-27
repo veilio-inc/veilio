@@ -934,11 +934,21 @@ type ValueSpan = ReturnType<typeof valueSpans>[number]
  *  run so a `KEY=value` line in a comment or a string is caught, also read
  *  code (`key=lambda c: ...`, `key = (a, b)`): such a value is no credential. */
 function keyedSpans(redacted: string, held: ReadonlySet<string>, code = false): ValueSpan[] {
-  // Before overlaps are settled, so a credential inside one is still found.
-  const spans = valueSpans(redacted).filter((s) => !isSortKey(s, redacted))
-  return credentialsAmong(spans).filter(
-    (s) => !held.has(s.value) && !(code && readsAsCode(s, redacted))
-  )
+  // As credentialsAmong settles overlaps, in one pass over spans in order of
+  // start, but a value that is code hides only other readings of itself, never
+  // a credential inside it (`token: login({ password: "..." })`; security
+  // review, 2026-12-27).
+  const out: ValueSpan[] = []
+  let from = 0
+  for (const s of valueSpans(redacted)) {
+    if (!s.credential || s.start < from || isSortKey(s, redacted)) continue
+    if (code && readsAsCode(s, redacted)) from = s.start + 1
+    else {
+      from = s.end
+      if (!held.has(s.value)) out.push(s)
+    }
+  }
+  return out
 }
 
 /** Python's `key=lambda c: (-c.size, c.name)`, code in any text (a search's

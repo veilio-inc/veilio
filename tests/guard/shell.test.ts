@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   GIT_WITH_NO_PATH,
+  parseShell,
   restoreRefusal,
   shellExpands,
   shellRefusal,
@@ -596,6 +597,14 @@ describe('white space a shell does not split at', () => {
       expect(restoreRefusal(command, 'Bash')).not.toBeNull()
       expect(shellRefusal(command)).not.toBeNull()
     }
+  })
+
+  it.each(['\u00a0', '\f', '\v'])('is a word break to PowerShell: %j', (space) => {
+    expect(parseShell(`sl${space}secrets`, 'ps')).toMatchObject({
+      list: {
+        items: [{ node: { stages: [{ words: [{ literal: 'sl' }, { literal: 'secrets' }] }] } }],
+      },
+    })
   })
 
   it('stays in its word', () => {
