@@ -546,3 +546,39 @@ describe('restoreRefusal: the runners the benchmark needed (spec 078 review roun
     expect(restoreRefusal(command, 'Bash')).not.toBeNull()
   })
 })
+
+// Codex bench, 2026-12-27: the most frequent refusal was `sed` given only a
+// range of lines to print. That form reads; every other form of sed is refused.
+describe('sed that prints a range of lines', () => {
+  it.each([
+    "sed -n '1,240p' src/__PKG__16.ts",
+    'sed -n 12p src/__PKG__16.ts',
+    "sed -n '30,$p' src/__PKG__16.ts",
+    "cat src/__PKG__16.ts; sed -n '30,48p' src/__PKG__17.ts",
+    "cat src/__PKG__16.ts | sed -n '1,9p'",
+  ])('is a reader: %s', (command) => {
+    expect(restoreRefusal(command, 'Bash')).toBeNull()
+    expect(shellRefusal(command)).toBeNull()
+  })
+
+  it.each([
+    "sed -n '1,9p' -i src/__PKG__16.ts",
+    "sed -n '1,9p' --in-place src/__PKG__16.ts",
+    "sed -n '1,9p' src/__PKG__16.ts -e '1e id'",
+    "sed -n '1,9p' src/__PKG__16.ts --expression=1eid",
+    "sed -n -i '1,9p' src/__PKG__16.ts",
+    "sed -ni '1,9p' src/__PKG__16.ts",
+    "sed -n '1,9p;w out' src/__PKG__16.ts",
+    "sed -n '1,9w out' src/__PKG__16.ts",
+    "sed -n '1e id' src/__PKG__16.ts",
+    "sed -n 's/a/b/p' src/__PKG__16.ts",
+    "sed -n '/x/p' src/__PKG__16.ts",
+    "sed '1,9p' src/__PKG__16.ts",
+    "sed -n '1,9p' src/__PKG__16.ts > out",
+    'sed -n -f x.sed src/__PKG__16.ts',
+    'sed',
+  ])('is refused in any other form: %s', (command) => {
+    expect(restoreRefusal(command, 'Bash')).not.toBeNull()
+    expect(shellRefusal(command)).not.toBeNull()
+  })
+})

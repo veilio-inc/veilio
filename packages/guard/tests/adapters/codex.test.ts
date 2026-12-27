@@ -113,6 +113,7 @@ describe('Codex: a shell command', () => {
 
   it.each([
     ['a file kept from the model', 'cat .env'],
+    ['lines of one', "sed -n '1,80p' .env"],
     ['closes the braces around it', `echo a; } ; echo ${CANARY}; {`],
     ['does not end', 'echo "a'],
     ['prints on the terminal', 'cat src/ledger.ts > /dev/tty'],

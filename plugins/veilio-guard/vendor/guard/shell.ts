@@ -122,10 +122,22 @@ function onlyAllowed(
   return true
 }
 
+/** Whether sed's words only print a range of lines (`sed -n '1,240p' f`): that
+ *  one script, then files. GNU sed takes options after the files too, so no
+ *  later word may be one. */
+function printsLines(words: readonly string[]): boolean {
+  return (
+    words[1] === '-n' &&
+    /^\d+(,(\d+|\$))?p$/.test(words[2] ?? '') &&
+    words.slice(3).every((w) => !w.startsWith('-'))
+  )
+}
+
 /** Whether a command's words are a reader, or a test runner given only the
  *  options on its allow-list. */
 function readsOrTests(words: readonly string[]): boolean {
   if (READERS.has(words[0] ?? '')) return true
+  if (words[0] === 'sed') return printsLines(words)
   if (words[0] === 'mvn') return mavenTest(words.slice(1))
   for (const [start, allowed, positional] of RUNNERS)
     if (start.every((w, i) => words[i] === w))
@@ -148,9 +160,10 @@ function longOption(word: string, ...names: string[]): boolean {
 const UNSAFE_FLAGS =
   /\s-(fprint\w*|fls)\b|\s(--pre|--pre-glob|--search-zip|-z)\b|\s--(output|ext-diff|textconv)\b|^git\s+-c\b|\s-c\s/
 const CONTROL = /\n|\r|(^|[^&])&([^&]|$)|[(){}]|<</
-// Anything that could write, run code or rewrite the command line.
+// Anything that could write, run code or rewrite the command line. sed is
+// judged by printsLines, as the program of its command.
 const WRITES_OR_RUNS =
-  /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(sed|awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
+  /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
 
 /** A command's words as the shell passes them: quotes and backslashes
  *  removed, so a quoted flag is judged as the program will see it (security
