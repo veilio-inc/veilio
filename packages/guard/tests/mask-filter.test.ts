@@ -97,6 +97,15 @@ describe('the filter', () => {
     expect(f.text()).toMatch(/last line$/)
   })
 
+  it('in several files’ output a sort key is code, a password beside it is not', async () => {
+    const f = filter(saveCall(call('cat a.py && cat b.py')))
+    const sort = 'rows.sort(key=lambda c: (-c.size, c.bay))\n'
+    f.input.end(`${sort}${sort}connect(key=lambda c: c.id, password="hunter2wq9")\n`)
+    await f.done
+    expect(f.text().startsWith(sort + sort)).toBe(true)
+    expect(f.text()).not.toContain('hunter2wq9')
+  })
+
   it('a name and a character split across two reads are put together first', async () => {
     const f = filter(saveCall(call()), SOON)
     const bytes = Buffer.from(`zażółć ${CANARY} done\n`)

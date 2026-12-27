@@ -935,8 +935,27 @@ type ValueSpan = ReturnType<typeof valueSpans>[number]
  *  code (`key=lambda c: ...`, `key = (a, b)`): such a value is no credential. */
 function keyedSpans(redacted: string, held: ReadonlySet<string>, code = false): ValueSpan[] {
   return credentialsAmong(valueSpans(redacted)).filter(
-    (s) => !held.has(s.value) && !(code && readsAsCode(s, redacted))
+    (s) => !held.has(s.value) && !isSortKey(s, redacted) && !(code && readsAsCode(s, redacted))
   )
+}
+
+/** Python's `key=lambda c: (-c.size, c.name)`, code in any text (a search's
+ *  output, or several files', has no one language): the word `lambda` itself,
+ *  and the start of its body when that is the lambda's own parameter, a member
+ *  of it, or a call given it. Any
+ *  other body (`lambda c: hunter2`) is still a credential. Linear: the
+ *  parameters hold no `=`, so each `key=lambda` is read once. */
+function isSortKey(span: ValueSpan, text: string): boolean {
+  if (span.quoted) return false
+  if (span.key === 'key' && /^lambda:?$/.test(span.value))
+    return /^(?: [\w*, ]+)?:/.test(text.slice(span.start + 'lambda'.length, span.end + 200))
+  const params = /[(,]\s*key=lambda ([\w*, ]+)$/.exec(span.key ?? '')?.[1]
+  if (!params) return false
+  const used =
+    /^[([{-]*(?:([A-Za-z_]\w*)(?=[.[]|[),\]}]*$)|[A-Za-z_][\w.]*\(-?([A-Za-z_]\w*))/.exec(
+      span.value
+    )
+  return params.split(/[*, ]+/).includes(used?.[1] ?? used?.[2] ?? '=')
 }
 
 /** A keyed value in `text` that is code, not a credential, judged by its
