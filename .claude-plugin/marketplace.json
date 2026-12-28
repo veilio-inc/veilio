@@ -11,8 +11,8 @@
         "source": "git-subdir",
         "url": "https://github.com/veilio-inc/veilio.git",
         "path": "plugins/veilio-guard",
-        "ref": "veilio-guard@0.11.3",
-        "sha": "044f21eaa53e85d8b8b1acdef5d5ac0e1834d444"
+        "ref": "veilio-guard@0.12.0",
+        "sha": "d63f3bc7caad8539bd59121316a7dc6fcb046aa0"
       },
       "description": "Keeps your real identifiers and secrets away from the model in Claude Code."
     }
