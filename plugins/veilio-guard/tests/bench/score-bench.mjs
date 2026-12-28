@@ -23,6 +23,7 @@ import {
   baselineOf,
   byLanguage,
   contextTokens,
+  isCodexArm,
   isCopilotArm,
   teamTable,
   timingDrift,
@@ -106,6 +107,13 @@ if (meta.concurrency > 1)
     ''
   )
 
+if (meta.codex) {
+  const used = runs.map((r) => r.planUsed).filter((x) => x != null)
+  out.push(
+    `Codex: ${meta.codex}, model \`${meta.codexModel}\`, low effort. Used of the plan's limit, as its sessions reported: ${Math.min(...used)}% at the first to ${Math.max(...used)}% at the last.`,
+    ''
+  )
+}
 out.push('## Result', '')
 // The time box can stop a run inside a group, leaving arms with different
 // tasks behind them: the raw counts are then not like for like.
@@ -135,6 +143,8 @@ for (const [key, label, fmt] of METRICS) {
   out.push(`| ${label}, median | ${cells.join(' | ')} |`)
 }
 const perPass = arms.map((a) => {
+  // Codex gives no price, only the share of the plan's limit used.
+  if (isCodexArm(a)) return '–'
   const rs = of(a)
   const passes = rs.filter((r) => r.passed).length
   if (!passes) return '–'
@@ -335,12 +345,12 @@ out.push('')
 // A run is only evidence if each arm was what it says it was.
 const warnings = []
 // Claude Code's sessions against each other: Copilot lists no plugins here.
-const baseline = (runs.find((r) => !isCopilotArm(r.arm))?.plugins ?? [])
+const baseline = (runs.find((r) => !isCopilotArm(r.arm) && !isCodexArm(r.arm))?.plugins ?? [])
   .filter((p) => !/veilio/i.test(p))
   .sort()
   .join(', ')
 for (const r of runs) {
-  const wantsGuard = r.arm.startsWith('guard-') || r.arm === 'copilot-guard'
+  const wantsGuard = r.arm.startsWith('guard-') || /^(?:copilot|codex)-guard$/.test(r.arm)
   if (r.arm !== baselineOf(r.arm) && r.mapAfter === 0 && wantsGuard)
     warnings.push(`${r.task} ${r.arm} #${r.rep}: the map is empty after the session`)
   const ownOnly = r.leakedOnlyInAgentPrompt ?? []
@@ -354,14 +364,14 @@ for (const r of runs) {
       `${r.task} ${r.arm} #${r.rep}: keywords were masked (${r.maskedKeywords.join(', ')})`
     )
   if (r.subtype === 'no-result') warnings.push(`${r.task} ${r.arm} #${r.rep}: no result line`)
-  // Copilot lists no plugins in its output: a placeholder in what the model
+  // Copilot and Codex list no plugins in their output: a placeholder in what the model
   // was sent is the sign the guard ran, and none the sign it did not.
-  if (isCopilotArm(r.arm)) {
-    if (r.arm === 'copilot-guard' && !r.placeholdersSent)
+  if (isCopilotArm(r.arm) || isCodexArm(r.arm)) {
+    if (wantsGuard && !r.placeholdersSent)
       warnings.push(
         `${r.task} ${r.arm} #${r.rep}: no placeholder reached the model: did the guard run?`
       )
-    if (r.arm === 'copilot-plain' && r.placeholdersSent)
+    if (!wantsGuard && r.placeholdersSent)
       warnings.push(`${r.task} ${r.arm} #${r.rep}: an unguarded session was sent placeholders`)
     continue
   }
@@ -398,7 +408,7 @@ out.push('## Checks on the run itself', '')
 out.push(
   warnings.length
     ? warnings.map((w) => `- ${w}`).join('\n')
-    : `Every arm was what it says: the guard loaded only where it should, every session loaded the same other plugins (${baseline || 'none'}: Claude Code's own), no MCP server outside the mcp arms (where only Veilio's, connected), every masked session had a map, and every copilot-guard session (none of copilot-plain's) was sent placeholders.`
+    : `Every arm was what it says: the guard loaded only where it should, every session loaded the same other plugins (${baseline || 'none'}: Claude Code's own), no MCP server outside the mcp arms (where only Veilio's, connected), every masked session had a map, and every copilot-guard and codex-guard session (no copilot-plain or codex-plain one) was sent placeholders.`
 )
 out.push('')
 

@@ -158,6 +158,10 @@ export async function run(args: ParsedArgs, io: Io): Promise<number> {
             )
           case 'uninstall':
             return await runGuardUninstall({ agent: args.agent }, io)
+          case 'status': {
+            const { runGuardStatus } = await import('./guard-status.js')
+            return runGuardStatus(io)
+          }
           default:
             io.stderr(`veilio: ${needsAction('guard')}\n`)
             return EXIT_ERROR

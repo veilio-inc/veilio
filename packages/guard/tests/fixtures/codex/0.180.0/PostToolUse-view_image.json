@@ -1,0 +1,21 @@
+{
+  "session_id": "01a2b88a-ed7d-7ab3-9260-e53b85c6cf39",
+  "turn_id": "01a2b88a-f1db-7c30-80b9-5594b68fd3b5",
+  "transcript_path": "<home>/.codex/sessions/2026/12/27/rollout-2026-12-27T18-27-22-01a2b88a-ed7d-7ab3-9260-e53b85c6cf39.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "tool_name": "view_image",
+  "tool_input": {
+    "path": "<project>/pic.png"
+  },
+  "tool_response": [
+    {
+      "type": "input_image",
+      "image_url": "data:application/octet-stream;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==",
+      "detail": "original"
+    }
+  ],
+  "tool_use_id": "exec-0224ebec-ecac-4aa7-bb45-4f2d98573551"
+}

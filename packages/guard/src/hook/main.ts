@@ -119,6 +119,7 @@ const sibling = (path: string) => new URL(`${path}${EXT}`, import.meta.url).href
 /** The adapters this program ships, by agent name; one is added with each agent. */
 const ADAPTERS: Record<string, string> = {
   copilot: sibling('../adapters/copilot'),
+  codex: sibling('../adapters/codex'),
 }
 
 // import.meta.main is Node 24; without it (an older node first on PATH) the
@@ -128,7 +129,23 @@ const isMain =
   (process.argv[1] !== undefined &&
     realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)))
 
-if (isMain) {
+if (isMain && process.argv[2] === 'mask') {
+  // Codex's masking filter (R14). It ends with 0 whatever happens: the exit
+  // code the agent sees is the command's.
+  const { runMask } = await import('./mask.ts')
+  await runMask(process.argv[3] ?? '', process.stdin, process.stdout)
+  process.exit(0)
+} else if (isMain && process.argv[2] === 'index') {
+  // Finishes a project's index after the hook that started it (codex-index.ts).
+  const { runIndexing } = await import('../adapters/codex-index.ts')
+  const [root, cwd, session] = process.argv.slice(3)
+  if (root && cwd && session) await runIndexing(root, cwd, session)
+  process.exit(0)
+} else if (isMain && process.argv[2] === 'check') {
+  // Whether a Codex command may start in this folder: 0 only for a yes.
+  const { runCheck } = await import('./mask.ts')
+  process.exit((await runCheck(process.argv[3] ?? '', process.stdout)) ? 0 : 1)
+} else if (isMain) {
   const agent = process.argv[2] ?? ''
   const url = ADAPTERS[agent]
   if (!url) {

@@ -198,6 +198,16 @@ export const COMMAND_SPECS = [
     ],
   },
   {
+    key: 'guard status',
+    cloud: false,
+    help: [
+      {
+        usage: 'guard status',
+        text: "Show where the guard is installed, and in which of this project's Copilot and Codex sessions of the last day it ran.",
+      },
+    ],
+  },
+  {
     key: 'keys fingerprint',
     cloud: true,
     help: [

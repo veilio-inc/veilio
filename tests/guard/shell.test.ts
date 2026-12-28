@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   GIT_WITH_NO_PATH,
+  parseShell,
   restoreRefusal,
   shellExpands,
   shellRefusal,
@@ -544,5 +545,69 @@ describe('restoreRefusal: the runners the benchmark needed (spec 078 review roun
     'cat planner/tide/{__VAR__785,__FN__1590}.py',
   ])('still refuses %j', (command) => {
     expect(restoreRefusal(command, 'Bash')).not.toBeNull()
+  })
+})
+
+// Codex bench, 2026-12-27: the most frequent refusal was `sed` given only a
+// range of lines to print. That form reads; every other form of sed is refused.
+describe('sed that prints a range of lines', () => {
+  it.each([
+    "sed -n '1,240p' src/__PKG__16.ts",
+    'sed -n 12p src/__PKG__16.ts',
+    "sed -n '30,$p' src/__PKG__16.ts",
+    "cat src/__PKG__16.ts; sed -n '30,48p' src/__PKG__17.ts",
+    "cat src/__PKG__16.ts | sed -n '1,9p'",
+  ])('is a reader: %s', (command) => {
+    expect(restoreRefusal(command, 'Bash')).toBeNull()
+    expect(shellRefusal(command)).toBeNull()
+  })
+
+  it.each([
+    "sed -n '1,9p' -i src/__PKG__16.ts",
+    "sed -n '1,9p' --in-place src/__PKG__16.ts",
+    "sed -n '1,9p' src/__PKG__16.ts -e '1e id'",
+    "sed -n '1,9p' src/__PKG__16.ts --expression=1eid",
+    "sed -n -i '1,9p' src/__PKG__16.ts",
+    "sed -ni '1,9p' src/__PKG__16.ts",
+    "sed -n '1,9p;w out' src/__PKG__16.ts",
+    "sed -n '1,9w out' src/__PKG__16.ts",
+    "sed -n '1e id' src/__PKG__16.ts",
+    "sed -n 's/a/b/p' src/__PKG__16.ts",
+    "sed -n '/x/p' src/__PKG__16.ts",
+    "sed '1,9p' src/__PKG__16.ts",
+    "sed -n '1,9p' src/__PKG__16.ts > out",
+    'sed -n -f x.sed src/__PKG__16.ts',
+    'sed',
+  ])('is refused in any other form: %s', (command) => {
+    expect(restoreRefusal(command, 'Bash')).not.toBeNull()
+    expect(shellRefusal(command)).not.toBeNull()
+  })
+})
+
+// Security review, 2026-12-27: a form feed is no word break to a shell, and
+// sed takes what follows it as its next command, so this wrote a file.
+describe('white space a shell does not split at', () => {
+  it.each(['\f', '\v', '\u00a0', '\u2003', '\r'])('is refused: %j', (space) => {
+    for (const command of [
+      `sed -n 1p${space}';w out' f`,
+      `cat f 2>&1${space}out`,
+      `cat${space}f`,
+      `cat f${space}-x`,
+    ]) {
+      expect(restoreRefusal(command, 'Bash')).not.toBeNull()
+      expect(shellRefusal(command)).not.toBeNull()
+    }
+  })
+
+  it.each(['\u00a0', '\f', '\v'])('is a word break to PowerShell: %j', (space) => {
+    expect(parseShell(`sl${space}secrets`, 'ps')).toMatchObject({
+      list: {
+        items: [{ node: { stages: [{ words: [{ literal: 'sl' }, { literal: 'secrets' }] }] } }],
+      },
+    })
+  })
+
+  it('stays in its word', () => {
+    expect(shellWords('a\fb c\td')).toEqual(['a\fb', 'c', 'd'])
   })
 })

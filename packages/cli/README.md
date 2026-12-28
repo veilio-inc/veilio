@@ -43,6 +43,9 @@ signed-in `scrub` offline, `veilio logout` first.
 | `map`                             | Show the symbol map (`--clear` to wipe it).                                                                                                                                                                                                       |
 | `guard install --agent copilot`   | Install the Veilio guard for the GitHub Copilot CLI: index the project, write the guard's hooks file into Copilot's hooks folder, and print what the guard covers and what it does not. See [@veilio-inc/guard](../guard/README.md).              |
 | `guard uninstall --agent copilot` | Remove exactly what `guard install` added.                                                                                                                                                                                                        |
+| `guard install --agent codex`     | Install the Veilio guard for Codex: index the project, add the guard's hooks to Codex's hooks file, and print what the guard covers and what it does not. Codex runs them only after you trust them in `/hooks`.                                  |
+| `guard uninstall --agent codex`   | Remove exactly what `guard install` added.                                                                                                                                                                                                        |
+| `guard status`                    | Show where the guard is installed, and in which of this project's Copilot and Codex sessions of the last day it ran.                                                                                                                              |
 
 ## Cloud sync (Individual plan and above)
 

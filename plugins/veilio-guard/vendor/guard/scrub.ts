@@ -934,9 +934,41 @@ type ValueSpan = ReturnType<typeof valueSpans>[number]
  *  run so a `KEY=value` line in a comment or a string is caught, also read
  *  code (`key=lambda c: ...`, `key = (a, b)`): such a value is no credential. */
 function keyedSpans(redacted: string, held: ReadonlySet<string>, code = false): ValueSpan[] {
-  return credentialsAmong(valueSpans(redacted)).filter(
-    (s) => !held.has(s.value) && !(code && readsAsCode(s, redacted))
-  )
+  // As credentialsAmong settles overlaps, in one pass over spans in order of
+  // start, but a value that is code hides only other readings of itself, never
+  // a credential inside it (`token: login({ password: "..." })`; security
+  // review, 2026-12-27).
+  const out: ValueSpan[] = []
+  let from = 0
+  for (const s of valueSpans(redacted)) {
+    if (!s.credential || s.start < from || isSortKey(s, redacted)) continue
+    if (code && readsAsCode(s, redacted)) from = s.start + 1
+    else {
+      from = s.end
+      if (!held.has(s.value)) out.push(s)
+    }
+  }
+  return out
+}
+
+/** Python's `key=lambda c: (-c.size, c.name)`, code in any text (a search's
+ *  output, or several files', has no one language): the word `lambda` itself,
+ *  and the start of its body when that is the lambda's own parameter, a member
+ *  of it, or a call given it. Any
+ *  other body (`lambda c: hunter2`) is still a credential. Linear: the
+ *  parameters hold no `=`, so each `key=lambda` is read once. */
+function isSortKey(span: ValueSpan, text: string): boolean {
+  if (span.quoted) return false
+  if (span.key === 'key' && /^lambda:?$/.test(span.value))
+    return /^(?: [\w*, ]+)?:/.test(text.slice(span.start + 'lambda'.length, span.end + 200))
+  const params = /[(,]\s*key=lambda ([\w*, ]+)$/.exec(span.key ?? '')?.[1]
+  // One term only: text after it on the line may be anything.
+  if (!params || /[\s'"`=;#]/.test(span.value)) return false
+  const used =
+    /^[([{-]*(?:([A-Za-z_]\w*)(?=[.[]|[),\]}]*$)|[A-Za-z_][\w.]*\(-?([A-Za-z_]\w*))/.exec(
+      span.value
+    )
+  return params.split(/[*, ]+/).includes(used?.[1] ?? used?.[2] ?? '=')
 }
 
 /** A keyed value in `text` that is code, not a credential, judged by its

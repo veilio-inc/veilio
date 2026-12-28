@@ -7,7 +7,15 @@ import { nodeIO } from './hook/node-io.ts'
 import { STAMP, hash } from './hook/stamp.ts'
 
 import { VERIFIED } from './agent-version.ts'
-export { VERIFIED, newerThanVerified, olderThanVerified, parseVersion } from './agent-version.ts'
+export {
+  VERIFIED,
+  codexSession,
+  newerThanVerified,
+  olderThanVerified,
+  parseVersion,
+} from './agent-version.ts'
+/** What the guard kept of a session, for `veilio guard status`. */
+export { loadSession } from './session-state.ts'
 /** Each agent's hook program answers within this; the install's own time limit is set well above it. */
 export { DEADLINE_MS } from './hook/failclosed.ts'
 export type GuardAgent = keyof typeof VERIFIED

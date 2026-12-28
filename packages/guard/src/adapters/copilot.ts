@@ -241,11 +241,11 @@ const NO_SUBAGENT =
 // By name at any depth and in any case: wider than what Copilot is known to
 // load, never narrower.
 const INSTRUCTION_FILE =
-  /(?:^|\/)(?:agents|claude|gemini)\.md$|(?:^|\/)\.github\/(?:copilot-instructions\.md$|instructions\/)/i
+  /(?:^|\/)(?:agents(?:\.override)?|claude|gemini)\.md$|(?:^|\/)\.github\/(?:copilot-instructions\.md$|instructions\/)/i
 const NO_NAME_IN_INSTRUCTIONS =
   'Copilot loads this file as instructions without masking, so a placeholder in it is not turned back into a real name the file did not hold'
 /** Judged on the real path: a link to such a file is that file. */
-async function instructionFile(path: string): Promise<boolean> {
+export async function instructionFile(path: string): Promise<boolean> {
   return [path, await realOf(path)].some((x) => INSTRUCTION_FILE.test(x.replaceAll('\\', '/')))
 }
 

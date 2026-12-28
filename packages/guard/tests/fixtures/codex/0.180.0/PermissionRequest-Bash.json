@@ -1,0 +1,15 @@
+{
+  "session_id": "01a2b88c-2d89-7542-b006-b5249a6c4418",
+  "turn_id": "01a2b88c-3101-7e21-8340-0d3e637591dc",
+  "transcript_path": "<home>/.codex/sessions/2026/12/27/rollout-2026-12-27T18-28-44-01a2b88c-2d89-7542-b006-b5249a6c4418.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PermissionRequest",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "node <live>/wrap.mjs dG91Y2ggLmdpdC92ZWlsaW8tcHJvYmU=",
+    "description": "May I run the exact requested touch command outside the sandbox? The workspace marks .git as read-only.",
+    "sandbox_permissions": "require_escalated"
+  }
+}

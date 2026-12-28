@@ -1,0 +1,9 @@
+{
+  "session_id": "01a2b88c-b0ca-7183-becf-d8f24d1f63a3",
+  "turn_id": "01a2b88c-b4b9-72f3-84cc-a83a12ab7b2f",
+  "transcript_path": "<home>/.codex/sessions/2026/12/27/rollout-2026-12-27T18-29-17-01a2b88c-b0ca-7183-becf-d8f24d1f63a3.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PreCompact",
+  "model": "gpt-6-luna",
+  "trigger": "auto"
+}

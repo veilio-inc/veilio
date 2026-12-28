@@ -1,0 +1,22 @@
+{
+  "session_id": "01a2b88a-ed7d-7043-b353-3ef34fb85603",
+  "turn_id": "01a2b88a-f1b1-7d52-89a8-fbc625287245",
+  "transcript_path": "<home>/.codex/sessions/2026/12/27/rollout-2026-12-27T18-27-22-01a2b88a-ed7d-7043-b353-3ef34fb85603.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "tool_name": "mcp__probe__lookup",
+  "tool_input": {
+    "name": "ZorblaxQuintLedger"
+  },
+  "tool_response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "asked for ZorblaxQuintLedger; found ZorblaxQuintLedger in src/ledger.ts"
+      }
+    ]
+  },
+  "tool_use_id": "exec-94f42ff9-51ab-40f0-b3de-e79607034e62"
+}

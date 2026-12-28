@@ -1,0 +1,16 @@
+{
+  "session_id": "01a2a8a5-f66f-7983-8f81-a846b1133460",
+  "turn_id": "01a2a8a5-fac6-78f1-8375-5be213a119a9",
+  "transcript_path": "<home>/.codex/sessions/2026/12/24/rollout-2026-12-24T16-22-58-01a2a8a5-f66f-7983-8f81-a846b1133460.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "tool_name": "apply_patch",
+  "tool_input": {
+    "command": "*** Begin Patch\n*** Update File: src/ledger.ts\n@@\n export class ZorblaxQuintLedger {\n   close() { return \"ok\" }\n }\n+\n+export class ZorblaxQuintLedgerBackup extends ZorblaxQuintLedger {}\n*** End Patch"
+  },
+  "tool_response": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM src/ledger.ts\n",
+  "tool_use_id": "exec-a27276ae-0752-4456-be67-89d11c0b75ee",
+  "tool_target_is_remote": false
+}

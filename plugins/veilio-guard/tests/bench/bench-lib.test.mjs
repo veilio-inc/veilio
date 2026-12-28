@@ -15,6 +15,9 @@ import {
   baselineOf,
   callTeam,
   COPILOT_MODEL,
+  codexArgs,
+  codexSession,
+  codexThread,
   copilotArgs,
   contextTokens,
   copilotSent,
@@ -361,6 +364,8 @@ test('the score lists every arm in the run order, the Copilot arms last', () => 
       'cli-team',
       'copilot-plain',
       'copilot-guard',
+      'codex-plain',
+      'codex-guard',
     ]
   )
 })
@@ -1291,4 +1296,85 @@ test('an arm only one run has is not compared', () => {
     ['copilot-guard', 'a', 30_000, 400],
   ])
   assert.deepEqual(timingDrift(now, BEFORE), [])
+})
+
+// Spec 069 T028: the Codex arms.
+test('codex-guard is the guarded Codex arm, read against codex-plain', () => {
+  assert.equal(baselineOf('codex-guard'), 'codex-plain')
+  assert.equal(baselineOf('codex-plain'), 'codex-plain')
+  assert.equal(armArgs('codex-guard').guard, true)
+  assert.equal(armArgs('codex-plain').guard, false)
+  assert.equal(armArgs('codex-plain').agent, 'codex')
+})
+
+test('a Codex session keeps the sign-in, and has its own home the sandbox cannot write', () => {
+  const env = { HOME: '/dev-home', ORCA_PANE_KEY: 'x', PATH: '/bin' }
+  const e = sessionEnv(armArgs('codex-guard'), { env, home: '/s/home', timing: '/r/t' })
+  assert.equal(e.CODEX_HOME, '/dev-home/.codex')
+  assert.equal(e.HOME, '/s/home')
+  assert.equal(e.TMPDIR, '/s/tmp')
+  assert.equal(e.VEILIO_GUARD_TIMING, '/r/t')
+  assert.equal('ORCA_PANE_KEY' in e, false)
+  assert.throws(() => sessionEnv(armArgs('codex-plain'), { env }), /own home/)
+})
+
+test('only a guarded Codex session is given hooks and the trust bypass', () => {
+  const plain = codexArgs('fix it', 'm', '/repo', null)
+  assert.equal(plain.includes('--dangerously-bypass-hook-trust'), false)
+  assert.equal(plain.includes('-c'), false)
+  const hooks = { PreToolUse: [{ hooks: [{ type: 'command', command: `'a' "b"`, timeout: 125 }] }] }
+  const guard = codexArgs('fix it', 'm', '/repo', hooks)
+  assert.equal(guard.includes('--dangerously-bypass-hook-trust'), true)
+  assert.equal(
+    guard[guard.indexOf('-c') + 1],
+    `hooks.PreToolUse=[{hooks=[{type="command",command="'a' \\"b\\"",timeout=125}]}]`
+  )
+  assert.equal(guard.at(-1), 'fix it')
+})
+
+test('a Codex session is read from its events and its logs', () => {
+  const line = (type, payload) => JSON.stringify({ type, payload })
+  const stdout = [
+    { type: 'thread.started', thread_id: 't1' },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'Fixed __FN__1.' } },
+    {
+      type: 'turn.completed',
+      usage: { input_tokens: 100, cached_input_tokens: 80, output_tokens: 9 },
+    },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join('\n')
+  const log = [
+    line('session_meta', { session_id: 't1', base_instructions: { text: 'You are OwnPrompt' } }),
+    line('response_item', { type: 'message', role: 'user', content: [{ text: 'fix it' }] }),
+    line('response_item', {
+      type: 'custom_tool_call',
+      name: 'exec',
+      call_id: 'c',
+      input: 'myCall',
+    }),
+    line('response_item', {
+      type: 'custom_tool_call_output',
+      call_id: 'c',
+      output: [{ type: 'input_text', text: 'class SecretService' }],
+    }),
+    line('event_msg', {
+      type: 'token_count',
+      info: {},
+      rate_limits: { primary: { used_percent: 3 } },
+    }),
+  ].join('\n')
+  assert.equal(codexThread(stdout), 't1')
+  const s = codexSession({ run: { status: 0 }, stdout, logs: [log] })
+  assert.equal(s.subtype, 'success')
+  assert.equal(s.turns, 1)
+  assert.equal(s.planUsed, 3)
+  assert.equal(s.inputTokens, 20)
+  assert.equal(s.cacheReadTokens, 80)
+  assert.deepEqual(s.toolCalls, { exec: 1 })
+  assert.match(s.sent, /SecretService/)
+  assert.doesNotMatch(s.sent, /myCall|OwnPrompt/)
+  assert.match(s.agentPrompt, /OwnPrompt/)
+  assert.equal(s.finalHasPlaceholders, true)
+  assert.equal(codexSession({ run: { status: 1 }, stdout: '', logs: [] }).subtype, 'no-result')
 })

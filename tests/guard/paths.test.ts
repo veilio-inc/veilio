@@ -187,6 +187,12 @@ describe('normalisePath, rawOnlyDirectories, cdTargets (spec 078)', () => {
   ])('finds the cd targets of %j', (command, want) => {
     expect(cdTargets(command)).toEqual(want)
   })
+
+  // Security review, 2026-12-27: PowerShell splits words at these too.
+  it.each(['\u00a0', '\f', '\v', '\u2003', '\t'])('a folder change is found after %j', (space) => {
+    for (const cd of ['Set-Location', 'sl', 'cd'])
+      expect(cdTargets(`${cd}${space}secrets`)).toEqual(['secrets'])
+  })
 })
 
 // Security review of the MCP raw-only refusal: Windows spellings of a

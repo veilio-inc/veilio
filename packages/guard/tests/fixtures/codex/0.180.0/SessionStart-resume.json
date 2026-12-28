@@ -1,0 +1,9 @@
+{
+  "session_id": "01a2b88a-ed7d-7863-9d81-a506b69e7e8a",
+  "transcript_path": "<home>/.codex/sessions/2026/12/27/rollout-2026-12-27T18-27-22-01a2b88a-ed7d-7863-9d81-a506b69e7e8a.jsonl",
+  "cwd": "<project>",
+  "hook_event_name": "SessionStart",
+  "model": "gpt-6-luna",
+  "permission_mode": "default",
+  "source": "resume"
+}

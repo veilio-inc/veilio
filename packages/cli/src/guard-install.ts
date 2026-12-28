@@ -23,6 +23,7 @@ import {
   parseVersion,
 } from '@veilio-inc/guard'
 import type { Io } from './commands.js'
+import { installCodex, uninstallCodex } from './guard-install-codex.js'
 import { writeSecretJson } from './secret-file.js'
 import { STORE_DIR, STORE_FILE, loadMap } from './store.js'
 
@@ -38,6 +39,9 @@ export interface GuardDeps {
   node: { exec: string; args: string[] }
   /** COPILOT_HOME, when the user's environment sets it. */
   copilotHome?: string
+  /** CODEX_HOME, likewise. */
+  codexHome?: string
+  platform?: NodeJS.Platform
 }
 
 // Node by name, looked up when each hook runs, not this process's own path: a
@@ -64,6 +68,7 @@ export const realDeps: GuardDeps = {
   hookProgram,
   node: nodeByName(),
   copilotHome: process.env.COPILOT_HOME || undefined,
+  codexHome: process.env.CODEX_HOME || undefined,
 }
 
 const PLUGIN = 'veilio-guard'
@@ -135,7 +140,7 @@ const INSTRUCTIONS = ['AGENTS.md', '.github/copilot-instructions.md']
 
 /** Those of them that name a name the project's map masks, as a whole word.
  *  A missing file, or a map that is missing or cannot be read, names none. */
-function instructionsNamingMasked(root: string): string[] {
+export function instructionsNamingMasked(root: string, files = INSTRUCTIONS): string[] {
   let names: Set<string>
   try {
     names = new Set(Object.values(loadMap(join(root, STORE_DIR, STORE_FILE))))
@@ -143,7 +148,7 @@ function instructionsNamingMasked(root: string): string[] {
     return []
   }
   if (names.size === 0) return []
-  return INSTRUCTIONS.filter((file) => {
+  return files.filter((file) => {
     let text: string
     try {
       text = readFileSync(join(root, file), 'utf8')
@@ -155,6 +160,38 @@ function instructionsNamingMasked(root: string): string[] {
     return false
   })
 }
+/** The hooks file is there, and install wrote it. */
+export const copilotInstalled = (home: string, deps: GuardDeps): boolean =>
+  ours(hooksFile(home, deps))
+
+/** Why the hooks cannot run this CLI, or null. A one-off runner (npx, pnpm
+ *  dlx, bunx, yarn dlx) runs it from a cache it may clear: the hooks would
+ *  point at nothing. */
+export const cacheRefusal = (program: string): string | null =>
+  /[\\/](?:_npx|dlx)[\\/]|[\\/](?:bunx-|xfs-)[^\\/]*[\\/]/.test(program)
+    ? 'this CLI runs from a one-off cache (npx or similar), which may be cleared - the hooks would stop working. ' +
+      'Install it first (npm install -g @veilio-inc/cli), then run veilio guard install.'
+    : null
+
+/** The hooks start Node by name when they run; it must be one they run on. */
+export async function nodeRefusal(deps: GuardDeps): Promise<string | null> {
+  const node = await deps
+    .run(deps.node.exec, [...deps.node.args, '--version'])
+    .catch(() => ({ code: 1, stdout: '', stderr: '' }))
+  const major = /^v(\d+)\./.exec(node.stdout.trim())
+  return node.code !== 0 || !major || Number(major[1]) < 24
+    ? `the hooks run the node on PATH, and that is ${node.stdout.trim() || 'not found'}; ` +
+        'the guard needs Node 24 or newer there.'
+    : null
+}
+
+/** What was indexed, for the end of an install. */
+export const indexed = (index: Awaited<ReturnType<typeof buildProjectIndex>>): string =>
+  `${index.files} ${index.files === 1 ? 'file' : 'files'} indexed in ${index.root}.` +
+  (index.saved
+    ? ''
+    : '\nThe index could not be saved for the hooks: they will index as they go, which is slower.')
+
 const NOT_OURS = (path: string) => `${path} was not written by veilio guard install; left as it is.`
 
 export async function runGuardInstall(
@@ -162,6 +199,7 @@ export async function runGuardInstall(
   io: Io,
   deps: GuardDeps = realDeps
 ): Promise<number> {
+  if (opts.agent === 'codex') return installCodex(opts, io, deps)
   if (opts.agent !== 'copilot') {
     io.stderr(`veilio guard: --agent must be one of: ${Object.keys(VERIFIED).join(', ')}.\n`)
     return 2
@@ -173,13 +211,9 @@ export async function runGuardInstall(
   }
   const home = io.home ?? homedir()
   const program = deps.hookProgram()
-  // A one-off runner (npx, pnpm dlx, bunx, yarn dlx) runs the CLI from a cache
-  // it may clear: the hooks would point at nothing.
-  if (/[\\/](?:_npx|dlx)[\\/]|[\\/](?:bunx-|xfs-)[^\\/]*[\\/]/.test(program)) {
-    io.stderr(
-      'veilio guard: this CLI runs from a one-off cache (npx or similar), which may be cleared - the hooks would stop working. ' +
-        'Install it first (npm install -g @veilio-inc/cli), then run veilio guard install.\n'
-    )
+  const cached = cacheRefusal(program)
+  if (cached) {
+    io.stderr(`veilio guard: ${cached}\n`)
     return 1
   }
 
@@ -218,16 +252,9 @@ export async function runGuardInstall(
     return 1
   }
 
-  // The hooks start Node by name when they run; it must be one they run on.
-  const node = await deps
-    .run(deps.node.exec, [...deps.node.args, '--version'])
-    .catch(() => ({ code: 1, stdout: '', stderr: '' }))
-  const nodeMajor = /^v(\d+)\./.exec(node.stdout.trim())
-  if (node.code !== 0 || !nodeMajor || Number(nodeMajor[1]) < 24) {
-    io.stderr(
-      `veilio guard: the hooks run the node on PATH, and that is ${node.stdout.trim() || 'not found'}; ` +
-        'the guard needs Node 24 or newer there.\n'
-    )
+  const node = await nodeRefusal(deps)
+  if (node) {
+    io.stderr(`veilio guard: ${node}\n`)
     return 1
   }
 
@@ -275,11 +302,8 @@ export async function runGuardInstall(
 
   io.stdout(
     `Installed the Veilio guard for Copilot ${seen.join('.')} (hooks file ${file}). ` +
-      `${index.files} ${index.files === 1 ? 'file' : 'files'} indexed in ${index.root}.\n` +
+      `${indexed(index)}\n` +
       'This command does not check that Copilot loads the hooks file: in a Copilot session, /env lists the hooks loaded.\n' +
-      (index.saved
-        ? ''
-        : 'The index could not be saved for the hooks: they will index as they go, which is slower.\n') +
       (unverified
         ? `Copilot ${seen.join('.')} is not verified (verified: ${VERIFIED.copilot}): what follows may not hold until it is.\n`
         : '') +
@@ -296,6 +320,7 @@ export async function runGuardUninstall(
   io: Io,
   deps: GuardDeps = realDeps
 ): Promise<number> {
+  if (opts.agent === 'codex') return uninstallCodex(io, deps)
   if (opts.agent !== 'copilot') {
     io.stderr(`veilio guard: --agent must be one of: ${Object.keys(VERIFIED).join(', ')}.\n`)
     return 2

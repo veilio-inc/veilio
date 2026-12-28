@@ -6,8 +6,8 @@ Please report security issues **privately** — do not open a public issue for
 anything exploitable.
 
 - Preferred: GitHub **Private vulnerability reporting** (this repo → **Security**
-  tab → *Report a vulnerability*).
-- Or email: `security@veilio.dev` 
+  tab → _Report a vulnerability_).
+- Or email: `security@veilio.dev`
 
 We aim to acknowledge within 72 hours and to ship fixes for confirmed issues in
 the anonymization engine promptly, since it is the privacy-critical core.
@@ -15,15 +15,18 @@ the anonymization engine promptly, since it is the privacy-critical core.
 ## Scope and known limitations
 
 ### `@veilio-inc/engine` privacy invariants
+
 The engine is a pure, local transform: **no network, no telemetry, no
 environment reads, zero runtime dependencies.** These are enforced in CI
 (`packages/engine/tests/purity.test.ts`). A change that violates them should be
 treated as a security regression.
 
 ### Custom-rule patterns
+
 Custom rule patterns run on a linear-time matcher, not on the platform's regular expressions, so a pattern cannot make matching take more than time proportional to the text.
 
 ### Imported symbol maps are authenticated, not trusted
+
 A `.veilio` file is encrypted with AES-256-GCM, so decrypting one proves the
 author knew the passphrase. Sharing maps with colleagues is the point of the
 format, so that proves the author was someone you gave the passphrase to — **not
@@ -48,11 +51,13 @@ A passphrase file written by engine 1.19.3 or older with more than 250,000 entri
 The app does not create a manual mark that spans lines or holds a tab or another control character. A `.veilio` file written by an earlier version of the app that holds such a mark still imports in the app; the engine's own reader, the CLI and the MCP server refuse a map with such a value.
 
 ### Saved maps are sealed, not bound to their id
+
 A map saved to Veilio Cloud is encrypted with a key that only you, or your team, hold, so the server can neither read one nor alter one undetected. The encryption does not bind a map to its id, though: a server that misbehaved could hand you one of your own maps in place of another one of yours. You would see the wrong names restored, never another account's.
 
 Saved maps are not tied to a version: anyone who can write your map files can put back an older copy, and Veilio restores from it as written. Binding maps to a version is planned for the next release.
 
 ### Known limitation — names with letters outside A–Z
+
 Names that contain letters outside A–Z are not yet masked whole. A name written only in Greek or Cyrillic letters (for example `παραγγελία`) is not masked at all. A name that mixes A–Z with other letters (for example `wyślijPaczkę` or `größeBerechnen`) is masked only in its A–Z parts, so the other letters reach the model. Names written only in A–Z are not affected. Until this is fixed, rename such names, or leave files that use them out of what you send. Full support is planned for the next release (#224).
 
 ### Known limitation: the Copilot CLI guard stops when its hook cannot run
@@ -64,10 +69,20 @@ Copilot folder (`~/.copilot/hooks/veilio-guard.json`), so a program the agent
 runs can change or remove it. `docs/guard/copilot/COVERAGE.md` lists what the
 guard covers on Copilot and what it does not.
 
+### Known limitation: the Codex guard runs only once its hooks are trusted
+
+Codex skips a hook its user has not trusted, or has turned off, without saying
+so. `veilio guard status` names the sessions the guard did not run in, after
+the fact. A hook that cannot start stops the call; one that is killed, or runs
+past its time limit, does not. `docs/guard/codex/COVERAGE.md` lists what the
+guard covers on Codex and what it does not.
+
 ### Known limitation: programs the agent runs act as you
+
 A program the agent starts runs as your user, so it can read and change any file you can, including `~/.veilio`, the project's `.veilio/guard.json` and Claude Code's own settings. The raw-only list (refused when a command names a file or one of these folders, by any spelling bash or zsh turns back into the name; this stops ordinary and accidental reads, not a command written to get past it) raises the cost of reading them and does not stop a determined agent. The off switch is held in memory for one session and is not a file, so there is no off record for a program to write; a program that edits Claude Code's settings can still disable the plugin. The strong controls are the output filter, which removes credentials from everything the model sees, and managed installs, which force the guard on.
 
 ### Export passphrases have a floor, not a strength guarantee
+
 A `.veilio` file is the one artifact designed to leave the machine, so once it
 has, its passphrase is attacked offline at whatever rate the attacker's hardware
 allows. New exports are derived with PBKDF2-HMAC-SHA256 at 600,000 iterations
@@ -84,6 +99,7 @@ protected by a passphrase that would now be rejected, and refusing to open it
 would be data loss.
 
 ### Anonymization is best-effort
+
 The engine reduces, but cannot guarantee elimination of, identifying information
 (e.g. identifiers embedded in unusual string formats). Always review anonymized
 output before sharing it.

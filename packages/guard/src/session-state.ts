@@ -63,6 +63,10 @@ export type SessionState = {
   quarantined?: Record<string, string>
 }
 
+/** Seals the `removed` file's text where it must lie in the project (Codex,
+ *  R14). `open` throws on a text it did not seal. */
+export type Box = { seal(text: string): string; open(sealed: string): string }
+
 export type Loaded = { ok: true; state: SessionState } | { ok: false; reason: string }
 
 const MAX_AGE_MS = 24 * 3600_000
@@ -204,7 +208,8 @@ export function loadSession(root: string, agent: Agent, session: string): Loaded
  *  value, or any doubt about the file, is an error: the caller fails closed. */
 export function loadRemoved(
   path: string,
-  state: SessionState
+  state: SessionState,
+  box?: Box
 ): { ok: true; values: string[]; quarantined: Quarantined[] } | { ok: false; reason: string } {
   const quarantine = state.quarantined ?? {}
   if (state.destroyed.length === 0 && Object.keys(quarantine).length === 0)
@@ -213,7 +218,8 @@ export function loadRemoved(
     const st = lstatSync(path)
     if (!st.isFile() || (st.mode & 0o077) !== 0)
       return { ok: false, reason: 'the file of removed credentials is not a private regular file' }
-    const all: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    const text = readFileSync(path, 'utf8')
+    const all: unknown = JSON.parse(box ? box.open(text) : text)
     if (!isStringArray(all))
       return { ok: false, reason: 'the file of removed credentials is malformed' }
     // A value with no hash is left from an update that did not finish: not this session's.
@@ -240,10 +246,11 @@ export function loadRemoved(
 /** Under the session's lock: `values` added to those in `path`, written whole
  *  (beside, 0600, rename) on every update, so the file is as fresh as the
  *  session's own. */
-function saveRemoved(path: string, values: readonly string[]): void {
+function saveRemoved(path: string, values: readonly string[], box?: Box): void {
   let kept: unknown = []
   try {
-    kept = JSON.parse(readFileSync(path, 'utf8'))
+    const text = readFileSync(path, 'utf8')
+    kept = JSON.parse(box ? box.open(text) : text)
   } catch {
     // none yet, or unreadable: what this update marks is written, and a hash
     // left without its value fails the next load
@@ -254,7 +261,8 @@ function saveRemoved(path: string, values: readonly string[]): void {
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   const fd = openSync(tmp, 'wx', 0o600)
   try {
-    writeSync(fd, JSON.stringify(all))
+    const text = JSON.stringify(all)
+    writeSync(fd, box ? box.seal(text) : text)
   } finally {
     closeSync(fd)
   }
@@ -366,9 +374,10 @@ export function updateSession(
   session: string,
   change: Change,
   now: number,
-  removed?: string
+  removed?: string,
+  box?: Box
 ): Loaded {
-  return write(root, agent, session, change, now, 'update', removed)
+  return write(root, agent, session, change, now, 'update', removed, box)
 }
 
 /** At the agent's session start (Antigravity: its first model call): create
@@ -407,7 +416,8 @@ function write(
   change: Change,
   now: number,
   mode: 'start' | 'resume' | 'update',
-  removed?: string
+  removed?: string,
+  box?: Box
 ): Loaded {
   const bad = idProblem(session)
   if (bad) return { ok: false, reason: bad }
@@ -463,7 +473,7 @@ function write(
       // Values first: a hash is never on record without its value. After both
       // checks: an update that lost writes nothing (T022z4).
       try {
-        if (removed !== undefined) saveRemoved(removed, marked)
+        if (removed !== undefined) saveRemoved(removed, marked, box)
       } catch (e) {
         unlinkSync(tmp)
         throw e

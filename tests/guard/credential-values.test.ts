@@ -246,3 +246,55 @@ describe('the credential net in output, with an empty map', () => {
     expect(applyMap(text, {})).toBe(text)
   })
 })
+
+// Codex bench, 2026-12-27: in output of no one file (`rg`, `cat a.py && cat
+// b.py`) a sort key's lambda was removed as the value of `key`. Its keyword
+// and a body that uses the lambda's own parameter are code, in any text.
+describe('applyMap: a lambda given as `key` is code', () => {
+  it.each([
+    '    ordered = sorted(columns, key=lambda c: (-column_total(c), c.bay, c.row))',
+    'planner/a.py:18:    ordered = sorted(columns, key=lambda c: (-column_total(c), c.bay))',
+    'x = max(a, key=lambda c: -total(c))',
+    'x = sorted(a, key=lambda kv: kv[1])',
+    'x = sorted(a, key=lambda a, b: b.size)',
+    'x.sort(key=lambda: 3)',
+  ])('%s', (line) => {
+    expect(applyMap(line, {})).toBe(line)
+  })
+
+  it.each([
+    ['x = sorted(a, key=lambda c: c.x, password="hunter2wq9")', 'hunter2wq9'],
+    ['x = sorted(a, key=lambda c: hunter2wq9)', 'hunter2wq9'],
+    ['x = sorted(a, key=lambda c: Winter2024(prod))', 'Winter2024'],
+    ['x = sorted(a, key=lambda c: "hunter2wq9c")', 'hunter2wq9c'],
+    ['x = sorted(a, key=lambda c: hunter-c-2wq9)', '2wq9'],
+    // Security review, 2026-12-27: no comma between the lambda and the credential.
+    ['x = f(a, key=lambda c: c.x or password="hunter2wq9")', 'hunter2wq9'],
+    ['x = f(a, key=lambda c: c.x or password=hunter2wq9)', 'hunter2wq9'],
+    ['x = f(a, key=lambda c: c.x) hunter2wq9', 'hunter2wq9'],
+    ['x = f(a, key=lambda c: c["hunter2wq9"])', 'hunter2wq9'],
+    ['PASSWORD=lambda c: hunter2wq9', 'hunter2wq9'],
+    ['key: lambda c: hunter2wq9', 'hunter2wq9'],
+    ['password=lambda c: c.hunter2wq9', 'hunter2wq9'],
+  ])('a credential beside one, or where it stands, still goes: %s', (line, secret) => {
+    expect(applyMap(line, {})).not.toContain(secret)
+  })
+})
+
+// Security review, 2026-12-27: a value read as code may hold a credential.
+it.each([
+  'token: login({ password: "sunshine" })',
+  'key: fmt(password="sunshine")',
+  'token: best = login(password="sunshine")',
+  'token: login(c.id, secret=sunshine)',
+  'x = f(a, key=lambda c: login(c, password="sunshine"))',
+])('in code, a credential inside a call still goes: %s', (line) => {
+  expect(applyMap(line, {}, undefined, { code: true })).not.toContain('sunshine')
+})
+
+it.each(['key = (slip.length_m, slip.slip_id)', 'key: getKey(user.id)', 'best = (key, slip)'])(
+  'in code, a value that is code stays: %s',
+  (line) => {
+    expect(applyMap(line, {}, undefined, { code: true })).toBe(line)
+  }
+)

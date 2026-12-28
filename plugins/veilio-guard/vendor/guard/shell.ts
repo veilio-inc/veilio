@@ -122,10 +122,22 @@ function onlyAllowed(
   return true
 }
 
+/** Whether sed's words only print a range of lines (`sed -n '1,240p' f`): that
+ *  one script, then files. GNU sed takes options after the files too, so no
+ *  later word may be one. */
+function printsLines(words: readonly string[]): boolean {
+  return (
+    words[1] === '-n' &&
+    /^\d+(,(\d+|\$))?p$/.test(words[2] ?? '') &&
+    words.slice(3).every((w) => !w.startsWith('-'))
+  )
+}
+
 /** Whether a command's words are a reader, or a test runner given only the
  *  options on its allow-list. */
 function readsOrTests(words: readonly string[]): boolean {
   if (READERS.has(words[0] ?? '')) return true
+  if (words[0] === 'sed') return printsLines(words)
   if (words[0] === 'mvn') return mavenTest(words.slice(1))
   for (const [start, allowed, positional] of RUNNERS)
     if (start.every((w, i) => words[i] === w))
@@ -144,13 +156,16 @@ function longOption(word: string, ...names: string[]): boolean {
 
 // Flags of those commands that write a file or run a program (security
 // review), and shell syntax the chain split below does not see: a newline,
-// a lone &, a subshell, process substitution, a heredoc.
+// a lone &, a subshell, process substitution, a heredoc. Any white space but
+// space, tab and newline is part of a word to a shell, and to sed a gap
+// before the next command (security review, 2026-12-27): refused.
 const UNSAFE_FLAGS =
   /\s-(fprint\w*|fls)\b|\s(--pre|--pre-glob|--search-zip|-z)\b|\s--(output|ext-diff|textconv)\b|^git\s+-c\b|\s-c\s/
-const CONTROL = /\n|\r|(^|[^&])&([^&]|$)|[(){}]|<</
-// Anything that could write, run code or rewrite the command line.
+const CONTROL = /\n|[^\S \t\n]|(^|[^&])&([^&]|$)|[(){}]|<</
+// Anything that could write, run code or rewrite the command line. sed is
+// judged by printsLines, as the program of its command.
 const WRITES_OR_RUNS =
-  /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(sed|awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
+  /[>`]|\$\(|\btee\b|(^|\s)(-i|--in-place)\b|\b(awk|perl)\b|\bpython3?\s+-c\b|\bnode\s+-e\b|\s-(exec|execdir|delete|ok|okdir)\b/
 
 /** A command's words as the shell passes them: quotes and backslashes
  *  removed, so a quoted flag is judged as the program will see it (security
@@ -174,7 +189,7 @@ export function shellWords(command: string): string[] | null {
     } else if (c === '\\' && i + 1 < command.length) {
       word += command[++i]
       started = true
-    } else if (/\s/.test(c)) {
+    } else if (c === ' ' || c === '\t' || c === '\n') {
       if (started) words.push(word)
       word = ''
       started = false
@@ -294,7 +309,7 @@ export function shellRefusal(command: string, afterCd = false): string | null {
   const lead = afterCd ? null : leadingCd(command)
   if (lead) return lead.rest.trim() === '' ? null : shellRefusal(lead.rest, true)
   // `2>&1` only as itself: `>&1out` writes a file.
-  const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
+  const c = command.replace(/\d?>&\d(?=[ \t\n]|$)/g, ' ')
   if (shellExpands(c))
     return (
       'a command that names a file by its placeholder may only read or test it: no variables, globs or other expansions' +
@@ -435,7 +450,7 @@ export function restoreRefusal(
   // what follows it is judged as any command, and a cd in it is refused.
   const lead = cdInside ? leadingCd(command) : null
   if (lead) return lead.rest.trim() === '' ? null : restoreRefusal(lead.rest, tool)
-  const c = command.replace(/\d?>&\d(?=\s|$)/g, ' ')
+  const c = command.replace(/\d?>&\d(?=[ \t\n]|$)/g, ' ')
   const chain = splitChain(c)
   const parts = chain?.map((p) => shellWords(p)) ?? null
   if (chain === null || parts === null || parts.some((w) => w === null))
@@ -2336,7 +2351,9 @@ const PS_ESCAPES: Readonly<Record<string, string>> = {
   t: '\t',
   v: '\v',
 }
-const PS_END = /[ \t\r\n;|&(){}'"`$<>,]/
+// PowerShell splits at any white space, U+00A0 and form feed included; bash and
+// zsh do not (shellWords).
+const PS_END = /[\s;|&(){}'"`$<>,]/
 const PS_KEYWORD =
   /^(?:if|foreach|for|while|do|switch|try|function|filter|param|class|enum|data|trap)(?=[ \t\r\n({]|$)/i
 const lit = (text: string, quoted: boolean): Part => ({ kind: 'lit', text, quoted })
@@ -2361,7 +2378,7 @@ class PsReader {
     const s = this.s
     for (;;) {
       const c = s[this.i]
-      if (c === ' ' || c === '\t' || c === '\r' || (newlines && c === '\n')) this.i++
+      if (c !== undefined && /\s/.test(c) && (newlines || c !== '\n')) this.i++
       else if (c === '`' && s[this.i + 1] === '\n') this.i += 2
       else if (c === '`' && s[this.i + 1] === '\r' && s[this.i + 2] === '\n') this.i += 3
       else if (s.startsWith('<#', this.i)) {
