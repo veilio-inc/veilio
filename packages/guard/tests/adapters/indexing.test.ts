@@ -12,13 +12,15 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { isIndexing, runIndexing, startIndexing } from '../../src/adapters/codex-index.ts'
 import {
-  createKey,
+  PROGRAM,
   indexMark,
-  openSession,
-  rememberSession,
-} from '../../src/adapters/codex-session.ts'
+  isIndexing,
+  runIndexing,
+  startIndexing,
+} from '../../src/adapters/indexing.ts'
+import { openForIndex } from '../../src/adapters/copilot.ts'
+import { createKey, openSession, rememberSession } from '../../src/adapters/codex-session.ts'
 import { Guard } from '../../src/guard.ts'
 import { nodeIO } from '../../src/hook/node-io.ts'
 import { STAMP, hash } from '../../src/hook/stamp.ts'
@@ -28,7 +30,6 @@ import { useHome } from '../fixtures/temp-home.ts'
 // A project too large for the hooks' time: its index is finished by a program
 // of its own (2026-12-28). No file is indexed before the test does it.
 const SESSION = 'i1'
-const PROGRAM = join(import.meta.dirname, '..', '..', 'src', 'hook', 'main.ts')
 const NAMES = Array.from(
   { length: 12 },
   (_, i) => `QuillHarbor${String.fromCharCode(65 + i)}Ledger`
@@ -72,6 +73,7 @@ beforeEach(() => {
   execFileSync('git', ['add', '-A'], { cwd: root })
   const started = startSession(root, 'codex', SESSION, Date.now())
   if (!started.ok) throw new Error(started.reason)
+  if (!startSession(root, 'copilot', SESSION, Date.now()).ok) throw new Error('no session')
   createKey(root, SESSION)
   rememberSession(root, started.state, false)
 })
@@ -81,9 +83,9 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true })
 })
 
-describe('the index a session start could not finish', () => {
+describe.each(['codex', 'copilot'] as const)('the index a %s session could not finish', (agent) => {
   it('is finished and saved, and the hooks take it over', async () => {
-    await runIndexing(root, root, SESSION)
+    await runIndexing(agent, root, root, SESSION)
     expect(names()).toEqual(expect.arrayContaining(NAMES))
     expect(isIndexing(root)).toBe(false)
     const { g } = await session()
@@ -92,7 +94,7 @@ describe('the index a session start could not finish', () => {
   })
 
   it('goes on in a program of its own after the hook that started it', async () => {
-    startIndexing(PROGRAM, root, root, SESSION)
+    startIndexing(agent, root, root, SESSION)
     const until = Date.now() + 20_000
     while (Date.now() < until && (names().length < NAMES.length || isIndexing(root)))
       await new Promise((r) => setTimeout(r, 50))
@@ -102,11 +104,11 @@ describe('the index a session start could not finish', () => {
 
   it('is left alone by a second program, and by one of no session', async () => {
     mark()
-    await runIndexing(root, root, SESSION)
+    await runIndexing(agent, root, root, SESSION)
     expect(names()).toEqual([])
     expect(isIndexing(root)).toBe(true)
     rmSync(indexMark(root))
-    const r = spawnSync(process.execPath, [PROGRAM, 'index', root, root, 'none'], {
+    const r = spawnSync(process.execPath, [PROGRAM, 'index', agent, root, root, 'none'], {
       env: { ...process.env, HOME: homedir() },
       encoding: 'utf8',
     })
@@ -119,15 +121,17 @@ describe('the index a session start could not finish', () => {
     const old = new Date(Date.now() - 10 * 60_000)
     utimesSync(indexMark(root), old, old)
     expect(isIndexing(root)).toBe(false)
-    await runIndexing(root, root, SESSION)
+    await runIndexing(agent, root, root, SESSION)
     expect(names()).toEqual(expect.arrayContaining(NAMES))
   })
 
   it('never puts a value the session removed into the map', async () => {
-    const { g, keep } = await session()
+    const opened = agent === 'codex' ? await session() : await openForIndex(root, SESSION)
+    if ('stopped' in opened) throw new Error(opened.stopped)
+    const { g, keep } = opened
     g.destroyed.learn([`${NAMES[3]}-9f8e7d6c5b4a`, NAMES[3]!])
     expect(keep()).toBe(true)
-    await runIndexing(root, root, SESSION)
+    await runIndexing(agent, root, root, SESSION)
     expect(names()).not.toContain(NAMES[3])
     expect(names()).toEqual(expect.arrayContaining(NAMES.filter((n) => n !== NAMES[3])))
     expect(isIndexing(root)).toBe(false)

@@ -225,6 +225,7 @@ describe('placeholder-named links (R13)', () => {
     expect(existsSync(join(root, 'packages', 'c', '__PKG__30.ts'))).toBe(false)
   })
 
+  // Dozens of commands, each a hook of its own: slow beside the other suites.
   it('a shell command naming a file by its placeholder runs only if it reads or tests', async () => {
     for (const command of REFUSED) {
       expect((await pre('bash', { command })).kind, command).toBe('refuse')
@@ -240,7 +241,7 @@ describe('placeholder-named links (R13)', () => {
       'npx vitest run src/__PKG__16.ts 2>&1 | tail -20',
     ])
       expect((await pre('bash', { command })).kind, command).toBe('allow')
-  })
+  }, 30_000)
 
   // T022R2/R4: a placeholder path is followed from the folder the command
   // names - a leading cd, or a test runner's --root, --dir or -C.

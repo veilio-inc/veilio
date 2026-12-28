@@ -10,8 +10,6 @@
 // - A prompt cannot be rewritten: one with a credential is blocked.
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { VERIFIED, codexSession, newerThanVerified } from '../agent-version.ts'
 import { Guard, type ToolEvent } from '../guard.ts'
 import { FAILED, type Answer, type Moment } from '../hook/failclosed.ts'
@@ -20,7 +18,7 @@ import { STAMP, hash } from '../hook/stamp.ts'
 import { unknownTextField } from '../prompt-fields.ts'
 import { writtenPaths } from '../restore-on-disk.ts'
 import { startSession, updateSession } from '../session-state.ts'
-import { isIndexing, startIndexing } from './codex-index.ts'
+import { PROGRAM, isIndexing, rootOf, startIndexing } from './indexing.ts'
 import {
   createKey,
   isComplete,
@@ -146,9 +144,6 @@ const INSTRUCTIONS_NAMED = /\bagents(?:\.override)?\.md\b/i
 const HARMLESS = /^(?:update_plan|collaboration\w+)$/
 
 /** Call `id`'s command as it runs: checked and masked by this program. */
-const PROGRAM = fileURLToPath(
-  new URL(`../hook/main${import.meta.url.endsWith('.ts') ? '.ts' : '.js'}`, import.meta.url)
-)
 const piped = (id: string, call: { command: string; cwd: string }) => {
   const program = `${quote(process.execPath)} ${quote(PROGRAM)}`
   return pipedInto(call.command, `${program} mask ${id}`, call.cwd, `${program} check ${id}`)
@@ -163,16 +158,6 @@ function filtered(command: unknown, session: string): string | undefined {
     return call.session === session && piped(id, call) === command ? call.command : undefined
   } catch {
     return undefined
-  }
-}
-
-/** The project `cwd` is in, as Guard.load finds it (openSession checks that
- *  the two agree). */
-async function rootOf(cwd: string): Promise<string> {
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    if ((await nodeIO.exists(join(dir, '.veilio'))) || (await nodeIO.exists(join(dir, '.git'))))
-      return dir
-    if (dirname(dir) === dir) return cwd
   }
 }
 
@@ -221,7 +206,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       await g.indexProject(Date.now() + 15_000).catch(() => undefined)
     await settleRecord(root)
     if (g.state === 'on' && g.index?.state === 'indexing')
-      startIndexing(PROGRAM, root, cwd, session)
+      startIndexing('codex', root, cwd, session)
     return { kind: 'allow' }
   }
 
