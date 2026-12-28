@@ -1,5 +1,12 @@
 # @veilio-inc/mcp
 
+## 0.11.7
+
+### Patch Changes
+
+- Updated dependencies [[`77f5746`](https://github.com/veilio-inc/veilio/commit/77f57469fb248d1f76a544fad3fc4e70fd076d36)]:
+  - @veilio-inc/cli@0.15.0
+
 ## 0.11.6
 
 ### Patch Changes
