@@ -1850,10 +1850,16 @@ export function encodedName(
   // shortcut: names are matched as whole words of the decoded text, so one
   // glued to other word characters is missed; upgrade to a substring
   // automaton if that is shown to matter.
-  for (const form of encodedForms(text, runs?.()))
+  const decoded = runs?.() ?? decodedRuns(text)
+  for (const [i, form] of encodedForms(text, decoded).entries()) {
+    // Read backwards, a text that says `file` or `case` holds the names `elif`
+    // and `esac`: an ordinary word is no name spelled backwards.
+    const held = (word: string) =>
+      names.has(word) && !(i === decoded.length && isOrdinaryWord([...word].reverse().join('')))
     for (const word of form.split(/[^A-Za-z0-9_$.\-/]+/)) {
-      if (names.has(word)) return word
-      for (const piece of word.split(/[.\-/]+/)) if (names.has(piece)) return piece
+      if (held(word)) return word
+      for (const piece of word.split(/[.\-/]+/)) if (held(piece)) return piece
     }
+  }
   return null
 }

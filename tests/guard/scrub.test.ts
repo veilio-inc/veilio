@@ -1424,6 +1424,14 @@ describe('encodedName (spec 078)', () => {
   const map = { __CLS__1: 'PaymentGateway' }
   const line = `${btoa('class PaymentGateway {}')}\n`
   const filler = 'x'.repeat(1 << 20)
+  it('takes an ordinary word for no name spelled backwards', () => {
+    const short = { __VAR__1: 'elif', __VAR__2: 'esac', __VAR__3: 'spam', __CLS__4: 'QuillHarbor' }
+    expect(encodedName('In this case the file maps less.', short)).toBeNull()
+    // Every other name read backwards is one, and so is an encoded `elif`.
+    expect(encodedName('the file robraHlliuQ', short)).toBe('QuillHarbor')
+    expect(encodedName(`${btoa('if x: pass; elif y: pass')}\n`, short)).toBe('elif')
+    expect(encodedName('e\nl\ni\nf\n', short)).toBe('elif')
+  })
   it('finds a name encoded at either end of a long result', () => {
     expect(encodedName(line + filler + filler + filler, map)).toBe('PaymentGateway')
     expect(encodedName(filler + filler + filler + '\n' + line, map)).toBe('PaymentGateway')
