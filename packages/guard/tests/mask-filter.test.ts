@@ -315,19 +315,21 @@ describe('what it leaves behind', () => {
 
 describe('the form a command is run in', () => {
   const SHELLS = (['zsh', 'bash'] as const).filter((s) => !spawnSync(s, ['-c', ':']).error)
-  const sh = (shell: string, command: string) => {
+  const sh = (shell: string, command: string, cwd = root) => {
     const r = spawnSync(shell, ['-c', command], {
-      cwd: root,
+      cwd,
       encoding: 'utf8',
       env: { PATH: process.env.PATH, HOME: home },
     })
     return { code: r.status, out: r.stdout + r.stderr }
   }
-  const program = (id: string) => `'${process.execPath}' '${PROGRAM}' mask ${id}`
+  const program = (id: string, verb = 'mask') => `'${process.execPath}' '${PROGRAM}' ${verb} ${id}`
+  const piped = (command: string, filter: string, cwd = root, check = 'false') =>
+    pipedInto(command, filter, cwd, check)
 
   it.each(SHELLS)('%s: masked output, and the exit code is the command’s', (shell) => {
     const command = `echo "${CANARY} out"; echo "${CANARY} err" >&2; exit 3`
-    const r = sh(shell, pipedInto(command, program(saveCall(call(command)))))
+    const r = sh(shell, piped(command, program(saveCall(call(command)))))
     expect(r.code).toBe(3)
     expect(r.out).toMatch(/ out\n.* err\n/)
     expect(r.out).not.toContain(CANARY)
@@ -335,13 +337,50 @@ describe('the form a command is run in', () => {
 
   it.each(SHELLS)('%s: exit codes as on their own', (shell) => {
     for (const c of ['false | true', 'true && (exit 5)', 'echo a # b', 'cat <<X\na\nX', 'exit 4'])
-      expect(sh(shell, pipedInto(c, 'cat')), c).toEqual(sh(shell, c))
+      expect(sh(shell, piped(c, 'cat')), c).toEqual(sh(shell, c))
   })
 
   it.each(SHELLS)('%s: a filter that does not start prints nothing of the output', (shell) => {
-    const r = sh(shell, pipedInto(`echo ${CANARY}`, '/nonexistent/filter'))
+    const r = sh(shell, piped(`echo ${CANARY}`, '/nonexistent/filter'))
     expect(r.code).not.toBe(0)
     expect(r.out).not.toContain(CANARY)
+  })
+
+  it.each(SHELLS)(
+    '%s: in another folder a command that names a file kept from the model does not start',
+    (shell) => {
+      mkdirSync(join(root, '.aws'))
+      writeFileSync(join(root, '.aws', 'credentials'), 'tier gold\n')
+      const run = (command: string, folder: string) => {
+        const id = saveCall(call(command))
+        return sh(
+          shell,
+          piped(command, program(id), root, program(id, 'check')),
+          join(root, folder)
+        )
+      }
+      const kept = run('cp credentials ../copy.txt', '.aws')
+      expect(kept.code).not.toBe(0)
+      expect(kept.out).toMatch(/^Veilio /)
+      expect(existsSync(join(root, 'copy.txt'))).toBe(false)
+      // Any other command runs there as it does in the session's folder.
+      expect(run('cp ledger.ts copy.ts; exit 3', 'src').code).toBe(3)
+      expect(existsSync(join(root, 'src', 'copy.ts'))).toBe(true)
+    }
+  )
+
+  it.each(SHELLS)('%s: a check that cannot run stops the command', (shell) => {
+    for (const check of ['/nonexistent/check', program('0'.repeat(32), 'check')]) {
+      const r = sh(shell, piped('echo a > made', 'cat', root, check), join(root, 'src'))
+      expect(r.code, check).not.toBe(0)
+      expect(existsSync(join(root, 'src', 'made')), check).toBe(false)
+    }
+  })
+
+  it.each(SHELLS)('%s: the folder the hook judged needs no check, whatever its name', (shell) => {
+    const odd = join(root, "it's a $(x) folder")
+    mkdirSync(odd)
+    expect(sh(shell, piped('echo ran', 'cat', odd), odd)).toEqual({ code: 0, out: 'ran\n' })
   })
 
   it.each(SHELLS)('%s: a command that would close the braces is found', async (shell) => {
@@ -371,7 +410,7 @@ describe('the form a command is run in', () => {
 
   it.each(SHELLS)('%s: an unfinished end that is let through prints nothing raw', async (shell) => {
     for (const c of [`echo ${CANARY} \\`, `cat <<X\n${CANARY}`, `echo ${CANARY} #`]) {
-      const r = sh(shell, pipedInto(c, "sed 's/.*/masked/'"))
+      const r = sh(shell, piped(c, "sed 's/.*/masked/'"))
       expect(r.out.replace(/^.*(error|near|line \d).*$/gim, ''), c).not.toContain(CANARY)
     }
   })

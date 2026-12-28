@@ -26,6 +26,7 @@ import {
   loadCall,
   openSession,
   pipedInto,
+  quote,
   pruneCalls,
   rememberSession,
   saveCall,
@@ -143,12 +144,14 @@ const INSTRUCTIONS_NAMED = /\bagents(?:\.override)?\.md\b/i
  *  calls run these hooks themselves (row 15). */
 const HARMLESS = /^(?:update_plan|collaboration\w+)$/
 
-/** This program's filter, for call `id`. */
-const quote = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`
+/** Call `id`'s command as it runs: checked and masked by this program. */
 const PROGRAM = fileURLToPath(
   new URL(`../hook/main${import.meta.url.endsWith('.ts') ? '.ts' : '.js'}`, import.meta.url)
 )
-const filterFor = (id: string) => `${quote(process.execPath)} ${quote(PROGRAM)} mask ${id}`
+const piped = (id: string, call: { command: string; cwd: string }) => {
+  const program = `${quote(process.execPath)} ${quote(PROGRAM)}`
+  return pipedInto(call.command, `${program} mask ${id}`, call.cwd, `${program} check ${id}`)
+}
 
 /** The command this session's hook piped into the filter as `command`. */
 function filtered(command: unknown, session: string): string | undefined {
@@ -156,9 +159,7 @@ function filtered(command: unknown, session: string): string | undefined {
   if (!id) return undefined
   try {
     const call = loadCall(id)
-    return call.session === session && pipedInto(call.command, filterFor(id)) === command
-      ? call.command
-      : undefined
+    return call.session === session && piped(id, call) === command ? call.command : undefined
   } catch {
     return undefined
   }
@@ -277,7 +278,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       const id = saveCall({ session, root, cwd, command })
       return {
         kind: 'allow-with-args',
-        args: { ...input, command: pipedInto(command, filterFor(id)) },
+        args: { ...input, command: piped(id, { command, cwd }) },
       }
     }
     if (tool === 'apply_patch') {

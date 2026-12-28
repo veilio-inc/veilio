@@ -135,6 +135,10 @@ if (isMain && process.argv[2] === 'mask') {
   const { runMask } = await import('./mask.ts')
   await runMask(process.argv[3] ?? '', process.stdin, process.stdout)
   process.exit(0)
+} else if (isMain && process.argv[2] === 'check') {
+  // Whether a Codex command may start in this folder: 0 only for a yes.
+  const { runCheck } = await import('./mask.ts')
+  process.exit((await runCheck(process.argv[3] ?? '', process.stdout)) ? 0 : 1)
 } else if (isMain) {
   const agent = process.argv[2] ?? ''
   const url = ADAPTERS[agent]

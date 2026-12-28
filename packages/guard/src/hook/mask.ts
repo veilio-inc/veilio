@@ -10,6 +10,7 @@ import { resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { Readable, Writable } from 'node:stream'
 import { loadCall, openSession, type Call } from '../adapters/codex-session.ts'
+import type { Guard } from '../guard.ts'
 
 /** After this long the output so far is printed, then every `EVERY_MS`. */
 const WHOLE_MS = 5_000
@@ -23,6 +24,8 @@ const CSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
 const CONTEXT_CHARS = 4_000
 
 const FAILED = 'Veilio could not mask this output, so it was not passed on.'
+const NOT_CHECKED =
+  'Veilio refused this command: it could not check the files it names in the folder it runs in.'
 const TOO_LARGE =
   'Veilio withheld output: there is too much to check at once. Print less of it, for example with head or grep.'
 const NOT_KEPT =
@@ -82,6 +85,35 @@ export function readyLength(
   return end
 }
 
+/** Why `call`'s command may not run in `ranIn`, a folder the hook did not
+ *  judge it from; nothing when it may. */
+async function refusedIn(g: Guard, call: Call, ranIn: string): Promise<string | undefined> {
+  g.atHost(ranIn)
+  const checked = await g.beforeTool({ tool: 'Bash', command: call.command })
+  return 'deny' in checked ? checked.deny : undefined
+}
+
+/** `veilio-guard check <call>`, run before the command in any folder but the
+ *  hook's own: whether it may start. It says why not; so does the filter. */
+export async function runCheck(
+  id: string,
+  output: Writable,
+  ranIn = process.cwd()
+): Promise<boolean> {
+  let reason: string | undefined = NOT_CHECKED
+  try {
+    const call = loadCall(id)
+    const opened = await openSession(call.root, call.cwd, call.session, true)
+    reason =
+      'stopped' in opened ? opened.stopped : await refusedIn(opened.g, call, realpathSync(ranIn))
+  } catch {
+    // The error can quote what it failed on: it is not printed.
+  }
+  if (reason === undefined) return true
+  await new Promise<void>((done) => output.write(`${reason}\n`, () => done()))
+  return false
+}
+
 /** `text`, printed by `call`'s command, masked as its result is. `before`:
  *  what it printed just before, already sent. `ranIn`: the folder it ran in,
  *  which Codex does not tell the hook. Each call opens the session anew, so
@@ -96,10 +128,9 @@ export async function maskOutput(
   if ('stopped' in opened) return `${opened.stopped}\n`
   const { g, keep } = opened
   if (ranIn !== call.cwd) {
-    // The hook judged the command's paths from the session's folder.
-    g.atHost(ranIn)
-    const checked = await g.beforeTool({ tool: 'Bash', command: call.command })
-    if ('deny' in checked) return `${checked.deny}\n`
+    // Checked before the command started; its files may have changed since.
+    const refused = await refusedIn(g, call, ranIn)
+    if (refused !== undefined) return `${refused}\n`
   }
   // A key in the last block with its value in this one.
   if (before) g.learnTogether([before + text])

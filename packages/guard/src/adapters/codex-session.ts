@@ -142,9 +142,17 @@ export function loadCall(id: string): Call {
 /** `command` with its output piped into `filter`, in zsh and bash. Codex still
  *  sees the command itself, so its approval of dangerous commands and the
  *  user's own rules apply (live/codex.md rows 18-20). The exit code is the
- *  command's: the filter always ends with 0. */
-export const pipedInto = (command: string, filter: string): string =>
-  `set -o pipefail; { set +o pipefail; ${command}\n} 2>&1 | ${filter}`
+ *  command's: the filter always ends with 0.
+ *
+ *  Codex lets the model choose the folder and does not tell the hook, which
+ *  judged the command from `cwd`. In any other folder `check` judges it again,
+ *  and the command starts only when that ends with 0 (security review,
+ *  2026-12-28). `-ef` is a builtin's test: no program starts in `cwd` itself. */
+export const pipedInto = (command: string, filter: string, cwd: string, check: string): string =>
+  `set -o pipefail; { set +o pipefail; [ . -ef ${quote(cwd)} ] || ${check} || exit 1; ${command}\n} 2>&1 | ${filter}`
+
+/** `word` as one word of a shell command. */
+export const quote = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`
 
 /** Whether every shell here that Codex can run it in reads `command` as
  *  complete on its own. One that does not could close the braces around it and
