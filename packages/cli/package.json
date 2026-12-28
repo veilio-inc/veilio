@@ -1,6 +1,6 @@
 {
   "name": "@veilio-inc/cli",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "description": "Anonymize identifiers and redact credentials in source code before it reaches an LLM \u2014 from the terminal, a pipe, or a pre-commit hook.",
   "type": "module",
   "bin": {
@@ -29,7 +29,7 @@
   "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
     "@veilio-inc/engine": "^1.19.5",
-    "@veilio-inc/guard": "^0.1.1"
+    "@veilio-inc/guard": "^0.2.0"
   },
   "scripts": {
     "build": "tsc",
