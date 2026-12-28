@@ -22,7 +22,7 @@ import {
 import { Guard } from '../../src/guard.ts'
 import { nodeIO } from '../../src/hook/node-io.ts'
 import { STAMP, hash } from '../../src/hook/stamp.ts'
-import { startSession } from '../../src/session-state.ts'
+import { sessionPath, startSession } from '../../src/session-state.ts'
 import { useHome } from '../fixtures/temp-home.ts'
 
 // A project too large for the hooks' time: its index is finished by a program
@@ -131,6 +131,32 @@ describe('the index a session start could not finish', () => {
     expect(names()).not.toContain(NAMES[3])
     expect(names()).toEqual(expect.arrayContaining(NAMES.filter((n) => n !== NAMES[3])))
     expect(isIndexing(root)).toBe(false)
+  })
+})
+
+describe('a session file set back while another program has the session open', () => {
+  it.each([
+    ['the indexer', true],
+    ['a hook', false],
+  ])('is not taken by %s, and the next hook stops', async (_who, indexer) => {
+    const file = sessionPath(root, 'codex', SESSION)
+    const other = await session(indexer)
+    const before = readFileSync(file, 'utf8')
+    const hook = await session()
+    hook.g.destroyed.learn(['Tr0ub4dor-horse-9'])
+    expect(hook.keep()).toBe(true)
+    writeFileSync(file, before)
+    expect(other.keep()).toBe(false)
+    await expect(session()).rejects.toThrow(/changed outside Veilio/)
+  })
+
+  it('what the hooks removed stays in their copy when the indexer saves', async () => {
+    const other = await session(true)
+    const hook = await session()
+    hook.g.destroyed.learn(['Tr0ub4dor-horse-9'])
+    expect(hook.keep()).toBe(true)
+    expect(other.keep()).toBe(true)
+    expect((await session()).g.destroyed.values).toContain('Tr0ub4dor-horse-9')
   })
 })
 

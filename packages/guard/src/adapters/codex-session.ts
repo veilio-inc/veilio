@@ -394,6 +394,9 @@ export async function openSession(
   g.restoreQuarantine(removed.quarantined)
   g.rememberShown(Object.fromEntries(shownIn(state)))
   const keep = () => {
+    // The copy as another hook may have left it since: a file set back to
+    // before that is not taken (security review, 2026-12-28).
+    const latest = inFilter ? null : readKnown(root, session)
     const saved = updateSession(
       root,
       'codex',
@@ -416,8 +419,11 @@ export async function openSession(
       box
     )
     if (saved.ok && !inFilter) {
-      if (!intact(known!, saved.state)) return false
-      saveKnown(root, session, saved.state)
+      if (!latest || !intact(known!, saved.state) || !intact(latest, saved.state)) return false
+      // A parallel hook that saved after this one keeps its newer copy; the
+      // indexer, at work beside the hooks for minutes, leaves it to them.
+      const newest = readKnown(root, session)
+      if (!indexer && newest && intact(newest, saved.state)) saveKnown(root, session, saved.state)
     }
     // In a read-only sandbox nothing can be saved: that matters only when
     // there was something the session did not know.
