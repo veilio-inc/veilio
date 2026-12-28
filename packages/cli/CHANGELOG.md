@@ -1,5 +1,16 @@
 # @veilio-inc/cli
 
+## 0.15.0
+
+### Minor Changes
+
+- [#289](https://github.com/veilio-inc/veilio/pull/289) [`77f5746`](https://github.com/veilio-inc/veilio/commit/77f57469fb248d1f76a544fad3fc4e70fd076d36) Thanks [@DlgSHi](https://github.com/DlgSHi)! - `veilio guard install --agent codex` installs the Veilio guard for Codex: the output of shell commands and MCP tools is masked before the model reads it, edits and commands get the real names back, and a prompt that holds a credential is blocked. Codex runs the hooks only after you trust them in `/hooks`. `veilio guard status` shows where the guard is installed, and which Copilot and Codex sessions of the last day it did not run in.
+
+### Patch Changes
+
+- Updated dependencies [[`77f5746`](https://github.com/veilio-inc/veilio/commit/77f57469fb248d1f76a544fad3fc4e70fd076d36), [`e9cfb27`](https://github.com/veilio-inc/veilio/commit/e9cfb272ff27b5a97ba07f55ad8e9313a788d587), [`38ebc3a`](https://github.com/veilio-inc/veilio/commit/38ebc3aabd87c40469ab36c4bef01ec28421ee62)]:
+  - @veilio-inc/guard@0.2.0
+
 ## 0.14.1
 
 ### Patch Changes
