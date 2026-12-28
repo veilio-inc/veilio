@@ -146,14 +146,26 @@ export function loadCall(id: string): Call {
 export const pipedInto = (command: string, filter: string): string =>
   `set -o pipefail; { set +o pipefail; ${command}\n} 2>&1 | ${filter}`
 
-/** Whether `shell` reads `command` as complete on its own. One that is not
- *  could close the braces around it and print past the filter (row 21). */
-export function isComplete(command: string, shell: 'zsh' | 'bash'): Promise<boolean> {
-  // -f: zsh reads its start-up files even under -n.
-  const args = shell === 'zsh' ? ['-f', '-n', '-c', command] : ['-n', '-c', command]
-  return new Promise((done) =>
-    execFile(shell, args, { timeout: 5_000 }, (err) => done(err === null))
+/** Whether every shell here that Codex can run it in reads `command` as
+ *  complete on its own. One that does not could close the braces around it and
+ *  print past the filter (row 21). Codex does not say which shell it takes, and
+ *  $SHELL may name another, so all are asked; none here is a no. */
+export async function isComplete(
+  command: string,
+  shells: readonly ('zsh' | 'bash')[] = ['zsh', 'bash']
+): Promise<boolean> {
+  const answers = await Promise.all(
+    shells.map((shell) => {
+      // -f: zsh reads its start-up files even under -n.
+      const args = shell === 'zsh' ? ['-f', '-n', '-c', command] : ['-n', '-c', command]
+      return new Promise<boolean | undefined>((done) =>
+        execFile(shell, args, { timeout: 5_000 }, (err) =>
+          done(err?.code === 'ENOENT' ? undefined : err === null)
+        )
+      )
+    })
   )
+  return answers.includes(true) && !answers.includes(false)
 }
 
 // ── the guard's file access, writing nothing outside the project ────────────

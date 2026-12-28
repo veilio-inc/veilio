@@ -346,9 +346,27 @@ describe('the form a command is run in', () => {
 
   it.each(SHELLS)('%s: a command that would close the braces is found', async (shell) => {
     for (const c of [`echo a; } ; echo ${CANARY}; {`, `}; echo ${CANARY}; {`, `echo a )`])
-      expect(await isComplete(c, shell), c).toBe(false)
+      expect(await isComplete(c, [shell]), c).toBe(false)
     for (const c of ['ls -la', 'cat <<X\n}\nX', 'echo "}"', 'f() { echo a; }; f'])
-      expect(await isComplete(c, shell), c).toBe(true)
+      expect(await isComplete(c, [shell]), c).toBe(true)
+  })
+
+  it.runIf(SHELLS.length === 2)('a command only one shell reads as complete is not', async () => {
+    // zsh's short form of `for`, which bash does not have.
+    const c = `for f (a b) echo ${CANARY}`
+    expect(await isComplete(c, ['zsh'])).toBe(true)
+    expect(await isComplete(c, ['bash'])).toBe(false)
+    expect(await isComplete(c)).toBe(false)
+  })
+
+  it('without a shell to ask, no command is complete', async () => {
+    const path = process.env.PATH
+    process.env.PATH = '/nonexistent'
+    try {
+      expect(await isComplete('ls')).toBe(false)
+    } finally {
+      process.env.PATH = path
+    }
   })
 
   it.each(SHELLS)('%s: an unfinished end that is let through prints nothing raw', async (shell) => {

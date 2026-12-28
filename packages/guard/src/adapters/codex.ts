@@ -164,9 +164,6 @@ function filtered(command: unknown, session: string): string | undefined {
   }
 }
 
-/** The user's shell, which Codex runs commands in (`<shell> -lc`). */
-const shellOf = () => (/(?:^|\/)bash$/.test(process.env.SHELL ?? '') ? 'bash' : 'zsh')
-
 /** The project `cwd` is in, as Guard.load finds it (openSession checks that
  *  the two agree). */
 async function rootOf(cwd: string): Promise<string> {
@@ -276,7 +273,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       // reads apart if that gets in the way.
       if (command !== input.command && INSTRUCTIONS_NAMED.test(bare))
         return no(at, NO_NAME_IN_INSTRUCTIONS)
-      if (!(await isComplete(command, shellOf()))) return no(at, NOT_COMPLETE)
+      if (!(await isComplete(command))) return no(at, NOT_COMPLETE)
       const id = saveCall({ session, root, cwd, command })
       return {
         kind: 'allow-with-args',
