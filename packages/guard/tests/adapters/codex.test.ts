@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -91,6 +92,27 @@ afterEach(() => {
 const hasZsh = !spawnSync('zsh', ['-c', ':']).error
 
 describe('Codex: a shell command', () => {
+  it('is judged from the folder it runs in', async () => {
+    mkdirSync(join(root, '.aws'), { recursive: true })
+    writeFileSync(join(root, '.aws', 'credentials'), 'tier gold\n')
+    const copy = 'cp credentials ../copy.txt'
+    expect((await bash(copy, { cwd: join(root, '.aws') })).kind).toBe('refuse')
+    expect((await bash(copy)).kind).toBe('allow-with-args')
+  })
+
+  it.each(['rg tier', 'cat *', 'ls', 'while read -r f; do cp "$f" "../$f"; done < <(ls)'])(
+    'does not run in a folder kept from the model, whatever it names: %s',
+    async (command) => {
+      mkdirSync(join(root, '.aws', 'sso'), { recursive: true })
+      symlinkSync(join(root, '.aws'), join(root, 'plain'))
+      for (const folder of ['.aws', '.aws/sso', 'plain']) {
+        const a = await bash(command, { cwd: join(root, folder) })
+        expect(a, folder).toMatchObject({ kind: 'refuse', reason: expect.stringMatching(/folder/) })
+      }
+      expect((await bash(command, { cwd: join(root, 'src') })).kind).toBe('allow-with-args')
+    }
+  )
+
   it.skipIf(!hasZsh)('runs piped into the filter: masked output, its own exit code', async () => {
     const command = commandOf(await ask(recorded('PreToolUse-Bash')))
     expect(command).toContain('cat src/ledger.ts')

@@ -88,6 +88,8 @@ export function readyLength(
 /** Why `call`'s command may not run in `ranIn`, a folder the hook did not
  *  judge it from; nothing when it may. */
 async function refusedIn(g: Guard, call: Call, ranIn: string): Promise<string | undefined> {
+  const kept = await g.keptFolder(ranIn)
+  if (kept !== undefined) return kept
   g.atHost(ranIn)
   const checked = await g.beforeTool({ tool: 'Bash', command: call.command })
   return 'deny' in checked ? checked.deny : undefined
@@ -116,8 +118,8 @@ export async function runCheck(
 
 /** `text`, printed by `call`'s command, masked as its result is. `before`:
  *  what it printed just before, already sent. `ranIn`: the folder it ran in,
- *  which Codex does not tell the hook. Each call opens the session anew, so
- *  what another command removed since is removed here too. */
+ *  should that not be the one Codex told the hook. Each call opens the session
+ *  anew, so what another command removed since is removed here too. */
 export async function maskOutput(
   call: Call,
   text: string,

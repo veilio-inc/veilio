@@ -144,10 +144,9 @@ export function loadCall(id: string): Call {
  *  user's own rules apply (live/codex.md rows 18-20). The exit code is the
  *  command's: the filter always ends with 0.
  *
- *  Codex lets the model choose the folder and does not tell the hook, which
- *  judged the command from `cwd`. In any other folder `check` judges it again,
- *  and the command starts only when that ends with 0 (security review,
- *  2026-12-28). `-ef` is a builtin's test: no program starts in `cwd` itself. */
+ *  The hook judged the command from `cwd`, the folder Codex named: the one the
+ *  model chose (live, 2026-12-28). Should it run in any other, `check` judges it
+ *  again, and it starts only when that ends with 0 (security review, same day). `-ef` is a builtin's test: no program starts in `cwd` itself. */
 export const pipedInto = (command: string, filter: string, cwd: string, check: string): string =>
   `set -o pipefail; { set +o pipefail; [ . -ef ${quote(cwd)} ] || ${check} || exit 1; ${command}\n} 2>&1 | ${filter}`
 

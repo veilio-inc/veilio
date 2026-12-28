@@ -363,7 +363,10 @@ describe('the form a command is run in', () => {
       expect(kept.code).not.toBe(0)
       expect(kept.out).toMatch(/^Veilio /)
       expect(existsSync(join(root, 'copy.txt'))).toBe(false)
-      // Any other command runs there as it does in the session's folder.
+      // Nor does one that names no file: it reads what is there.
+      expect(run('cat * > ../all.txt', '.aws').code).not.toBe(0)
+      expect(existsSync(join(root, 'all.txt'))).toBe(false)
+      // In any other folder a command runs as it does in the session's.
       expect(run('cp ledger.ts copy.ts; exit 3', 'src').code).toBe(3)
       expect(existsSync(join(root, 'src', 'copy.ts'))).toBe(true)
     }

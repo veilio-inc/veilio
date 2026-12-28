@@ -265,6 +265,8 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     const check = (e: ToolEvent) => g.beforeTool(e, budget)
     if (tool === 'Bash') {
       if (typeof input.command !== 'string') return no(at, FAILED)
+      const kept = await g.keptFolder(cwd)
+      if (kept !== undefined) return no(at, kept)
       const checked = await check({ tool: 'Bash', command: input.command })
       if ('deny' in checked) return no(at, checked.deny)
       const command = String(checked.args.command)

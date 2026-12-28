@@ -1835,6 +1835,19 @@ export class Guard {
     const real = await this.io.realPath(dir)
     return real !== undefined && cdIntoRawOnly(rel(normalisePath(real)), rawDirs)
   }
+  /** For an agent that lets the model choose the folder a command starts in:
+   *  why none may start in `dir`, by the rule a cd there meets; nothing when
+   *  one may. A command there can read its files without naming one (security
+   *  review, 2026-12-28). */
+  async keptFolder(dir: string): Promise<string | undefined> {
+    const at = normalisePath(dir)
+    const rawDirs = rawOnlyDirectories([...DEFAULT_RAW_ONLY, ...this.extraRawOnly])
+    if (!(await this.landsRawOnly(at, rawDirs))) return undefined
+    return this.deny(
+      `Veilio keeps \`${this.applyText(at, 'result')}\` away from the model, so no command runs in that folder. Name the files you need by their full path, or ask the user`,
+      false
+    ).deny
+  }
   /** Whether a cd to `target` lands in the project (its root included) from
    *  every directory the shell may be in, by the real path (069 T022R2). */
   private async landsInProject(target: string): Promise<boolean> {
