@@ -20,6 +20,7 @@ import { STAMP, hash } from '../hook/stamp.ts'
 import { unknownTextField } from '../prompt-fields.ts'
 import { writtenPaths } from '../restore-on-disk.ts'
 import { startSession, updateSession } from '../session-state.ts'
+import { isIndexing, startIndexing } from './codex-index.ts'
 import {
   createKey,
   isComplete,
@@ -215,8 +216,12 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       Date.now()
     )
     if (started.ok) rememberSession(root, started.state, resumed)
-    if (g.state === 'on') await g.indexProject(Date.now() + 15_000).catch(() => undefined)
+    // At a compaction it may still be at work from the session's start.
+    if (g.state === 'on' && !isIndexing(root))
+      await g.indexProject(Date.now() + 15_000).catch(() => undefined)
     await settleRecord(root)
+    if (g.state === 'on' && g.index?.state === 'indexing')
+      startIndexing(PROGRAM, root, cwd, session)
     return { kind: 'allow' }
   }
 

@@ -31,6 +31,7 @@ import { Guard, type GuardIO } from '../guard.ts'
 import { parseMapFile } from '../mapfile.ts'
 import { nodeIO } from '../hook/node-io.ts'
 import { STAMP, hash } from '../hook/stamp.ts'
+import { isIndexing } from './codex-index.ts'
 import {
   hasDestroyed,
   isQuarantined,
@@ -49,6 +50,8 @@ const short = (text: string) => sha(text).slice(0, 16)
 
 const stash = (...parts: string[]) => join(homedir(), '.veilio', 'stash', ...parts)
 const keyFile = (root: string, session: string) => stash(short(root), `codex-${short(session)}.key`)
+/** There while a program of its own finishes `root`'s index (codex-index.ts). */
+export const indexMark = (root: string) => stash(short(root), 'codex-indexing')
 export const callsDir = () => stash('codex-calls')
 
 function writePrivate(path: string, text: string): void {
@@ -354,7 +357,9 @@ export async function openSession(
   root: string,
   cwd: string,
   session: string,
-  inFilter: boolean
+  inFilter: boolean,
+  /** The program that finishes the project's index, not a hook or a filter. */
+  indexer = false
 ): Promise<Opened | { stopped: string }> {
   const again = 'Start a new Codex session'
   const loaded = loadSession(root, 'codex', session)
@@ -376,7 +381,7 @@ export async function openSession(
   const g = new Guard(codexIO(root, session, inFilter), {
     rawOnly: [],
     mcpRestore: [],
-    savedIndex: { hash, stamp: STAMP },
+    savedIndex: { hash, stamp: STAMP, elsewhere: !indexer && isIndexing(root) },
   })
   await g.load(cwd, homedir())
   // The session's files and the map must be the same project's.

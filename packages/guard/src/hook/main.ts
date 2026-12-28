@@ -135,6 +135,12 @@ if (isMain && process.argv[2] === 'mask') {
   const { runMask } = await import('./mask.ts')
   await runMask(process.argv[3] ?? '', process.stdin, process.stdout)
   process.exit(0)
+} else if (isMain && process.argv[2] === 'index') {
+  // Finishes a project's index after the hook that started it (codex-index.ts).
+  const { runIndexing } = await import('../adapters/codex-index.ts')
+  const [root, cwd, session] = process.argv.slice(3)
+  if (root && cwd && session) await runIndexing(root, cwd, session)
+  process.exit(0)
 } else if (isMain && process.argv[2] === 'check') {
   // Whether a Codex command may start in this folder: 0 only for a yes.
   const { runCheck } = await import('./mask.ts')

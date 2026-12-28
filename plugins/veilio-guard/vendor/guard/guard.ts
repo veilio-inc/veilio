@@ -234,7 +234,13 @@ export interface GuardConfig {
    *  index to .veilio/index.json and load it. `stamp` names the engine and
    *  guard builds; an index saved by another is not used. Absent - the Claude
    *  Code plugin, which keeps the index in memory - nothing is saved or read. */
-  savedIndex?: { hash: (text: string) => string; stamp: string }
+  savedIndex?: {
+    hash: (text: string) => string
+    stamp: string
+    /** Another program is finishing the index: this one loads it, neither
+     *  saves over it nor goes through the project itself. */
+    elsewhere?: boolean
+  }
 }
 
 /** A part of a text held as one mark while the rest is masked. */
@@ -686,7 +692,8 @@ export class Guard {
     // A name quarantined this session is in what masking reads but never in the
     // map: a file scrubbed against it adds nothing and must not be claimed, so
     // a session with a quarantine saves no index (review of T014a-b).
-    if (!opts || !this.index?.dirty || Object.keys(this.quarantine).length > 0) return
+    if (!opts || opts.elsewhere || !this.index?.dirty || Object.keys(this.quarantine).length > 0)
+      return
     const snapshot = this.index.snapshot()
     if (!snapshot || Object.keys(snapshot.files).length === 0) return
     try {
@@ -798,8 +805,12 @@ export class Guard {
     const roots = [this.root, this.root.replace(/^\/private(?=\/)/, ''), `/private${this.root}`]
     const found = new Set<string>()
     const loose: string[] = []
+    const map = this.map
     const consider = (raw: string) => {
-      let p = raw.replace(/:\d+(?::\d+)?$/, '')
+      let p = raw
+        .replace(/:\d+(?::\d+)?$/, '')
+        // A path already masked, as Codex's filter prints it, is the real file's.
+        .replace(/__[A-Z][A-Z0-9_]*?__\d+/g, (ph) => (Object.hasOwn(map, ph) ? map[ph]! : ph))
       const under = roots.find((r) => p.startsWith(`${r}/`))
       if (under) p = p.slice(under.length + 1)
       else if (p.startsWith('/')) return // outside the project
@@ -851,7 +862,9 @@ export class Guard {
     // A path the guard could not find may be in a file it has not indexed yet
     // (a name with a space, a form it does not read): the index is finished
     // first, or the result waits.
-    if (missing > 0 && this.index.state === 'indexing') await this.indexProject(deadline, budget)
+    const elsewhere = this.config.savedIndex?.elsewhere === true
+    if (missing > 0 && this.index.state === 'indexing' && !elsewhere)
+      await this.indexProject(deadline, budget)
     const files = (n: number) => `${n} source file${n === 1 ? '' : 's'}`
     const unread = missed.filter((rel) => this.index!.failed.has(rel)).length
     if (unread) return `it names ${files(unread)} Veilio could not read to check`
@@ -861,7 +874,7 @@ export class Guard {
     // With no listing, or a late one, the result waits (final review of b0dded9).
     if (missing > 0 && this.index.state !== 'complete')
       return this.index.state === 'indexing'
-        ? 'Veilio is still indexing the project and could not tell which file it names'
+        ? `Veilio is still indexing the project and could not tell which file it names${elsewhere ? '. The indexing goes on by itself: run the command again in a minute' : ''}`
         : 'Veilio could not list the project, and the result names a source file it could not find'
     return null
   }
