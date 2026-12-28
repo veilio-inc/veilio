@@ -56,6 +56,7 @@ import {
   type Plan,
 } from '../placeholder-links.ts'
 import { unknownTextField } from '../prompt-fields.ts'
+import { isIndexing, rootOf, startIndexing, type OpenedForIndex } from './indexing.ts'
 
 export const expresses: Partial<Record<Moment, readonly Answer['kind'][]>> = {
   'session-start': ['allow'],
@@ -378,6 +379,55 @@ function no(at: Moment, reason: string): Answer {
   return { kind: 'allow' }
 }
 
+// Each process loads the guard again, and says its notices again: the
+// session keeps each one once (T022t).
+const noteOf = (g: Guard) => (state: { notices?: string[] }) => {
+  state.notices = [...new Set([...(state.notices ?? []), ...g.notices.splice(0)])]
+}
+
+/** Saves what `g` learned into the session; false when it could not. */
+const keepSession = (g: Guard, session: string, removedFile: string): boolean =>
+  updateSession(
+    g.root,
+    'copilot',
+    session,
+    (state, mark, quarantine) => {
+      for (const value of g.destroyed.learned) mark(value)
+      for (const [own, name] of g.quarantined) quarantine(name, own)
+      // ...and what it showed, for the events after this one (T022d). Merged,
+      // so a parallel event's entries stay; a name quarantined since it was
+      // shown is dropped, or it would stay in the project as written: here,
+      // or by a parallel event whose quarantine is only in the file.
+      const held = new Set(g.quarantined.map(([, name]) => name))
+      state.shown = Object.fromEntries(
+        Object.entries({ ...state.shown, ...g.shownNames() }).filter(
+          ([, name]) => !held.has(name) && !isQuarantined(state, name)
+        )
+      )
+      noteOf(g)(state)
+    },
+    Date.now(),
+    removedFile
+  ).ok
+
+/** The session for one batch of the index that goes on in the background
+ *  (indexing.ts): as an event opens it, knowing what the session removed. */
+export async function openForIndex(cwd: string, session: string): Promise<OpenedForIndex> {
+  const g = new Guard(nodeIO, { rawOnly: [], mcpRestore: [], savedIndex: { hash, stamp: STAMP } })
+  await g.load(cwd, homedir())
+  if (g.state === 'stopped') return { stopped: String(g.stoppedReason) }
+  const loaded = loadSession(g.root, 'copilot', session)
+  if (!loaded.ok) return { stopped: loaded.reason }
+  if (loaded.state.stopped !== undefined) return { stopped: loaded.state.stopped }
+  const removedFile = removedFileFor(g.root, session)
+  const removed = loadRemoved(removedFile, loaded.state)
+  if (!removed.ok) return { stopped: removed.reason }
+  g.destroyed.learn(removed.values)
+  g.restoreQuarantine(removed.quarantined)
+  g.rememberShown(loaded.state.shown ?? {})
+  return { g, keep: () => keepSession(g, session, removedFile) }
+}
+
 export async function run(payload: unknown, event?: string): Promise<Answer> {
   const at = moment(payload, event)
   const p = payloadOf(payload)
@@ -397,17 +447,13 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
   const g = new Guard(nodeIO, {
     rawOnly: [],
     mcpRestore: [],
-    savedIndex: { hash, stamp: STAMP },
+    savedIndex: { hash, stamp: STAMP, elsewhere: isIndexing(await rootOf(cwd)) },
   })
   // A bare cd follows CDPATH: Copilot's shell has the environment the hook has.
   if (process.env.CDPATH) g.cdpath = { value: process.env.CDPATH }
   await g.load(cwd, homedir())
 
-  // Each process loads the guard again, and says its notices again: the
-  // session keeps each one once (T022t).
-  const note = (state: { notices?: string[] }) => {
-    state.notices = [...new Set([...(state.notices ?? []), ...g.notices.splice(0)])]
-  }
+  const note = noteOf(g)
   const stashDir = stashDirFor(g.root, session)
   const linksDir = linksDirFor(g.root, session)
   // Every file a stash names lies inside the project, or nothing of it is
@@ -567,8 +613,10 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
       }
     // As the plugin does: the files changed since the index was saved are
     // indexed now, within the hook's time; the rest when a result needs them.
-    if (started.ok && g.state === 'on' && versionStop === undefined)
-      await g.indexProject(deadline).catch(() => undefined)
+    if (started.ok && g.state === 'on' && versionStop === undefined) {
+      if (!isIndexing(g.root)) await g.indexProject(deadline).catch(() => undefined)
+      if (g.index?.state === 'indexing') startIndexing('copilot', g.root, cwd, session)
+    }
     return { kind: 'allow' }
   }
   if (g.state === 'stopped') return no(at, `Veilio guard stopped: ${g.stoppedReason}.`)
@@ -607,29 +655,7 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
 
   // ...and one destroyed now is kept for the rest of the session. If that
   // cannot be saved, nothing of this event is passed on.
-  const keep = (): boolean =>
-    updateSession(
-      g.root,
-      'copilot',
-      session,
-      (state, mark, quarantine) => {
-        for (const value of g.destroyed.learned) mark(value)
-        for (const [own, name] of g.quarantined) quarantine(name, own)
-        // ...and what it showed, for the events after this one (T022d). Merged,
-        // so a parallel event's entries stay; a name quarantined since it was
-        // shown is dropped, or it would stay in the project as written: here,
-        // or by a parallel event whose quarantine is only in the file.
-        const held = new Set(g.quarantined.map(([, name]) => name))
-        state.shown = Object.fromEntries(
-          Object.entries({ ...state.shown, ...g.shownNames() }).filter(
-            ([, name]) => !held.has(name) && !isQuarantined(state, name)
-          )
-        )
-        note(state)
-      },
-      Date.now(),
-      removedFile
-    ).ok
+  const keep = () => keepSession(g, session, removedFile)
 
   // T022p: what the event learned is kept however it ends, a withheld result
   // included; a refusal stands, anything else is refused when it cannot be.
