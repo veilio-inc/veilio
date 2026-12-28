@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
@@ -13,6 +13,15 @@ describe('vitest scope for the Claude Code guard', () => {
   })
 
   it('does not exclude tests/guard', () => {
-    expect(config).not.toMatch(/'tests\/\*\*'|'tests\/guard/)
+    const excluded = /const EXCLUDE = \[([\s\S]*?)\n\]/.exec(config)![1]
+    expect(excluded).not.toMatch(/'tests\/\*\*'|'tests\/guard/)
+  })
+
+  it('runs every file it holds back from the main group in the timed one', () => {
+    expect(config).toContain('exclude: [...EXCLUDE, ...TIMED]')
+    expect(config).toContain('include: TIMED')
+    const timed = /const TIMED = \[([\s\S]*?)\n\]/.exec(config)![1].match(/[\w/.-]+\.test\.ts/g)!
+    expect(timed.length).toBeGreaterThan(0)
+    for (const file of timed) expect(existsSync(join(__dirname, '../..', file)), file).toBe(true)
   })
 })
