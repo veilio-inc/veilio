@@ -100,6 +100,24 @@ describe('Codex: a shell command', () => {
     expect((await bash(copy)).kind).toBe('allow-with-args')
   })
 
+  it('is judged from the folder on the disk, when a link and .. name another', async () => {
+    mkdirSync(join(root, '.aws', 'sso'), { recursive: true })
+    mkdirSync(join(root, 'lib', 'deep'), { recursive: true })
+    symlinkSync(join(root, '.aws', 'sso'), join(root, 'src', 'kept'))
+    symlinkSync(join(root, 'lib', 'deep'), join(root, 'src', 'other'))
+    expect((await bash('ls', { cwd: `${root}/src/kept/..` })).kind).toBe('refuse')
+    expect(commandOf(await bash('ls', { cwd: `${root}/src/other/..` }))).toContain(
+      `[ . -ef '${root}/lib' ]`
+    )
+    expect((await bash('ls', { cwd: `${root}/src/gone/..` })).kind).toBe('refuse')
+  })
+
+  it('does not run in a folder a rule names a file in, as no cd goes there', async () => {
+    writeFileSync(join(root, '.veilio', 'guard.json'), '{"rawOnly":["src/plans.ts"]}')
+    expect((await bash('cat *', { cwd: join(root, 'src') })).kind).toBe('refuse')
+    expect((await bash('cd src && cat *')).kind).toBe('refuse')
+  })
+
   it.each(['rg tier', 'cat *', 'ls', 'while read -r f; do cp "$f" "../$f"; done < <(ls)'])(
     'does not run in a folder kept from the model, whatever it names: %s',
     async (command) => {

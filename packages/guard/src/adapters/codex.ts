@@ -184,7 +184,11 @@ export async function run(payload: unknown, event?: string): Promise<Answer> {
     typeof p.cwd !== 'string'
   )
     return no(at, FAILED)
-  const cwd = p.cwd
+  // After a link, `..` leads elsewhere than its text says: such a folder is
+  // taken as the disk has it, once for every check (security review, 2026-12-28).
+  const real = /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p.cwd) ? await nodeIO.realPath(p.cwd) : p.cwd
+  if (real === undefined) return no(at, FAILED)
+  const cwd: string = real
   // A subagent's events carry its parent's session (row 15).
   const session = p.session_id
   const root = await rootOf(cwd)
